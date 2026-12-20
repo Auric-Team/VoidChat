@@ -64,6 +64,8 @@ class LocalMessages extends Table {
   TextColumn get reactionsJson => text().withDefault(const Constant('{}'))();
   TextColumn get status => text().withDefault(const Constant('sending'))();
   IntColumn get expiresAt => integer().nullable()();
+  IntColumn get editedAt => integer().nullable()();
+  IntColumn get deletedAt => integer().nullable()();
   IntColumn get createdAt => integer()();
 
   @override
@@ -102,7 +104,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.forTesting(super.executor);
 
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 2;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -120,6 +122,12 @@ class AppDatabase extends _$AppDatabase {
             'CREATE INDEX IF NOT EXISTS idx_local_conv_last_msg '
             'ON local_conversations (last_message_at DESC)',
           );
+        },
+        onUpgrade: (m, from, to) async {
+          if (from < 2) {
+            await m.addColumn(localMessages, localMessages.editedAt);
+            await m.addColumn(localMessages, localMessages.deletedAt);
+          }
         },
         beforeOpen: (details) async {
           await customStatement('PRAGMA foreign_keys = ON');
@@ -331,6 +339,58 @@ class AppDatabase extends _$AppDatabase {
     return (update(localMessages)..where((t) => t.id.equals(messageId))).write(
       LocalMessagesCompanion(mediaLocalPath: Value(localPath)),
     );
+  }
+
+  /// Returns all queued outbound messages waiting for reconnect, oldest first.
+  Future<List<LocalMessage>> getPendingMessages() {
+    return (select(localMessages)
+          ..where((t) => t.status.equals('sending') & t.deletedAt.isNull())
+          ..orderBy([(t) => OrderingTerm.asc(t.createdAt)]))
+        .get();
+  }
+
+  Future<void> markMessageEdited({
+    required String id,
+    required String plaintext,
+    required int editedAt,
+    String? ciphertext,
+    String? nonce,
+    String? ephemeralPubKey,
+  }) {
+    return (update(localMessages)..where((t) => t.id.equals(id))).write(
+      LocalMessagesCompanion(
+        plaintext: Value(plaintext),
+        editedAt: Value(editedAt),
+        ciphertext: ciphertext != null ? Value(ciphertext) : const Value.absent(),
+        nonce: nonce != null ? Value(nonce) : const Value.absent(),
+        ephemeralPubKey: ephemeralPubKey != null
+            ? Value(ephemeralPubKey)
+            : const Value.absent(),
+      ),
+    );
+  }
+
+  Future<void> markMessageDeleted({
+    required String id,
+    required int deletedAt,
+  }) {
+    return (update(localMessages)..where((t) => t.id.equals(id))).write(
+      LocalMessagesCompanion(
+        ciphertext: const Value(''),
+        nonce: const Value(''),
+        ephemeralPubKey: const Value(null),
+        plaintext: const Value(null),
+        mediaId: const Value(null),
+        mediaLocalPath: const Value(null),
+        mediaKey: const Value(null),
+        mediaNonce: const Value(null),
+        deletedAt: Value(deletedAt),
+      ),
+    );
+  }
+
+  Future<int> deleteMessageLocally(String id) {
+    return (delete(localMessages)..where((t) => t.id.equals(id))).go();
   }
 
   Future<int> purgeExpiredMessages(int nowEpochMs) {

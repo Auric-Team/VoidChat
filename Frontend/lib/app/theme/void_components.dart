@@ -2,6 +2,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/network/api_config.dart';
 import 'void_colors.dart';
 import 'void_typography.dart';
 
@@ -224,11 +225,14 @@ class VoidTextField extends StatelessWidget {
 }
 
 /// Circular monochrome avatar with optional cached network image and online dot.
+///
+/// Relative `/api/media/...` paths are resolved against [ApiConfig.baseUrl].
 class VoidAvatar extends StatelessWidget {
   const VoidAvatar({
     super.key,
     required this.displayName,
     this.imageUrl,
+    this.httpHeaders,
     this.size = 44,
     this.isOnline = false,
     this.showOnlineIndicator = false,
@@ -237,6 +241,7 @@ class VoidAvatar extends StatelessWidget {
 
   final String displayName;
   final String? imageUrl;
+  final Map<String, String>? httpHeaders;
   final double size;
   final bool isOnline;
   final bool showOnlineIndicator;
@@ -256,7 +261,9 @@ class VoidAvatar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = VoidColors.of(context);
-    final hasUrl = imageUrl != null && imageUrl!.trim().isNotEmpty;
+    final rawUrl = imageUrl?.trim() ?? '';
+    final hasUrl = rawUrl.isNotEmpty;
+    final resolvedUrl = hasUrl ? ApiConfig.resolveUrl(rawUrl) : '';
     final fontSize = (size * 0.34).clamp(11.0, 24.0);
     final dotSize = (size * 0.24).clamp(8.0, 12.0);
 
@@ -272,7 +279,8 @@ class VoidAvatar extends StatelessWidget {
       alignment: Alignment.center,
       child: hasUrl
           ? CachedNetworkImage(
-              imageUrl: imageUrl!,
+              imageUrl: resolvedUrl,
+              httpHeaders: httpHeaders,
               width: size,
               height: size,
               fit: BoxFit.cover,
@@ -472,5 +480,69 @@ class VoidSheetHeader extends StatelessWidget {
         const VoidDivider(),
       ],
     );
+  }
+}
+
+/// Cached network image helper that resolves relative `/api/media/...` paths
+/// and forwards optional bearer headers for authenticated media routes.
+class VoidNetworkImage extends StatelessWidget {
+  const VoidNetworkImage({
+    super.key,
+    required this.url,
+    this.httpHeaders,
+    this.fit = BoxFit.cover,
+    this.width,
+    this.height,
+    this.borderRadius,
+    this.placeholder,
+    this.errorWidget,
+  });
+
+  final String url;
+  final Map<String, String>? httpHeaders;
+  final BoxFit fit;
+  final double? width;
+  final double? height;
+  final BorderRadius? borderRadius;
+  final Widget? placeholder;
+  final Widget? errorWidget;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VoidColors.of(context);
+    final resolved = ApiConfig.resolveUrl(url);
+
+    Widget image = CachedNetworkImage(
+      imageUrl: resolved,
+      httpHeaders: httpHeaders,
+      fit: fit,
+      width: width,
+      height: height,
+      placeholder: (_, _) =>
+          placeholder ??
+          Container(
+            width: width,
+            height: height,
+            color: c.surface2,
+          ),
+      errorWidget: (_, _, _) =>
+          errorWidget ??
+          Container(
+            width: width,
+            height: height,
+            color: c.surface2,
+            alignment: Alignment.center,
+            child: Icon(
+              Icons.broken_image_outlined,
+              size: 22,
+              color: c.inkMuted,
+            ),
+          ),
+    );
+
+    if (borderRadius != null) {
+      image = ClipRRect(borderRadius: borderRadius!, child: image);
+    }
+    return image;
   }
 }

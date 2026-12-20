@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:dio/dio.dart';
 import 'package:drift/drift.dart' show Value;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
@@ -17,6 +18,18 @@ import '../../core/network/ws_client.dart';
 import 'chat_models.dart';
 
 const _uuid = Uuid();
+
+bool _isOfflineError(Object err) {
+  if (err is SocketException || err is TimeoutException) return true;
+  if (err is DioException) {
+    return err.type == DioExceptionType.connectionError ||
+        err.type == DioExceptionType.connectionTimeout ||
+        err.type == DioExceptionType.receiveTimeout ||
+        err.type == DioExceptionType.sendTimeout ||
+        (err.type == DioExceptionType.unknown && err.response == null);
+  }
+  return false;
+}
 
 /// Tracks active typing indicators per conversation (`convId -> Set<userId>`).
 class TypingUsersNotifier extends Notifier<Map<String, Set<String>>> {
@@ -48,7 +61,6 @@ class TypingUsersNotifier extends Notifier<Map<String, Set<String>>> {
 
     if (isTyping) {
       next.putIfAbsent(conversationId, () => <String>{}).add(userId);
-      // Auto-expire typing indicator if stop event never arrives.
       _expiryTimers[timerKey] = Timer(const Duration(seconds: 6), () {
         if (!ref.mounted) return;
         setTyping(
@@ -93,7 +105,8 @@ final activeConversationProvider =
   ActiveConversationNotifier.new,
 );
 
-/// Offline-first repository orchestrating Drift, REST API, E2EE, and WS events.
+/// Offline-first repository orchestrating Drift, REST API, E2EE, pending queue,
+/// and live WebSocket frames.
 class ChatRepository {
   ChatRepository({
     required this.db,
@@ -115,6 +128,7 @@ class ChatRepository {
 
   final Map<String, PeerKeyBundle> _bundleCache = <String, PeerKeyBundle>{};
   final Map<String, List<String>> _memberIdsCache = <String, List<String>>{};
+  bool _isFlushing = false;
 
   /// Searches users by `@username` or display name via `/api/users/search`.
   Future<List<UserSearchResult>> searchUsers(String query) async {
@@ -193,28 +207,32 @@ class ChatRepository {
         lastMsgId = lastMsg['id'] as String?;
         lastMsgKind = lastMsg['kind'] as String?;
         lastMsgSenderId = lastMsg['senderId'] as String?;
+        final isDeleted = lastMsg['deletedAt'] != null;
 
-        // Preserve locally decrypted plaintext if already cached in Drift.
-        String? cachedPlain;
-        if (lastMsgId != null) {
-          final existing = await db.getMessageById(lastMsgId);
-          cachedPlain = existing?.plaintext;
-        }
+        if (isDeleted) {
+          lastMsgPreview = 'Message deleted';
+        } else {
+          String? cachedPlain;
+          if (lastMsgId != null) {
+            final existing = await db.getMessageById(lastMsgId);
+            cachedPlain = existing?.plaintext;
+          }
 
-        if (cachedPlain == null && lastMsgSenderId != null) {
-          cachedPlain = await _tryDecryptMessage(
-            selfId: selfId,
-            senderId: lastMsgSenderId,
-            ciphertext: (lastMsg['ciphertext'] as String?) ?? '',
-            nonce: (lastMsg['nonce'] as String?) ?? '',
-            ephemeralPubKey: lastMsg['ephemeralPubKey'] as String?,
+          if (cachedPlain == null && lastMsgSenderId != null) {
+            cachedPlain = await _tryDecryptMessage(
+              selfId: selfId,
+              senderId: lastMsgSenderId,
+              ciphertext: (lastMsg['ciphertext'] as String?) ?? '',
+              nonce: (lastMsg['nonce'] as String?) ?? '',
+              ephemeralPubKey: lastMsg['ephemeralPubKey'] as String?,
+            );
+          }
+
+          lastMsgPreview = formatMessagePreview(
+            kind: lastMsgKind ?? 'text',
+            plaintext: cachedPlain,
           );
         }
-
-        lastMsgPreview = formatMessagePreview(
-          kind: lastMsgKind ?? 'text',
-          plaintext: cachedPlain,
-        );
       }
 
       convCompanions.add(
@@ -313,20 +331,33 @@ class ChatRepository {
       final ciphertext = (item['ciphertext'] as String?) ?? '';
       final nonce = (item['nonce'] as String?) ?? '';
       final ephemeralPubKey = item['ephemeralPubKey'] as String?;
+      final editedAt = (item['editedAt'] as num?)?.toInt();
+      final deletedAt = (item['deletedAt'] as num?)?.toInt();
 
       final existing = await db.getMessageById(msgId);
-      String? plaintext = existing?.plaintext;
-      plaintext ??= await _tryDecryptMessage(
-        selfId: selfId,
-        senderId: senderId,
-        ciphertext: ciphertext,
-        nonce: nonce,
-        ephemeralPubKey: ephemeralPubKey,
-      );
+      String? plaintext;
+      if (deletedAt != null) {
+        plaintext = null;
+      } else {
+        final serverEdited = editedAt != null &&
+            (existing?.editedAt == null || editedAt > existing!.editedAt!);
+        final decrypted = serverEdited || existing?.plaintext == null
+            ? await _tryDecryptMessage(
+                selfId: selfId,
+                senderId: senderId,
+                ciphertext: ciphertext,
+                nonce: nonce,
+                ephemeralPubKey: ephemeralPubKey,
+              )
+            : null;
+        // NEVER overwrite an existing non-null local plaintext with null.
+        plaintext = decrypted ?? existing?.plaintext;
+      }
 
-      String? mediaKey = existing?.mediaKey;
-      String? mediaNonce = existing?.mediaNonce;
-      if ((kind == 'media' || kind == 'voice' || kind == 'snap') &&
+      String? mediaKey = deletedAt != null ? null : existing?.mediaKey;
+      String? mediaNonce = deletedAt != null ? null : existing?.mediaNonce;
+      if (deletedAt == null &&
+          (kind == 'media' || kind == 'voice' || kind == 'snap') &&
           (mediaKey == null || mediaNonce == null)) {
         final meta = EncryptedMediaPayloadMeta.tryParse(plaintext);
         if (meta != null) {
@@ -353,20 +384,24 @@ class ChatRepository {
           conversationId: Value(conversationId),
           senderId: Value(senderId),
           kind: Value(kind),
-          ciphertext: Value(ciphertext),
-          nonce: Value(nonce),
-          ephemeralPubKey: Value(ephemeralPubKey),
+          ciphertext: Value(deletedAt != null ? '' : ciphertext),
+          nonce: Value(deletedAt != null ? '' : nonce),
+          ephemeralPubKey: Value(deletedAt != null ? null : ephemeralPubKey),
           plaintext: Value(plaintext),
-          mediaId: Value(item['mediaId'] as String?),
-          mediaLocalPath: existing?.mediaLocalPath != null
-              ? Value(existing!.mediaLocalPath)
-              : const Value.absent(),
+          mediaId: Value(deletedAt != null ? null : item['mediaId'] as String?),
+          mediaLocalPath: deletedAt != null
+              ? const Value(null)
+              : (existing?.mediaLocalPath != null
+                  ? Value(existing!.mediaLocalPath)
+                  : const Value.absent()),
           mediaKey: Value(mediaKey),
           mediaNonce: Value(mediaNonce),
           replyToId: Value(item['replyToId'] as String?),
           reactionsJson: Value(reactionsJson),
           status: Value(status),
           expiresAt: Value((item['expiresAt'] as num?)?.toInt()),
+          editedAt: Value(editedAt),
+          deletedAt: Value(deletedAt),
           createdAt: Value((item['createdAt'] as num).toInt()),
         ),
       );
@@ -381,6 +416,7 @@ class ChatRepository {
   }
 
   /// Sends an E2EE text message with optimistic Drift insertion.
+  /// Offline sends remain queued with status `'sending'` (clock icon).
   Future<void> sendTextMessage({
     required String conversationId,
     required String text,
@@ -400,29 +436,24 @@ class ChatRepository {
 
   /// Compresses an image aggressively, encrypts bytes with AES-256-GCM,
   /// uploads ciphertext blob, and sends key+nonce inside the E2EE envelope.
+  /// If offline, caches the local compressed file and keeps status `'sending'`.
   Future<void> sendImageMessage({
     required String conversationId,
     required String sourceFilePath,
     String? caption,
     String? replyToId,
   }) async {
+    final selfId = getSelfUserId();
+    if (selfId == null) return;
+
     final compressed = await compressor.compressImageFile(sourceFilePath);
+    final ext = compressed.mimeType == 'image/webp' ? 'webp' : 'jpg';
+    final tempId = _uuid.v4();
+    final now = DateTime.now().millisecondsSinceEpoch;
     final encryptedBlob = await e2ee.encryptMediaBlob(compressed.bytes);
 
-    final ext = compressed.mimeType == 'image/webp' ? 'webp' : 'jpg';
-    final uploadRes = await api.uploadMediaBytes(
-      bytes: encryptedBlob.ciphertextBytes,
-      filename: 'void_${DateTime.now().millisecondsSinceEpoch}.$ext.enc',
-      mimeType: 'application/octet-stream',
-      isEncrypted: true,
-      width: compressed.width,
-      height: compressed.height,
-    );
-    final media = uploadRes['media'] as Map<String, dynamic>;
-    final mediaId = media['id'] as String;
-
     final localPath = await _persistDecryptedMediaFile(
-      mediaId: mediaId,
+      mediaId: 'pending_$tempId',
       bytes: compressed.bytes,
       extension: ext,
     );
@@ -435,18 +466,53 @@ class ChatRepository {
       width: compressed.width,
       height: compressed.height,
     );
+    final metaJson = meta.toJsonString();
 
-    await _sendEncryptedMessage(
+    await _queueLocalPendingMessage(
+      tempId: tempId,
       conversationId: conversationId,
+      selfId: selfId,
       kind: 'media',
-      encryptedBody: meta.toJsonString(),
-      localPlaintext: meta.toJsonString(),
-      mediaId: mediaId,
+      localPlaintext: metaJson,
       mediaLocalPath: localPath,
       mediaKey: encryptedBlob.keyBase64,
       mediaNonce: encryptedBlob.nonceBase64,
       replyToId: replyToId,
+      createdAt: now,
     );
+
+    try {
+      final uploadRes = await api.uploadMediaBytes(
+        bytes: encryptedBlob.ciphertextBytes,
+        filename: 'void_$now.$ext.enc',
+        mimeType: 'application/octet-stream',
+        isEncrypted: true,
+        width: compressed.width,
+        height: compressed.height,
+      );
+      final media = uploadRes['media'] as Map<String, dynamic>;
+      final mediaId = media['id'] as String;
+
+      await _deliverQueuedMessage(
+        tempId: tempId,
+        conversationId: conversationId,
+        kind: 'media',
+        encryptedBody: metaJson,
+        localPlaintext: metaJson,
+        mediaId: mediaId,
+        mediaLocalPath: localPath,
+        mediaKey: encryptedBlob.keyBase64,
+        mediaNonce: encryptedBlob.nonceBase64,
+        replyToId: replyToId,
+        createdAt: now,
+      );
+    } catch (err) {
+      if (!_isOfflineError(err)) {
+        await db.updateMessageStatus(messageId: 'temp:$tempId', status: 'failed');
+        rethrow;
+      }
+      // Offline: stays queued as 'sending' (clock icon) until reconnect.
+    }
   }
 
   /// Encrypts a recorded voice note, uploads ciphertext blob, and sends
@@ -457,23 +523,34 @@ class ChatRepository {
     required int durationMs,
     String? replyToId,
   }) async {
-    final rawBytes = await File(audioFilePath).readAsBytes();
-    final encryptedBlob = await e2ee.encryptMediaBlob(rawBytes);
-    final ext = p.extension(audioFilePath).replaceFirst('.', '');
-    final resolvedExt = ext.isEmpty ? 'ogg' : ext;
+    final selfId = getSelfUserId();
+    if (selfId == null) return;
 
-    final uploadRes = await api.uploadMediaBytes(
-      bytes: encryptedBlob.ciphertextBytes,
-      filename: 'voice_${DateTime.now().millisecondsSinceEpoch}.$resolvedExt.enc',
-      mimeType: 'application/octet-stream',
-      isEncrypted: true,
-      durationMs: durationMs,
-    );
-    final media = uploadRes['media'] as Map<String, dynamic>;
-    final mediaId = media['id'] as String;
+    final sourceFile = File(audioFilePath);
+    if (!await sourceFile.exists()) {
+      throw StateError('Voice recording file is missing.');
+    }
+    final rawBytes = await sourceFile.readAsBytes();
+    if (rawBytes.isEmpty) {
+      throw StateError('Voice recording is empty.');
+    }
+
+    final ext = p.extension(audioFilePath).replaceFirst('.', '').toLowerCase();
+    final resolvedExt = ext.isEmpty ? 'ogg' : ext;
+    final mime = switch (resolvedExt) {
+      'webm' => 'audio/webm',
+      'm4a' || 'mp4' => 'audio/mp4',
+      'aac' => 'audio/aac',
+      'mp3' => 'audio/mpeg',
+      _ => 'audio/ogg',
+    };
+
+    final tempId = _uuid.v4();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final encryptedBlob = await e2ee.encryptMediaBlob(rawBytes);
 
     final localPath = await _persistDecryptedMediaFile(
-      mediaId: mediaId,
+      mediaId: 'pending_$tempId',
       bytes: rawBytes,
       extension: resolvedExt,
     );
@@ -481,25 +558,260 @@ class ChatRepository {
     final meta = EncryptedMediaPayloadMeta(
       mediaKey: encryptedBlob.keyBase64,
       mediaNonce: encryptedBlob.nonceBase64,
-      mimeType: switch (resolvedExt.toLowerCase()) {
-        'webm' => 'audio/webm',
-        'm4a' || 'mp4' => 'audio/mp4',
-        _ => 'audio/ogg',
-      },
+      mimeType: mime,
       durationMs: durationMs,
     );
+    final metaJson = meta.toJsonString();
 
-    await _sendEncryptedMessage(
+    await _queueLocalPendingMessage(
+      tempId: tempId,
       conversationId: conversationId,
+      selfId: selfId,
       kind: 'voice',
-      encryptedBody: meta.toJsonString(),
-      localPlaintext: meta.toJsonString(),
-      mediaId: mediaId,
+      localPlaintext: metaJson,
       mediaLocalPath: localPath,
       mediaKey: encryptedBlob.keyBase64,
       mediaNonce: encryptedBlob.nonceBase64,
       replyToId: replyToId,
+      createdAt: now,
     );
+
+    try {
+      final uploadRes = await api.uploadMediaBytes(
+        bytes: encryptedBlob.ciphertextBytes,
+        filename: 'voice_$now.$resolvedExt.enc',
+        mimeType: 'application/octet-stream',
+        isEncrypted: true,
+        durationMs: durationMs,
+      );
+      final media = uploadRes['media'] as Map<String, dynamic>;
+      final mediaId = media['id'] as String;
+
+      await _deliverQueuedMessage(
+        tempId: tempId,
+        conversationId: conversationId,
+        kind: 'voice',
+        encryptedBody: metaJson,
+        localPlaintext: metaJson,
+        mediaId: mediaId,
+        mediaLocalPath: localPath,
+        mediaKey: encryptedBlob.keyBase64,
+        mediaNonce: encryptedBlob.nonceBase64,
+        replyToId: replyToId,
+        createdAt: now,
+      );
+    } catch (err) {
+      if (!_isOfflineError(err)) {
+        await db.updateMessageStatus(messageId: 'temp:$tempId', status: 'failed');
+        rethrow;
+      }
+      // Offline: stays queued as 'sending' (clock icon) until reconnect.
+    }
+  }
+
+  /// Edits an own text message: re-encrypts, updates Drift immediately, and
+  /// calls `PATCH /api/chat/messages/:id`.
+  Future<void> editMessage({
+    required String messageId,
+    required String conversationId,
+    required String newText,
+  }) async {
+    final trimmed = newText.trim();
+    if (trimmed.isEmpty) return;
+
+    final selfId = getSelfUserId();
+    if (selfId == null) return;
+
+    final encrypted = await _encryptPayload(
+      conversationId: conversationId,
+      selfId: selfId,
+      plaintext: trimmed,
+    );
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    await db.markMessageEdited(
+      id: messageId,
+      plaintext: trimmed,
+      editedAt: now,
+      ciphertext: encrypted.ciphertext,
+      nonce: encrypted.nonce,
+      ephemeralPubKey: encrypted.ephemeralPubKey,
+    );
+
+    final conv = await db.getConversationById(conversationId);
+    if (conv != null && conv.lastMessageId == messageId) {
+      await db.updateConversationPreview(
+        conversationId: conversationId,
+        messageId: messageId,
+        preview: trimmed,
+        kind: 'text',
+        senderId: selfId,
+        createdAt: conv.lastMessageAt,
+      );
+    }
+
+    if (messageId.startsWith('temp:')) {
+      return;
+    }
+
+    final response = await api.patch<Map<String, dynamic>>(
+      '/api/chat/messages/$messageId',
+      data: <String, dynamic>{
+        'ciphertext': encrypted.ciphertext,
+        'nonce': encrypted.nonce,
+        'ephemeralPubKey': ?encrypted.ephemeralPubKey,
+      },
+    );
+    final serverEditedAt =
+        (response.data?['editedAt'] as num?)?.toInt() ?? now;
+    await db.markMessageEdited(
+      id: messageId,
+      plaintext: trimmed,
+      editedAt: serverEditedAt,
+      ciphertext: encrypted.ciphertext,
+      nonce: encrypted.nonce,
+      ephemeralPubKey: encrypted.ephemeralPubKey,
+    );
+  }
+
+  /// Deletes a message for everyone via `DELETE /api/chat/messages/:id`.
+  Future<void> deleteMessageForEveryone({
+    required String messageId,
+    required String conversationId,
+  }) async {
+    if (messageId.startsWith('temp:')) {
+      await db.deleteMessageLocally(messageId);
+      return;
+    }
+    final response = await api.delete<Map<String, dynamic>>(
+      '/api/chat/messages/$messageId',
+    );
+    final deletedAt = (response.data?['deletedAt'] as num?)?.toInt() ??
+        DateTime.now().millisecondsSinceEpoch;
+    await db.markMessageDeleted(id: messageId, deletedAt: deletedAt);
+
+    final conv = await db.getConversationById(conversationId);
+    if (conv != null && conv.lastMessageId == messageId) {
+      await db.updateConversationPreview(
+        conversationId: conversationId,
+        messageId: messageId,
+        preview: 'Message deleted',
+        kind: conv.lastMessageKind ?? 'text',
+        senderId: conv.lastMessageSenderId ?? '',
+        createdAt: conv.lastMessageAt,
+      );
+    }
+  }
+
+  /// Deletes a message strictly from the local device cache.
+  Future<void> deleteMessageForMe(String messageId) async {
+    await db.deleteMessageLocally(messageId);
+  }
+
+  /// Batch-deletes multiple messages (used by multi-select bar).
+  Future<void> deleteMessagesBatch(
+    List<String> messageIds, {
+    required String conversationId,
+    required bool forEveryone,
+  }) async {
+    for (final messageId in messageIds) {
+      if (forEveryone) {
+        await deleteMessageForEveryone(
+          messageId: messageId,
+          conversationId: conversationId,
+        );
+      } else {
+        await deleteMessageForMe(messageId);
+      }
+    }
+  }
+
+  /// Automatically retries all locally queued `'sending'` messages in
+  /// chronological order once the socket reconnects.
+  Future<void> flushPendingMessages() async {
+    if (_isFlushing) return;
+    final selfId = getSelfUserId();
+    if (selfId == null) return;
+
+    _isFlushing = true;
+    try {
+      final pending = await db.getPendingMessages();
+      for (final msg in pending) {
+        final tempId = msg.clientTempId ??
+            (msg.id.startsWith('temp:') ? msg.id.substring(5) : msg.id);
+        final plaintext = msg.plaintext;
+        if (plaintext == null) continue;
+
+        try {
+          String? mediaId = msg.mediaId;
+          if ((msg.kind == 'media' || msg.kind == 'voice') && mediaId == null) {
+            final localPath = msg.mediaLocalPath;
+            if (localPath == null || !File(localPath).existsSync()) continue;
+            final rawBytes = await File(localPath).readAsBytes();
+            final encryptedBlob = await e2ee.encryptMediaBlob(rawBytes);
+            final meta = EncryptedMediaPayloadMeta.tryParse(plaintext);
+            final ext = _extensionForMime(meta?.mimeType, msg.kind);
+            final uploadRes = await api.uploadMediaBytes(
+              bytes: encryptedBlob.ciphertextBytes,
+              filename: '${msg.kind}_${msg.createdAt}.$ext.enc',
+              mimeType: 'application/octet-stream',
+              isEncrypted: true,
+              width: meta?.width,
+              height: meta?.height,
+              durationMs: meta?.durationMs,
+            );
+            mediaId = (uploadRes['media'] as Map<String, dynamic>)['id'] as String;
+
+            final refreshedMeta = EncryptedMediaPayloadMeta(
+              mediaKey: encryptedBlob.keyBase64,
+              mediaNonce: encryptedBlob.nonceBase64,
+              mimeType: meta?.mimeType ??
+                  (msg.kind == 'voice' ? 'audio/ogg' : 'image/webp'),
+              caption: meta?.caption,
+              width: meta?.width,
+              height: meta?.height,
+              durationMs: meta?.durationMs,
+            ).toJsonString();
+
+            await _deliverQueuedMessage(
+              tempId: tempId,
+              conversationId: msg.conversationId,
+              kind: msg.kind,
+              encryptedBody: refreshedMeta,
+              localPlaintext: refreshedMeta,
+              mediaId: mediaId,
+              mediaLocalPath: localPath,
+              mediaKey: encryptedBlob.keyBase64,
+              mediaNonce: encryptedBlob.nonceBase64,
+              replyToId: msg.replyToId,
+              createdAt: msg.createdAt,
+            );
+          } else {
+            await _deliverQueuedMessage(
+              tempId: tempId,
+              conversationId: msg.conversationId,
+              kind: msg.kind,
+              encryptedBody: plaintext,
+              localPlaintext: plaintext,
+              mediaId: mediaId,
+              mediaLocalPath: msg.mediaLocalPath,
+              mediaKey: msg.mediaKey,
+              mediaNonce: msg.mediaNonce,
+              replyToId: msg.replyToId,
+              createdAt: msg.createdAt,
+            );
+          }
+        } catch (err) {
+          if (_isOfflineError(err)) {
+            // Stop flushing until the next reconnect cycle.
+            break;
+          }
+          await db.updateMessageStatus(messageId: msg.id, status: 'failed');
+        }
+      }
+    } finally {
+      _isFlushing = false;
+    }
   }
 
   /// Downloads, decrypts, and caches an encrypted media/voice blob locally.
@@ -596,13 +908,17 @@ class ChatRepository {
             : null;
 
         String? plaintext = existing?.plaintext ?? tempMatch?.plaintext;
-        plaintext ??= await _tryDecryptMessage(
-          selfId: selfId,
-          senderId: message.senderId,
-          ciphertext: message.ciphertext,
-          nonce: message.nonce,
-          ephemeralPubKey: message.ephemeralPubKey,
-        );
+        if (message.deletedAt == null) {
+          plaintext ??= await _tryDecryptMessage(
+            selfId: selfId,
+            senderId: message.senderId,
+            ciphertext: message.ciphertext,
+            nonce: message.nonce,
+            ephemeralPubKey: message.ephemeralPubKey,
+          );
+        } else {
+          plaintext = null;
+        }
 
         final meta = EncryptedMediaPayloadMeta.tryParse(plaintext);
         final companion = LocalMessagesCompanion(
@@ -611,11 +927,12 @@ class ChatRepository {
           conversationId: Value(message.conversationId),
           senderId: Value(message.senderId),
           kind: Value(message.kind),
-          ciphertext: Value(message.ciphertext),
-          nonce: Value(message.nonce),
-          ephemeralPubKey: Value(message.ephemeralPubKey),
+          ciphertext: Value(message.deletedAt != null ? '' : message.ciphertext),
+          nonce: Value(message.deletedAt != null ? '' : message.nonce),
+          ephemeralPubKey:
+              Value(message.deletedAt != null ? null : message.ephemeralPubKey),
           plaintext: Value(plaintext),
-          mediaId: Value(message.mediaId),
+          mediaId: Value(message.deletedAt != null ? null : message.mediaId),
           mediaKey: Value(meta?.mediaKey ?? tempMatch?.mediaKey),
           mediaNonce: Value(meta?.mediaNonce ?? tempMatch?.mediaNonce),
           mediaLocalPath: tempMatch?.mediaLocalPath != null
@@ -624,6 +941,8 @@ class ChatRepository {
           replyToId: Value(message.replyToId),
           status: Value(message.senderId == selfId ? 'sent' : 'delivered'),
           expiresAt: Value(message.expiresAt),
+          editedAt: Value(message.editedAt),
+          deletedAt: Value(message.deletedAt),
           createdAt: Value(message.createdAt),
         );
 
@@ -648,6 +967,7 @@ class ChatRepository {
             preview: formatMessagePreview(
               kind: message.kind,
               plaintext: plaintext,
+              isDeleted: message.deletedAt != null,
             ),
             kind: message.kind,
             senderId: message.senderId,
@@ -662,6 +982,76 @@ class ChatRepository {
             messageId: message.id,
             conversationId: message.conversationId,
             status: isViewing ? 'read' : 'delivered',
+          );
+        }
+
+      case WsMessageEditEvent(
+          :final conversationId,
+          :final messageId,
+          :final ciphertext,
+          :final nonce,
+          :final ephemeralPubKey,
+          :final editedAt,
+        ):
+        final existing = await db.getMessageById(messageId);
+        if (existing == null || existing.deletedAt != null) return;
+        String? plaintext = existing.senderId == selfId
+            ? existing.plaintext
+            : await _tryDecryptMessage(
+                selfId: selfId,
+                senderId: existing.senderId,
+                ciphertext: ciphertext,
+                nonce: nonce,
+                ephemeralPubKey: ephemeralPubKey,
+              );
+        plaintext ??= GroupE2eeEnvelope.isGroupCiphertext(ciphertext, nonce)
+            ? await GroupE2eeEnvelope.decrypt(
+                e2ee: e2ee,
+                selfUserId: selfId,
+                ciphertext: ciphertext,
+              )
+            : existing.plaintext;
+        if (plaintext == null) return;
+
+        await db.markMessageEdited(
+          id: messageId,
+          plaintext: plaintext,
+          editedAt: editedAt,
+          ciphertext: ciphertext,
+          nonce: nonce,
+          ephemeralPubKey: ephemeralPubKey,
+        );
+        final conv = await db.getConversationById(conversationId);
+        if (conv != null && conv.lastMessageId == messageId) {
+          await db.updateConversationPreview(
+            conversationId: conversationId,
+            messageId: messageId,
+            preview: formatMessagePreview(
+              kind: existing.kind,
+              plaintext: plaintext,
+            ),
+            kind: existing.kind,
+            senderId: existing.senderId,
+            createdAt: conv.lastMessageAt,
+          );
+        }
+
+      case WsMessageDeleteEvent(
+          :final conversationId,
+          :final messageId,
+          :final deletedAt,
+        ):
+        final existing = await db.getMessageById(messageId);
+        await db.markMessageDeleted(id: messageId, deletedAt: deletedAt);
+        final conv = await db.getConversationById(conversationId);
+        if (conv != null && conv.lastMessageId == messageId) {
+          await db.updateConversationPreview(
+            conversationId: conversationId,
+            messageId: messageId,
+            preview: 'Message deleted',
+            kind: existing?.kind ?? conv.lastMessageKind ?? 'text',
+            senderId: existing?.senderId ?? conv.lastMessageSenderId ?? '',
+            createdAt: conv.lastMessageAt,
           );
         }
 
@@ -691,7 +1081,7 @@ class ChatRepository {
           :final action,
         ):
         final msg = await db.getMessageById(messageId);
-        if (msg == null) return;
+        if (msg == null || msg.deletedAt != null) return;
         final updated = ReactionsCodec.applyEvent(
           existingJson: msg.reactionsJson,
           emoji: emoji,
@@ -730,137 +1120,227 @@ class ChatRepository {
     String? replyToId,
   }) async {
     final selfId = getSelfUserId();
-    if (selfId == null) throw StateError('Not authenticated.');
-
-    final conv = await db.getConversationById(conversationId);
-    if (conv == null) {
-      throw StateError('Conversation not found locally.');
-    }
+    if (selfId == null) return;
 
     final tempId = _uuid.v4();
     final now = DateTime.now().millisecondsSinceEpoch;
 
-    String ciphertext = '';
-    String nonce = '';
-    String? ephemeralPubKey;
-
-    if (conv.type == 'dm') {
-      final peerId = conv.peerUserId;
-      if (peerId == null) throw StateError('Missing DM recipient.');
-      final bundle = await _fetchKeyBundle(peerId);
-      final env = await e2ee.encryptForRecipient(
-        plaintext: encryptedBody,
-        recipientSignedPrekeyPubB64: bundle.signedPrekeyPub,
-        recipientIdentityPubKeyB64: bundle.identityPubKey,
-        recipientSignedPrekeySigB64: bundle.signedPrekeySig,
-      );
-      ciphertext = env.ciphertext;
-      nonce = env.nonce;
-      ephemeralPubKey = env.ephemeralPubKey;
-    } else {
-      final memberIds = await _getMemberIds(conversationId, selfId);
-      final bundles = await Future.wait(memberIds.map(_fetchKeyBundle));
-      ciphertext = await GroupE2eeEnvelope.encrypt(
-        e2ee: e2ee,
-        plaintext: encryptedBody,
-        recipientBundles: bundles,
-      );
-      nonce = GroupE2eeEnvelope.markerNonce;
-      ephemeralPubKey = null;
-    }
-
-    final optimistic = LocalMessagesCompanion(
-      id: Value('temp:$tempId'),
-      clientTempId: Value(tempId),
-      conversationId: Value(conversationId),
-      senderId: Value(selfId),
-      kind: Value(kind),
-      ciphertext: Value(ciphertext),
-      nonce: Value(nonce),
-      ephemeralPubKey: Value(ephemeralPubKey),
-      plaintext: Value(localPlaintext),
-      mediaId: Value(mediaId),
-      mediaLocalPath: Value(mediaLocalPath),
-      mediaKey: Value(mediaKey),
-      mediaNonce: Value(mediaNonce),
-      replyToId: Value(replyToId),
-      status: const Value('sending'),
-      createdAt: Value(now),
+    // Always write the optimistic 'sending' row (clock icon) immediately.
+    await _queueLocalPendingMessage(
+      tempId: tempId,
+      conversationId: conversationId,
+      selfId: selfId,
+      kind: kind,
+      localPlaintext: localPlaintext,
+      mediaId: mediaId,
+      mediaLocalPath: mediaLocalPath,
+      mediaKey: mediaKey,
+      mediaNonce: mediaNonce,
+      replyToId: replyToId,
+      createdAt: now,
     );
-    await db.upsertMessage(optimistic);
+
+    try {
+      await _deliverQueuedMessage(
+        tempId: tempId,
+        conversationId: conversationId,
+        kind: kind,
+        encryptedBody: encryptedBody,
+        localPlaintext: localPlaintext,
+        mediaId: mediaId,
+        mediaLocalPath: mediaLocalPath,
+        mediaKey: mediaKey,
+        mediaNonce: mediaNonce,
+        replyToId: replyToId,
+        createdAt: now,
+      );
+    } catch (err) {
+      if (_isOfflineError(err)) {
+        // Silent offline queue — stays in Drift with clock icon until reconnect.
+        return;
+      }
+      await db.updateMessageStatus(messageId: 'temp:$tempId', status: 'failed');
+      rethrow;
+    }
+  }
+
+  Future<void> _queueLocalPendingMessage({
+    required String tempId,
+    required String conversationId,
+    required String selfId,
+    required String kind,
+    required String localPlaintext,
+    String? mediaId,
+    String? mediaLocalPath,
+    String? mediaKey,
+    String? mediaNonce,
+    String? replyToId,
+    required int createdAt,
+  }) async {
+    await db.upsertMessage(
+      LocalMessagesCompanion(
+        id: Value('temp:$tempId'),
+        clientTempId: Value(tempId),
+        conversationId: Value(conversationId),
+        senderId: Value(selfId),
+        kind: Value(kind),
+        ciphertext: const Value(''),
+        nonce: const Value(''),
+        plaintext: Value(localPlaintext),
+        mediaId: Value(mediaId),
+        mediaLocalPath: Value(mediaLocalPath),
+        mediaKey: Value(mediaKey),
+        mediaNonce: Value(mediaNonce),
+        replyToId: Value(replyToId),
+        status: const Value('sending'),
+        createdAt: Value(createdAt),
+      ),
+    );
     await db.updateConversationPreview(
       conversationId: conversationId,
       messageId: 'temp:$tempId',
       preview: formatMessagePreview(kind: kind, plaintext: localPlaintext),
       kind: kind,
       senderId: selfId,
-      createdAt: now,
+      createdAt: createdAt,
+    );
+  }
+
+  Future<void> _deliverQueuedMessage({
+    required String tempId,
+    required String conversationId,
+    required String kind,
+    required String encryptedBody,
+    required String localPlaintext,
+    String? mediaId,
+    String? mediaLocalPath,
+    String? mediaKey,
+    String? mediaNonce,
+    String? replyToId,
+    required int createdAt,
+  }) async {
+    final selfId = getSelfUserId();
+    if (selfId == null) return;
+
+    final encrypted = await _encryptPayload(
+      conversationId: conversationId,
+      selfId: selfId,
+      plaintext: encryptedBody,
     );
 
     final sentViaWs = ws.sendMessage(
       conversationId: conversationId,
       kind: kind,
-      ciphertext: ciphertext,
-      nonce: nonce,
-      ephemeralPubKey: ephemeralPubKey,
+      ciphertext: encrypted.ciphertext,
+      nonce: encrypted.nonce,
+      ephemeralPubKey: encrypted.ephemeralPubKey,
       clientTempId: tempId,
       mediaId: mediaId,
       replyToId: replyToId,
     );
 
-    if (!sentViaWs) {
-      try {
-        final response = await api.post<Map<String, dynamic>>(
-          '/api/chat/conversations/$conversationId/messages',
-          data: <String, dynamic>{
-            'clientTempId': tempId,
-            'kind': kind,
-            'ciphertext': ciphertext,
-            'nonce': nonce,
-            'ephemeralPubKey': ?ephemeralPubKey,
-            'mediaId': ?mediaId,
-            'replyToId': ?replyToId,
-          },
-        );
-        final msg = response.data?['message'] as Map<String, dynamic>?;
-        if (msg != null) {
-          final serverId = msg['id'] as String;
-          await db.reconcileOptimisticMessage(
-            clientTempId: tempId,
-            serverMessage: LocalMessagesCompanion(
-              id: Value(serverId),
-              clientTempId: Value(tempId),
-              conversationId: Value(conversationId),
-              senderId: Value(selfId),
-              kind: Value(kind),
-              ciphertext: Value(ciphertext),
-              nonce: Value(nonce),
-              ephemeralPubKey: Value(ephemeralPubKey),
-              plaintext: Value(localPlaintext),
-              mediaId: Value(mediaId),
-              mediaLocalPath: Value(mediaLocalPath),
-              mediaKey: Value(mediaKey),
-              mediaNonce: Value(mediaNonce),
-              replyToId: Value(replyToId),
-              status: const Value('sent'),
-              expiresAt: Value((msg['expiresAt'] as num?)?.toInt()),
-              createdAt: Value((msg['createdAt'] as num?)?.toInt() ?? now),
-            ),
-          );
-          await db.updateConversationPreview(
-            conversationId: conversationId,
-            messageId: serverId,
-            preview: formatMessagePreview(kind: kind, plaintext: localPlaintext),
-            kind: kind,
-            senderId: selfId,
-            createdAt: (msg['createdAt'] as num?)?.toInt() ?? now,
-          );
-        }
-      } catch (_) {
-        await db.updateMessageStatus(messageId: 'temp:$tempId', status: 'failed');
-        rethrow;
-      }
+    if (sentViaWs) return;
+
+    final response = await api.post<Map<String, dynamic>>(
+      '/api/chat/conversations/$conversationId/messages',
+      data: <String, dynamic>{
+        'clientTempId': tempId,
+        'kind': kind,
+        'ciphertext': encrypted.ciphertext,
+        'nonce': encrypted.nonce,
+        'ephemeralPubKey': ?encrypted.ephemeralPubKey,
+        'mediaId': ?mediaId,
+        'replyToId': ?replyToId,
+      },
+    );
+    final msg = response.data?['message'] as Map<String, dynamic>?;
+    if (msg != null) {
+      final serverId = msg['id'] as String;
+      await db.reconcileOptimisticMessage(
+        clientTempId: tempId,
+        serverMessage: LocalMessagesCompanion(
+          id: Value(serverId),
+          clientTempId: Value(tempId),
+          conversationId: Value(conversationId),
+          senderId: Value(selfId),
+          kind: Value(kind),
+          ciphertext: Value(encrypted.ciphertext),
+          nonce: Value(encrypted.nonce),
+          ephemeralPubKey: Value(encrypted.ephemeralPubKey),
+          plaintext: Value(localPlaintext),
+          mediaId: Value(mediaId),
+          mediaLocalPath: Value(mediaLocalPath),
+          mediaKey: Value(mediaKey),
+          mediaNonce: Value(mediaNonce),
+          replyToId: Value(replyToId),
+          status: const Value('sent'),
+          expiresAt: Value((msg['expiresAt'] as num?)?.toInt()),
+          createdAt: Value((msg['createdAt'] as num?)?.toInt() ?? createdAt),
+        ),
+      );
+      await db.updateConversationPreview(
+        conversationId: conversationId,
+        messageId: serverId,
+        preview: formatMessagePreview(kind: kind, plaintext: localPlaintext),
+        kind: kind,
+        senderId: selfId,
+        createdAt: (msg['createdAt'] as num?)?.toInt() ?? createdAt,
+      );
     }
+  }
+
+  Future<({String ciphertext, String nonce, String? ephemeralPubKey})>
+      _encryptPayload({
+    required String conversationId,
+    required String selfId,
+    required String plaintext,
+  }) async {
+    final conv = await db.getConversationById(conversationId);
+    if (conv == null) {
+      throw StateError('Conversation not found locally.');
+    }
+
+    if (conv.type == 'dm') {
+      final peerId = conv.peerUserId;
+      if (peerId == null) throw StateError('Missing DM recipient.');
+      final bundle = await _fetchKeyBundle(peerId);
+      final valid = await e2ee.verifyPrekeyBundle(
+        identityPubKeyB64: bundle.identityPubKey,
+        signedPrekeyPubB64: bundle.signedPrekeyPub,
+        signedPrekeySigB64: bundle.signedPrekeySig,
+      );
+      if (!valid) {
+        throw StateError('Recipient signed prekey signature verification failed.');
+      }
+      // Dual-recipient envelope: encrypt once with random AES-256-GCM key and
+      // wrap for BOTH sender and recipient so history survives reinstalls.
+      final selfPrekeyPub = await e2ee.getSignedPrekeyPublicKey();
+      final ciphertext = await e2ee.encryptForMultiple(
+        plaintext: plaintext,
+        recipientPubKeys: <String, String>{
+          selfId: selfPrekeyPub,
+          peerId: bundle.signedPrekeyPub,
+        },
+      );
+      return (
+        ciphertext: ciphertext,
+        nonce: GroupE2eeEnvelope.markerNonce,
+        ephemeralPubKey: null,
+      );
+    }
+
+    final memberIds = await _getMemberIds(conversationId, selfId);
+    final bundles = await Future.wait(memberIds.map(_fetchKeyBundle));
+    final ciphertext = await GroupE2eeEnvelope.encrypt(
+      e2ee: e2ee,
+      plaintext: plaintext,
+      recipientBundles: bundles,
+    );
+    return (
+      ciphertext: ciphertext,
+      nonce: GroupE2eeEnvelope.markerNonce,
+      ephemeralPubKey: null,
+    );
   }
 
   Future<PeerKeyBundle> _fetchKeyBundle(String userId) async {
@@ -946,11 +1426,14 @@ class ChatRepository {
     if (ciphertext.isEmpty) return null;
 
     if (GroupE2eeEnvelope.isGroupCiphertext(ciphertext, nonce)) {
-      return GroupE2eeEnvelope.decrypt(
-        e2ee: e2ee,
-        selfUserId: selfId,
-        ciphertext: ciphertext,
-      );
+      try {
+        return await e2ee.decryptForSelf(
+          payloadJson: ciphertext,
+          selfUserId: selfId,
+        );
+      } catch (_) {
+        return null;
+      }
     }
 
     if (ephemeralPubKey == null || ephemeralPubKey.isEmpty) return null;
@@ -1008,7 +1491,9 @@ class ChatRepository {
       'image/png' => 'png',
       'audio/webm' => 'webm',
       'audio/ogg' => 'ogg',
-      'audio/mp4' => 'm4a',
+      'audio/mp4' || 'audio/m4a' || 'audio/x-m4a' => 'm4a',
+      'audio/aac' => 'aac',
+      'audio/mpeg' => 'mp3',
       'video/mp4' => 'mp4',
       _ => kind == 'voice' ? 'ogg' : 'bin',
     };
@@ -1036,7 +1521,8 @@ final messagesStreamProvider =
   return ref.watch(databaseProvider).watchMessages(conversationId);
 });
 
-/// Binds the WS event stream and periodic conversation sync while authenticated.
+/// Binds the WS event stream, reconnect conversation sync, and automatic
+/// offline pending-queue flushing while authenticated.
 final chatSyncControllerProvider = Provider<void>((ref) {
   final auth = ref.watch(authStateProvider);
   if (!auth.isAuthenticated) return;
@@ -1045,6 +1531,9 @@ final chatSyncControllerProvider = Provider<void>((ref) {
   final ws = ref.read(wsClientProvider);
 
   unawaited(repo.syncConversations().catchError((_) {}));
+  if (ws.isConnected) {
+    unawaited(repo.flushPendingMessages());
+  }
 
   final sub = ws.events.listen((event) {
     unawaited(
@@ -1063,6 +1552,7 @@ final chatSyncControllerProvider = Provider<void>((ref) {
 
   final statusSub = ws.statusStream.listen((status) {
     if (status == WsConnectionStatus.connected) {
+      unawaited(repo.flushPendingMessages());
       unawaited(repo.syncConversations().catchError((_) {}));
     }
   });

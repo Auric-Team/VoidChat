@@ -51,6 +51,9 @@ dependencies:
   just_audio: ^0.10.6
   intl: ^0.20.3
   uuid: ^4.7.0
+  camera: ^0.12.0+2
+  permission_handler: ^12.0.1
+  archive: ^4.0.4
 
 dev_dependencies:
   flutter_test:
@@ -64,6 +67,15 @@ dev_dependencies:
   flutter_lints: ^6.0.0
   drift_dev: ^2.34.0
   build_runner: ^2.15.1
+  flutter_launcher_icons: ^0.14.3
+
+flutter_launcher_icons:
+  android: true
+  ios: true
+  image_path: "assets/icon/voidchat_icon.jpg"
+  adaptive_icon_background: "#E6E6E6"
+  adaptive_icon_foreground: "assets/icon/voidchat_icon.jpg"
+  remove_alpha_ios: true
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec

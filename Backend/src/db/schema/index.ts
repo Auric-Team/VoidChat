@@ -19,6 +19,7 @@ export const users = sqliteTable(
     email: text("email"),
     recoveryHash: text("recovery_hash").notNull(),
     identityPubKey: text("identity_pub_key").notNull(),
+    encryptedKeyBackup: text("encrypted_key_backup"),
     createdAt: integer("created_at").notNull(),
   },
   (table) => [
@@ -149,6 +150,8 @@ export const messages = sqliteTable(
     ephemeralPubKey: text("ephemeral_pub_key"),
     mediaId: text("media_id").references(() => mediaObjects.id, { onDelete: "set null" }),
     replyToId: text("reply_to_id"),
+    editedAt: integer("edited_at"),
+    deletedAt: integer("deleted_at"),
     expiresAt: integer("expires_at"),
     createdAt: integer("created_at").notNull(),
   },

@@ -83,6 +83,8 @@ export const messagePayloadSchema = z.object({
   mediaId: z.string().nullable(),
   replyToId: z.string().nullable(),
   expiresAt: z.number().int().nullable(),
+  editedAt: z.number().int().nullable().optional(),
+  deletedAt: z.number().int().nullable().optional(),
   createdAt: z.number().int(),
   clientTempId: z.string().optional(),
 });
@@ -117,6 +119,23 @@ export const presenceServerFrameSchema = z.object({
   lastSeenAt: z.number().int().nullable(),
 });
 
+export const msgEditServerFrameSchema = z.object({
+  type: z.literal("msg.edit"),
+  conversationId: z.string(),
+  messageId: z.string(),
+  ciphertext: z.string(),
+  nonce: z.string(),
+  ephemeralPubKey: z.string().nullable(),
+  editedAt: z.number().int(),
+});
+
+export const msgDeleteServerFrameSchema = z.object({
+  type: z.literal("msg.delete"),
+  conversationId: z.string(),
+  messageId: z.string(),
+  deletedAt: z.number().int(),
+});
+
 export const reactionServerFrameSchema = z.object({
   type: z.literal("msg.reaction"),
   conversationId: z.string(),
@@ -142,6 +161,8 @@ export const pongServerFrameSchema = z.object({
 export const serverFrameSchema = z.discriminatedUnion("type", [
   msgNewServerFrameSchema,
   msgAckServerFrameSchema,
+  msgEditServerFrameSchema,
+  msgDeleteServerFrameSchema,
   typingServerFrameSchema,
   presenceServerFrameSchema,
   reactionServerFrameSchema,

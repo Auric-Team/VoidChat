@@ -1,11 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inflateRawSync } from "node:zlib";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "voidchat-test-"));
 const testDbPath = join(tempRoot, "voidchat.sqlite");
 const testMediaDir = join(tempRoot, "media");
+const testUpdateDir = join(tempRoot, "update");
+const testUpdateCacheDir = join(tempRoot, "update-cache");
 
 process.env.NODE_ENV = "test";
 process.env.DB_PATH = testDbPath;
@@ -18,6 +21,7 @@ const { sqlite, db } = await import("../src/db/client");
 const { stories, streaks } = await import("../src/db/schema/index");
 const { getPresenceRecipients } = await import("../src/modules/chat/service");
 const { LocalDiskMediaStorage } = await import("../src/modules/media/storage");
+const { crc32 } = await import("../src/modules/updates/zip_builder");
 const { runExpiryPass } = await import("../src/workers/expiry");
 const { startServer } = await import("../src/index");
 const { WsHub } = await import("../src/ws/hub");
@@ -150,6 +154,10 @@ beforeAll(() => {
     mediaStorage,
     maxMediaBytes: 1024 * 1024,
     enableLogger: false,
+    updates: {
+      updateDir: testUpdateDir,
+      cacheDir: testUpdateCacheDir,
+    },
   });
   baseUrl = `http://127.0.0.1:${running.server.port}`;
   wsBaseUrl = `ws://127.0.0.1:${running.server.port}`;
@@ -735,5 +743,544 @@ describe("VoidChat Backend Phase 1", () => {
     expect(closedCode).toBe(1001);
     expect(offlineEvents).toEqual(["stale-user"]);
     expect(testHub.isOnline("stale-user")).toBe(false);
+  });
+
+  test("username availability check, edit, and 409 duplicate rejection", async () => {
+    // Invalid username format.
+    const invalidRes = await api("/api/users/check-username?username=ab", {}, alice.accessToken);
+    expect(invalidRes.status).toBe(200);
+    const invalidBody = (await invalidRes.json()) as { available: boolean; reason?: string };
+    expect(invalidBody.available).toBe(false);
+    expect(invalidBody.reason).toBeTruthy();
+
+    // Taken by Bob.
+    const takenRes = await api("/api/users/check-username?username=bob", {}, alice.accessToken);
+    expect(takenRes.status).toBe(200);
+    expect(((await takenRes.json()) as { available: boolean }).available).toBe(false);
+
+    // Own username counts as available.
+    const selfRes = await api("/api/users/check-username?username=ALICE", {}, alice.accessToken);
+    expect(selfRes.status).toBe(200);
+    expect(((await selfRes.json()) as { available: boolean }).available).toBe(true);
+
+    // Fresh username available.
+    const freshRes = await api("/api/users/check-username?username=alice_v2", {}, alice.accessToken);
+    expect(freshRes.status).toBe(200);
+    expect(((await freshRes.json()) as { available: boolean }).available).toBe(true);
+
+    // Attempting to take Bob's username returns 409.
+    const dupPatch = await api(
+      "/api/users/me",
+      { method: "PATCH", body: JSON.stringify({ username: "bob" }) },
+      alice.accessToken,
+    );
+    expect(dupPatch.status).toBe(409);
+
+    // Updating to alice_v2 succeeds, then revert back to alice.
+    const okPatch = await api(
+      "/api/users/me",
+      { method: "PATCH", body: JSON.stringify({ username: "alice_v2" }) },
+      alice.accessToken,
+    );
+    expect(okPatch.status).toBe(200);
+    expect(((await okPatch.json()) as { user: { username: string } }).user.username).toBe("alice_v2");
+
+    const revertPatch = await api(
+      "/api/users/me",
+      { method: "PATCH", body: JSON.stringify({ username: "alice" }) },
+      alice.accessToken,
+    );
+    expect(revertPatch.status).toBe(200);
+  });
+
+  test("message edit & delete with sender authz and live WS fanout", async () => {
+    const aliceWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${alice.accessToken}`);
+    const bobWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${bob.accessToken}`);
+
+    try {
+      const sendRes = await api(
+        `/api/chat/conversations/${dmId}/messages`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            kind: "text",
+            ciphertext: "orig-cipher",
+            nonce: "orig-nonce",
+            ephemeralPubKey: "orig-eph",
+          }),
+        },
+        alice.accessToken,
+      );
+      expect(sendRes.status).toBe(201);
+      const created = (await sendRes.json()) as { message: { id: string } };
+      const msgId = created.message.id;
+
+      // Bob cannot edit or delete Alice's message.
+      const bobEdit = await api(
+        `/api/chat/messages/${msgId}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ ciphertext: "pwn", nonce: "n" }),
+        },
+        bob.accessToken,
+      );
+      expect(bobEdit.status).toBe(403);
+      const bobDelete = await api(`/api/chat/messages/${msgId}`, { method: "DELETE" }, bob.accessToken);
+      expect(bobDelete.status).toBe(403);
+
+      // Alice edits -> both WS sockets receive msg.edit.
+      const editRes = await api(
+        `/api/chat/messages/${msgId}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            ciphertext: "edited-cipher",
+            nonce: "edited-nonce",
+            ephemeralPubKey: "edited-eph",
+          }),
+        },
+        alice.accessToken,
+      );
+      expect(editRes.status).toBe(200);
+      const editData = (await editRes.json()) as { editedAt: number };
+      expect(editData.editedAt).toBeGreaterThan(0);
+
+      const bobEditFrame = await bobWs.waitFor(
+        (f) => f.type === "msg.edit" && f.messageId === msgId,
+      );
+      expect(bobEditFrame.ciphertext).toBe("edited-cipher");
+      expect(bobEditFrame.editedAt).toBe(editData.editedAt);
+
+      // Alice deletes -> both WS sockets receive msg.delete.
+      const delRes = await api(`/api/chat/messages/${msgId}`, { method: "DELETE" }, alice.accessToken);
+      expect(delRes.status).toBe(200);
+      const delData = (await delRes.json()) as { deletedAt: number };
+      expect(delData.deletedAt).toBeGreaterThan(0);
+
+      const bobDelFrame = await bobWs.waitFor(
+        (f) => f.type === "msg.delete" && f.messageId === msgId,
+      );
+      expect(bobDelFrame.deletedAt).toBe(delData.deletedAt);
+
+      // Editing a deleted message is rejected.
+      const editAfterDel = await api(
+        `/api/chat/messages/${msgId}`,
+        { method: "PATCH", body: JSON.stringify({ ciphertext: "late", nonce: "n" }) },
+        alice.accessToken,
+      );
+      expect(editAfterDel.status).toBe(400);
+
+      // History exposes editedAt and deletedAt with cleared ciphertext.
+      const histRes = await api(`/api/chat/conversations/${dmId}/messages?limit=5`, {}, bob.accessToken);
+      const hist = (await histRes.json()) as {
+        messages: Array<{ id: string; ciphertext: string; editedAt: number | null; deletedAt: number | null }>;
+      };
+      const row = hist.messages.find((m) => m.id === msgId);
+      expect(row?.ciphertext).toBe("");
+      expect(row?.editedAt).toBe(editData.editedAt);
+      expect(row?.deletedAt).toBe(delData.deletedAt);
+    } finally {
+      aliceWs.close();
+      bobWs.close();
+    }
+  });
+
+  test("audio/mp4 upload and public vs encrypted media authorization", async () => {
+    const audioForm = new FormData();
+    audioForm.append(
+      "file",
+      new File([new Uint8Array([0, 0, 0, 16, 102, 116, 121, 112])], "voice.m4a", {
+        type: "audio/mp4",
+      }),
+    );
+    audioForm.append("isEncrypted", "false");
+    const audioRes = await api("/api/media/upload", { method: "POST", body: audioForm }, alice.accessToken);
+    expect(audioRes.status).toBe(201);
+    const audioData = (await audioRes.json()) as { media: { id: string; mimeType: string } };
+    expect(audioData.media.mimeType).toBe("audio/mp4");
+
+    // Any authenticated user (Charlie) can read non-encrypted media.
+    const charlieRead = await api(`/api/media/${audioData.media.id}`, {}, charlie.accessToken);
+    expect(charlieRead.status).toBe(200);
+    await charlieRead.arrayBuffer();
+
+    // Encrypted media remains strictly restricted.
+    const encForm = new FormData();
+    encForm.append("file", new File([new TextEncoder().encode("secret")], "v.bin", { type: "audio/mp4" }));
+    encForm.append("isEncrypted", "true");
+    const encRes = await api("/api/media/upload", { method: "POST", body: encForm }, alice.accessToken);
+    expect(encRes.status).toBe(201);
+    const encId = ((await encRes.json()) as { media: { id: string } }).media.id;
+    const denied = await api(`/api/media/${encId}`, {}, charlie.accessToken);
+    expect(denied.status).toBe(403);
+    await denied.body?.cancel();
+  });
+
+  test("stories CRUD, view tracking, viewer authz, and delete", async () => {
+    const pubForm = new FormData();
+    pubForm.append("file", new File([new Uint8Array([1, 2, 3, 4])], "story.webp", { type: "image/webp" }));
+    pubForm.append("isEncrypted", "false");
+    const upRes = await api("/api/media/upload", { method: "POST", body: pubForm }, alice.accessToken);
+    expect(upRes.status).toBe(201);
+    const mediaId = ((await upRes.json()) as { media: { id: string } }).media.id;
+
+    // Create story.
+    const createRes = await api(
+      "/api/stories",
+      { method: "POST", body: JSON.stringify({ mediaId, caption: "late night build" }) },
+      alice.accessToken,
+    );
+    expect(createRes.status).toBe(201);
+    const storyId = ((await createRes.json()) as { story: { id: string } }).story.id;
+
+    // Bob lists stories -> Alice visible with viewedByMe=false.
+    const bobList1 = await api("/api/stories", {}, bob.accessToken);
+    expect(bobList1.status).toBe(200);
+    const g1 = (await bobList1.json()) as {
+      groups: Array<{ author: { id: string }; hasUnviewed: boolean; stories: Array<{ id: string; viewedByMe: boolean }> }>;
+    };
+    const aliceGroup = g1.groups.find((g) => g.author.id === alice.user.id);
+    expect(aliceGroup?.hasUnviewed).toBe(true);
+    expect(aliceGroup?.stories[0]?.viewedByMe).toBe(false);
+
+    // Bob views story idempotently.
+    expect((await api(`/api/stories/${storyId}/view`, { method: "POST" }, bob.accessToken)).status).toBe(200);
+    expect((await api(`/api/stories/${storyId}/view`, { method: "POST" }, bob.accessToken)).status).toBe(200);
+
+    // Bob cannot read viewers or delete Alice's story.
+    expect((await api(`/api/stories/${storyId}/viewers`, {}, bob.accessToken)).status).toBe(403);
+    expect((await api(`/api/stories/${storyId}`, { method: "DELETE" }, bob.accessToken)).status).toBe(403);
+
+    // Alice sees Bob in viewer list and viewCount=1.
+    const viewersRes = await api(`/api/stories/${storyId}/viewers`, {}, alice.accessToken);
+    expect(viewersRes.status).toBe(200);
+    const viewersData = (await viewersRes.json()) as { viewers: Array<{ userId: string }> };
+    expect(viewersData.viewers.length).toBe(1);
+    expect(viewersData.viewers[0]?.userId).toBe(bob.user.id);
+
+    const aliceList = await api("/api/stories", {}, alice.accessToken);
+    const aliceGroups = ((await aliceList.json()) as {
+      groups: Array<{ author: { id: string }; stories: Array<{ id: string; viewCount?: number }> }>;
+    }).groups;
+    expect(aliceGroups[0]?.author.id).toBe(alice.user.id);
+    expect(aliceGroups[0]?.stories[0]?.viewCount).toBe(1);
+
+    // Alice deletes story.
+    expect((await api(`/api/stories/${storyId}`, { method: "DELETE" }, alice.accessToken)).status).toBe(200);
+  });
+
+  test("feed posts, likes, saves, comments, filtering, and delete", async () => {
+    const pubForm = new FormData();
+    pubForm.append("file", new File([new Uint8Array([9, 8, 7, 6])], "post.webp", { type: "image/webp" }));
+    pubForm.append("isEncrypted", "false");
+    const upRes = await api("/api/media/upload", { method: "POST", body: pubForm }, alice.accessToken);
+    expect(upRes.status).toBe(201);
+    const mediaId = ((await upRes.json()) as { media: { id: string } }).media.id;
+
+    // Create post.
+    const createRes = await api(
+      "/api/feed/posts",
+      { method: "POST", body: JSON.stringify({ mediaIds: [mediaId], caption: "first shot", kind: "photo" }) },
+      alice.accessToken,
+    );
+    expect(createRes.status).toBe(201);
+    const postId = ((await createRes.json()) as { post: { id: string } }).post.id;
+
+    // Like toggle on.
+    const likeOn = await api(`/api/feed/posts/${postId}/like`, { method: "POST" }, bob.accessToken);
+    expect(likeOn.status).toBe(200);
+    expect(await likeOn.json()).toEqual({ liked: true, likeCount: 1 });
+
+    // Save toggle on.
+    const saveOn = await api(`/api/feed/posts/${postId}/save`, { method: "POST" }, bob.accessToken);
+    expect(saveOn.status).toBe(200);
+    expect(await saveOn.json()).toEqual({ saved: true });
+
+    // Comment add & list.
+    const commentRes = await api(
+      `/api/feed/posts/${postId}/comments`,
+      { method: "POST", body: JSON.stringify({ body: "clean frame" }) },
+      bob.accessToken,
+    );
+    expect(commentRes.status).toBe(201);
+
+    const commentsRes = await api(`/api/feed/posts/${postId}/comments`, {}, alice.accessToken);
+    expect(commentsRes.status).toBe(200);
+    const commentsData = (await commentsRes.json()) as { comments: Array<{ body: string }> };
+    expect(commentsData.comments.length).toBe(1);
+    expect(commentsData.comments[0]?.body).toBe("clean frame");
+
+    // Feed list reflects counts and flags for Bob.
+    const feedRes = await api(`/api/feed?userId=${alice.user.id}`, {}, bob.accessToken);
+    expect(feedRes.status).toBe(200);
+    const feedData = (await feedRes.json()) as {
+      posts: Array<{
+        id: string;
+        likeCount: number;
+        commentCount: number;
+        likedByMe: boolean;
+        savedByMe: boolean;
+      }>;
+    };
+    const p = feedData.posts.find((item) => item.id === postId);
+    expect(p?.likeCount).toBe(1);
+    expect(p?.commentCount).toBe(1);
+    expect(p?.likedByMe).toBe(true);
+    expect(p?.savedByMe).toBe(true);
+
+    // Non-author cannot delete.
+    expect((await api(`/api/feed/posts/${postId}`, { method: "DELETE" }, bob.accessToken)).status).toBe(403);
+
+    // Like/save toggle off.
+    expect(await (await api(`/api/feed/posts/${postId}/like`, { method: "POST" }, bob.accessToken)).json()).toEqual({
+      liked: false,
+      likeCount: 0,
+    });
+    expect(await (await api(`/api/feed/posts/${postId}/save`, { method: "POST" }, bob.accessToken)).json()).toEqual({
+      saved: false,
+    });
+
+    // Author deletes post.
+    expect((await api(`/api/feed/posts/${postId}`, { method: "DELETE" }, alice.accessToken)).status).toBe(200);
+  });
+
+  test("encryptedKeyBackup on register, login, and PUT/GET /api/auth/key-backup", async () => {
+    const initialBackup = JSON.stringify({
+      v: 1,
+      salt: "c2FsdDEyMzQ1Njc4OTA=",
+      nonce: "bm9uY2UxMjM0NTY=",
+      ct: "Y2lwaGVydGV4dC1pbml0aWFs",
+    });
+
+    const regRes = await api("/api/auth/register", {
+      method: "POST",
+      body: JSON.stringify({
+        username: "backup_user",
+        displayName: "Backup User",
+        password: "strong-password-123",
+        identityPubKey: "id-pub-backup-0123456789abcdef",
+        signedPrekeyPub: "spk-pub-backup-0123456789abcdef",
+        signedPrekeySig: "spk-sig-backup-0123456789abcdef",
+        encryptedKeyBackup: initialBackup,
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const regData = (await regRes.json()) as { accessToken: string };
+
+    // Unauthenticated access rejected.
+    expect((await api("/api/auth/key-backup")).status).toBe(401);
+
+    // Login returns stored encryptedKeyBackup.
+    const loginRes = await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username: "backup_user", password: "strong-password-123" }),
+    });
+    expect(loginRes.status).toBe(200);
+    const loginData = (await loginRes.json()) as {
+      accessToken: string;
+      encryptedKeyBackup: string | null;
+    };
+    expect(loginData.encryptedKeyBackup).toBe(initialBackup);
+
+    // GET returns initialBackup.
+    const get1 = await api("/api/auth/key-backup", {}, regData.accessToken);
+    expect(get1.status).toBe(200);
+    expect(await get1.json()).toEqual({ encryptedKeyBackup: initialBackup });
+
+    // PUT updates backup and subsequent GET + login reflect update.
+    const rotatedBackup = JSON.stringify({
+      v: 1,
+      salt: "cm90YXRlZC1zYWx0",
+      nonce: "cm90YXRlZC1ub25jZQ==",
+      ct: "Y2lwaGVydGV4dC1yb3RhdGVk",
+    });
+    const putRes = await api(
+      "/api/auth/key-backup",
+      { method: "PUT", body: JSON.stringify({ encryptedKeyBackup: rotatedBackup }) },
+      loginData.accessToken,
+    );
+    expect(putRes.status).toBe(200);
+    expect(await putRes.json()).toEqual({ ok: true });
+
+    const get2 = await api("/api/auth/key-backup", {}, loginData.accessToken);
+    expect(get2.status).toBe(200);
+    expect(await get2.json()).toEqual({ encryptedKeyBackup: rotatedBackup });
+
+    const login2 = await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username: "backup_user", password: "strong-password-123" }),
+    });
+    const login2Data = (await login2.json()) as { encryptedKeyBackup: string | null };
+    expect(login2Data.encryptedKeyBackup).toBe(rotatedBackup);
+  });
+
+  test("auto-update latest selection, ZIP cache cleanup, and 3-part Range download", async () => {
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(testUpdateDir, { recursive: true });
+
+    // Empty dir -> available: false.
+    const emptyRes = await api("/api/updates/latest");
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toEqual({ available: false });
+
+    // Drop v1 APK.
+    const v1Path = join(testUpdateDir, "voidchat-v1.apk");
+    const v1Bytes = new TextEncoder().encode("VOIDCHAT-APK-V1-".repeat(120));
+    writeFileSync(v1Path, v1Bytes);
+    const t1 = new Date(Date.now() - 20_000);
+    utimesSync(v1Path, t1, t1);
+
+    const latest1Res = await api("/api/updates/latest");
+    expect(latest1Res.status).toBe(200);
+    const latest1 = (await latest1Res.json()) as {
+      available: boolean;
+      versionId: string;
+      fileName: string;
+      uploadedAtMs: number;
+      apkSizeBytes: number;
+      apkSha256: string;
+      zipSizeBytes: number;
+      zipSha256: string;
+      downloadUrl: string;
+    };
+    expect(latest1.available).toBe(true);
+    expect(latest1.fileName).toBe("voidchat-v1.apk");
+    expect(latest1.apkSizeBytes).toBe(v1Bytes.byteLength);
+
+    // Drop v2 APK with newer mtime and mixed data (ensures zip size > 300 bytes for 3-part range).
+    const v2Path = join(testUpdateDir, "voidchat-v2.apk");
+    const v2Chunks: Uint8Array[] = [];
+    for (let i = 0; i < 64; i++) {
+      v2Chunks.push(new TextEncoder().encode(`PK-V2-${i.toString(16).padStart(4, "0")}-${(i * 2654435761) >>> 0}-`));
+    }
+    const v2TotalLen = v2Chunks.reduce((acc, c) => acc + c.byteLength, 0);
+    const v2Bytes = new Uint8Array(v2TotalLen);
+    let writeOffset = 0;
+    for (const chunk of v2Chunks) {
+      v2Bytes.set(chunk, writeOffset);
+      writeOffset += chunk.byteLength;
+    }
+    // Add uncompressible tail bytes to keep ZIP > 300 bytes.
+    const rawTail = new Uint8Array(512);
+    crypto.getRandomValues(rawTail);
+    const v2Full = new Uint8Array(v2Bytes.byteLength + rawTail.byteLength);
+    v2Full.set(v2Bytes, 0);
+    v2Full.set(rawTail, v2Bytes.byteLength);
+    writeFileSync(v2Path, v2Full);
+    const t2 = new Date(Date.now() - 2_000);
+    utimesSync(v2Path, t2, t2);
+
+    const latest2Res = await api("/api/updates/latest");
+    expect(latest2Res.status).toBe(200);
+    const latest2 = (await latest2Res.json()) as typeof latest1;
+    expect(latest2.available).toBe(true);
+    expect(latest2.fileName).toBe("voidchat-v2.apk");
+    expect(latest2.versionId).not.toBe(latest1.versionId);
+    expect(latest2.zipSizeBytes).toBeGreaterThan(300);
+
+    // Stale v1 cached zip cleaned up.
+    const cacheFiles = readdirSync(testUpdateCacheDir);
+    expect(cacheFiles).toEqual([`${latest2.versionId}.zip`]);
+
+    // Traversal / invalid versionId returns 400.
+    expect((await api("/api/updates/download/..%2Fsecret")).status).toBe(400);
+    expect((await api("/api/updates/download/999-deadbeef0000")).status).toBe(404);
+
+    // Invalid ranges return 416.
+    const oobRes = await api(latest2.downloadUrl, {
+      headers: { Range: `bytes=${latest2.zipSizeBytes}-` },
+    });
+    expect(oobRes.status).toBe(416);
+    expect(oobRes.headers.get("content-range")).toBe(`bytes */${latest2.zipSizeBytes}`);
+
+    const badRangeRes = await api(latest2.downloadUrl, {
+      headers: { Range: "bytes=10abc-20" },
+    });
+    expect(badRangeRes.status).toBe(416);
+
+    // 3-part Range download: 0-99, 100-249, 250-
+    const p1Res = await api(latest2.downloadUrl, { headers: { Range: "bytes=0-99" } });
+    expect(p1Res.status).toBe(206);
+    expect(p1Res.headers.get("content-range")).toBe(`bytes 0-99/${latest2.zipSizeBytes}`);
+    expect(p1Res.headers.get("content-length")).toBe("100");
+    expect(p1Res.headers.get("accept-ranges")).toBe("bytes");
+    expect(p1Res.headers.get("x-content-sha256")).toBe(latest2.zipSha256);
+    const p1 = new Uint8Array(await p1Res.arrayBuffer());
+
+    const p2Res = await api(latest2.downloadUrl, { headers: { Range: "bytes=100-249" } });
+    expect(p2Res.status).toBe(206);
+    expect(p2Res.headers.get("content-range")).toBe(`bytes 100-249/${latest2.zipSizeBytes}`);
+    expect(p2Res.headers.get("content-length")).toBe("150");
+    const p2 = new Uint8Array(await p2Res.arrayBuffer());
+
+    const p3Res = await api(latest2.downloadUrl, { headers: { Range: "bytes=250-" } });
+    expect(p3Res.status).toBe(206);
+    expect(p3Res.headers.get("content-range")).toBe(
+      `bytes 250-${latest2.zipSizeBytes - 1}/${latest2.zipSizeBytes}`,
+    );
+    const p3 = new Uint8Array(await p3Res.arrayBuffer());
+
+    const reassembled = new Uint8Array(p1.byteLength + p2.byteLength + p3.byteLength);
+    reassembled.set(p1, 0);
+    reassembled.set(p2, p1.byteLength);
+    reassembled.set(p3, p1.byteLength + p2.byteLength);
+    expect(reassembled.byteLength).toBe(latest2.zipSizeBytes);
+
+    const zipHasher = new Bun.CryptoHasher("sha256");
+    zipHasher.update(reassembled);
+    expect(zipHasher.digest("hex")).toBe(latest2.zipSha256);
+
+    // Parse ZIP local file header & decompress/verify byte-exact APK matching apkSha256.
+    const view = new DataView(reassembled.buffer, reassembled.byteOffset, reassembled.byteLength);
+    expect(view.getUint32(0, true)).toBe(0x04034b50);
+    const method = view.getUint16(8, true);
+    const expectedCrc = view.getUint32(14, true);
+    const compSize = view.getUint32(18, true);
+    const uncompSize = view.getUint32(22, true);
+    const nameLen = view.getUint16(26, true);
+    const extraLen = view.getUint16(28, true);
+    const entryName = new TextDecoder().decode(reassembled.subarray(30, 30 + nameLen));
+    expect(entryName).toBe("voidchat-v2.apk");
+    const payloadStart = 30 + nameLen + extraLen;
+    const payload = reassembled.subarray(payloadStart, payloadStart + compSize);
+    const extracted = method === 8 ? new Uint8Array(inflateRawSync(payload)) : payload;
+    expect(extracted.byteLength).toBe(uncompSize);
+    expect(crc32(extracted)).toBe(expectedCrc);
+
+    const apkHasher = new Bun.CryptoHasher("sha256");
+    apkHasher.update(extracted);
+    expect(apkHasher.digest("hex")).toBe(latest2.apkSha256);
+
+    // Verify full 200 download + ETag 304.
+    const fullRes = await api(latest2.downloadUrl);
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.headers.get("accept-ranges")).toBe("bytes");
+    const etag = fullRes.headers.get("etag");
+    expect(etag).toBe(`"${latest2.zipSha256}"`);
+    await fullRes.arrayBuffer();
+
+    const notModRes = await api(latest2.downloadUrl, {
+      headers: { "If-None-Match": etag! },
+    });
+    expect(notModRes.status).toBe(304);
+
+    // Direct APK download endpoint supports Range 206, APK MIME, attachment filename, and SHA-256 header.
+    const apkPartialRes = await api("/api/updates/apk", {
+      headers: { Range: "bytes=0-3" },
+    });
+    expect(apkPartialRes.status).toBe(206);
+    expect(apkPartialRes.headers.get("content-type")).toBe("application/vnd.android.package-archive");
+    expect(apkPartialRes.headers.get("content-disposition")).toBe(
+      'attachment; filename="voidchat-v2.apk"',
+    );
+    expect(apkPartialRes.headers.get("content-range")).toBe(`bytes 0-3/${latest2.apkSizeBytes}`);
+    expect(apkPartialRes.headers.get("x-content-sha256")).toBe(latest2.apkSha256);
+    const apkPrefix = new Uint8Array(await apkPartialRes.arrayBuffer());
+    expect(new TextDecoder().decode(apkPrefix)).toBe("PK-V");
+
+    const apkBadRange = await api("/api/updates/apk", {
+      headers: { Range: `bytes=${latest2.apkSizeBytes}-` },
+    });
+    expect(apkBadRange.status).toBe(416);
   });
 });

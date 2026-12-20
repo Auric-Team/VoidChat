@@ -1,5 +1,3 @@
-import 'package:flutter/foundation.dart';
-
 /// Environment-configurable API and WebSocket endpoints.
 ///
 /// Override at build/run time with:
@@ -11,13 +9,7 @@ abstract final class ApiConfig {
     if (_definedApiUrl.isNotEmpty) {
       return _stripTrailingSlash(_definedApiUrl);
     }
-    if (kIsWeb) {
-      return 'http://localhost:3000';
-    }
-    return switch (defaultTargetPlatform) {
-      TargetPlatform.android => 'http://192.168.31.116:3000',
-      _ => 'http://localhost:3000',
-    };
+    return 'http://82.41.67.10:1111';
   }
 
   static String get wsUrl {
@@ -28,6 +20,18 @@ abstract final class ApiConfig {
   }
 
   static String mediaUrl(String mediaId) => '$baseUrl/api/media/$mediaId';
+
+  static String resolveUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return trimmed;
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return trimmed;
+    }
+    if (trimmed.startsWith('/')) {
+      return '$baseUrl$trimmed';
+    }
+    return '$baseUrl/$trimmed';
+  }
 
   static String _stripTrailingSlash(String value) {
     var result = value.trim();

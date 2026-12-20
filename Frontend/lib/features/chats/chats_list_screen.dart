@@ -43,6 +43,7 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
     final wsStatus = ref.watch(wsStatusProvider).asData?.value;
     final typingMap = ref.watch(typingUsersProvider);
     final selfId = ref.watch(authStateProvider).session?.userId;
+    final authHeaders = ref.watch(authHeadersProvider).asData?.value;
 
     return Scaffold(
       appBar: AppBar(
@@ -187,6 +188,7 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
                         conversation: conv,
                         selfId: selfId,
                         isTyping: isTyping,
+                        httpHeaders: authHeaders,
                         onTap: () => context.push('/chat/${conv.id}'),
                       );
                     },
@@ -217,11 +219,13 @@ class _ConversationTile extends StatelessWidget {
     required this.selfId,
     required this.isTyping,
     required this.onTap,
+    this.httpHeaders,
   });
 
   final LocalConversation conversation;
   final String? selfId;
   final bool isTyping;
+  final Map<String, String>? httpHeaders;
   final VoidCallback onTap;
 
   @override
@@ -263,6 +267,7 @@ class _ConversationTile extends StatelessWidget {
             VoidAvatar(
               displayName: name,
               imageUrl: avatarUrl,
+              httpHeaders: httpHeaders,
               size: 48,
               isOnline: !isGroup && conversation.isOnline,
               showOnlineIndicator: !isGroup,

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
@@ -123,13 +124,21 @@ class E2eeService {
 
   static final List<int> _hkdfSalt = utf8.encode('voidchat-e2ee-v1');
   static final List<int> _hkdfMsgInfo = utf8.encode('voidchat-msg-aes256gcm');
+  static const int _backupPbkdf2Iterations = 100000;
+  static const int _backupSaltLength = 16;
 
   final KeyVault _vault;
   final Ed25519 _ed25519 = Ed25519();
   final X25519 _x25519 = X25519();
   final AesGcm _aesGcm = AesGcm.with256bits();
   final Hkdf _hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
+  final Pbkdf2 _pbkdf2 = Pbkdf2(
+    macAlgorithm: Hmac.sha256(),
+    iterations: _backupPbkdf2Iterations,
+    bits: 256,
+  );
   final Sha256 _sha256 = Sha256();
+  final math.Random _csprng = math.Random.secure();
 
   static const int _gcmMacLength = 16;
 
@@ -399,6 +408,180 @@ class E2eeService {
       groups.add(hex.substring(i, i + 4));
     }
     return groups.join(' ');
+  }
+
+  /// Encrypts a message once with a random AES-256-GCM key and wraps that key
+  /// for every participant's X25519 signed prekey (`userId -> signedPrekeyPubB64`).
+  ///
+  /// Include both `self` and `peer` for 1:1 DMs so either side can decrypt
+  /// historical messages after reinstall or on a second device.
+  /// Returns a JSON envelope string compatible with [decryptForSelf] and
+  /// `GroupE2eeEnvelope.decrypt`.
+  Future<String> encryptForMultiple({
+    required String plaintext,
+    required Map<String, String> recipientPubKeys,
+  }) async {
+    if (recipientPubKeys.isEmpty) {
+      throw ArgumentError.value(
+        recipientPubKeys,
+        'recipientPubKeys',
+        'At least one recipient public key is required.',
+      );
+    }
+
+    final blob = await encryptMediaBlob(
+      Uint8List.fromList(utf8.encode(plaintext)),
+    );
+    final keyPayload = jsonEncode(<String, String>{
+      'k': blob.keyBase64,
+      'n': blob.nonceBase64,
+    });
+
+    final wrapped = <String, Map<String, String>>{};
+    for (final entry in recipientPubKeys.entries) {
+      final env = await encryptForRecipient(
+        plaintext: keyPayload,
+        recipientSignedPrekeyPubB64: entry.value,
+      );
+      wrapped[entry.key] = <String, String>{
+        'ct': env.ciphertext,
+        'n': env.nonce,
+        'epk': env.ephemeralPubKey,
+      };
+    }
+
+    return jsonEncode(<String, dynamic>{
+      'v': 1,
+      'grp': true,
+      'ct': base64Encode(blob.ciphertextBytes),
+      'n': blob.nonceBase64,
+      'keys': wrapped,
+    });
+  }
+
+  /// Decrypts a multi-recipient envelope produced by [encryptForMultiple] (or
+  /// `GroupE2eeEnvelope.encrypt`) addressed to [selfUserId].
+  Future<String> decryptForSelf({
+    required String payloadJson,
+    required String selfUserId,
+  }) async {
+    final decoded = jsonDecode(payloadJson);
+    if (decoded is! Map<String, dynamic> || decoded['grp'] != true) {
+      throw const FormatException('Invalid multi-recipient E2EE envelope.');
+    }
+    final keys = decoded['keys'];
+    if (keys is! Map<String, dynamic>) {
+      throw const FormatException('Missing wrapped keys map.');
+    }
+    final mine = keys[selfUserId];
+    if (mine is! Map<String, dynamic>) {
+      throw StateError('No wrapped message key found for user $selfUserId.');
+    }
+
+    final unwrappedJson = await decryptFromSender(
+      ciphertextB64: mine['ct'] as String,
+      nonceB64: mine['n'] as String,
+      ephemeralPubKeyB64: mine['epk'] as String,
+    );
+    final keyMap = jsonDecode(unwrappedJson) as Map<String, dynamic>;
+    final clearBytes = await decryptMediaBlob(
+      ciphertextBytes: base64Decode(decoded['ct'] as String),
+      keyBase64: keyMap['k'] as String,
+      nonceBase64: keyMap['n'] as String,
+    );
+    return utf8.decode(clearBytes);
+  }
+
+  /// Exports this device's Ed25519 identity seed and X25519 signed prekey seed
+  /// encrypted with a password-derived key (PBKDF2-HMAC-SHA256 100k + AES-256-GCM).
+  Future<String> exportEncryptedKeyBackup(String password) async {
+    final identityPair = await _getOrCreateIdentityKeyPair();
+    final signedPrekeyPair = await _getOrCreateSignedPrekeyPair();
+    final identitySeed = await identityPair.extractPrivateKeyBytes();
+    final signedPrekeySeed = await signedPrekeyPair.extractPrivateKeyBytes();
+
+    final salt = List<int>.generate(
+      _backupSaltLength,
+      (_) => _csprng.nextInt(256),
+      growable: false,
+    );
+    final derivedKey = await _pbkdf2.deriveKeyFromPassword(
+      password: password,
+      nonce: salt,
+    );
+
+    final payload = jsonEncode(<String, String>{
+      'identitySeed': base64Encode(identitySeed),
+      'signedPrekeySeed': base64Encode(signedPrekeySeed),
+    });
+
+    final nonce = _aesGcm.newNonce();
+    final box = await _aesGcm.encrypt(
+      utf8.encode(payload),
+      secretKey: derivedKey,
+      nonce: nonce,
+    );
+    final combined = Uint8List(box.cipherText.length + box.mac.bytes.length)
+      ..setAll(0, box.cipherText)
+      ..setAll(box.cipherText.length, box.mac.bytes);
+
+    return jsonEncode(<String, dynamic>{
+      'v': 1,
+      'salt': base64Encode(salt),
+      'nonce': base64Encode(box.nonce),
+      'ct': base64Encode(combined),
+    });
+  }
+
+  /// Decrypts a backup created by [exportEncryptedKeyBackup], persists the
+  /// restored private seeds into [KeyVault], and returns the matching
+  /// [PublicKeyBundle]. Throws [SecretBoxAuthenticationError] on wrong password.
+  Future<PublicKeyBundle> importEncryptedKeyBackup(
+    String backupJson,
+    String password,
+  ) async {
+    final decoded = jsonDecode(backupJson);
+    if (decoded is! Map<String, dynamic> || decoded['v'] != 1) {
+      throw const FormatException('Unsupported key backup format.');
+    }
+
+    final salt = base64Decode(decoded['salt'] as String);
+    final nonce = base64Decode(decoded['nonce'] as String);
+    final combined = base64Decode(decoded['ct'] as String);
+    if (combined.length < _gcmMacLength) {
+      throw const FormatException('Key backup ciphertext is truncated.');
+    }
+
+    final derivedKey = await _pbkdf2.deriveKeyFromPassword(
+      password: password,
+      nonce: salt,
+    );
+
+    final cipherBytes = combined.sublist(0, combined.length - _gcmMacLength);
+    final macBytes = combined.sublist(combined.length - _gcmMacLength);
+    final clearBytes = await _aesGcm.decrypt(
+      SecretBox(cipherBytes, nonce: nonce, mac: Mac(macBytes)),
+      secretKey: derivedKey,
+    );
+
+    final seedMap = jsonDecode(utf8.decode(clearBytes));
+    if (seedMap is! Map<String, dynamic>) {
+      throw const FormatException('Corrupt key backup payload.');
+    }
+    final identitySeedB64 = seedMap['identitySeed'];
+    final signedPrekeySeedB64 = seedMap['signedPrekeySeed'];
+    if (identitySeedB64 is! String || signedPrekeySeedB64 is! String) {
+      throw const FormatException('Missing key seeds in backup payload.');
+    }
+
+    // Validate seeds parse cleanly before overwriting the local vault.
+    await _ed25519.newKeyPairFromSeed(base64Decode(identitySeedB64));
+    await _x25519.newKeyPairFromSeed(base64Decode(signedPrekeySeedB64));
+
+    await _vault.write(_identitySeedKey, identitySeedB64);
+    await _vault.write(_signedPrekeySeedKey, signedPrekeySeedB64);
+
+    return ensureLocalBundle();
   }
 
   /// Wipes all stored private key material on sign-out.

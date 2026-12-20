@@ -34,6 +34,7 @@ function parseBoolean(raw: string | File | null): boolean {
 
 function canReadMedia(userId: string, media: typeof mediaObjects.$inferSelect): boolean {
   if (media.uploaderId === userId) return true;
+  if (!media.isEncrypted) return true;
 
   // Check if attached to any message in a conversation the user belongs to.
   const msgAccess = db

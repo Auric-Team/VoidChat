@@ -5,8 +5,11 @@ import { initDb, sqlite } from "./db/client";
 import { type AppVariables, verifyAccessToken } from "./middleware/auth";
 import { authRoutes } from "./modules/auth/routes";
 import { createChatRoutes } from "./modules/chat/routes";
+import { createFeedRoutes } from "./modules/feed/routes";
 import { createMediaRoutes } from "./modules/media/routes";
 import { LocalDiskMediaStorage, type MediaStorage } from "./modules/media/storage";
+import { createStoriesRoutes } from "./modules/stories/routes";
+import { createUpdatesRoutes, type UpdatesRouteOptions } from "./modules/updates/routes";
 import { usersRoutes } from "./modules/users/routes";
 import { startExpiryWorker } from "./workers/expiry";
 import { createWsHandlers } from "./ws/handlers";
@@ -17,6 +20,7 @@ export interface AppOptions {
   mediaStorage?: MediaStorage;
   maxMediaBytes?: number;
   enableLogger?: boolean;
+  updates?: UpdatesRouteOptions;
 }
 
 export function createApp(options: AppOptions = {}) {
@@ -76,6 +80,9 @@ export function createApp(options: AppOptions = {}) {
   app.route("/api/users", usersRoutes);
   app.route("/api/chat", createChatRoutes(hub));
   app.route("/api/media", createMediaRoutes(mediaStorage, maxMediaBytes));
+  app.route("/api/stories", createStoriesRoutes());
+  app.route("/api/feed", createFeedRoutes());
+  app.route("/api/updates", createUpdatesRoutes(options.updates));
 
   return app;
 }

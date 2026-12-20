@@ -161,4 +161,78 @@ void main() {
     final fpBA = await bob.computeSafetyFingerprint(pubB, pubA);
     expect(fpAB, equals(fpBA));
   });
+
+  test('Password-encrypted key backup restores identical E2EE identity after wipe',
+      () async {
+    final vault = InMemoryKeyVault();
+    final alice = E2eeService(vault: vault);
+    final original = await alice.ensureLocalBundle(oneTimePrekeyCount: 4);
+
+    // Encrypt a message addressed to Alice before wiping her vault.
+    final sender = E2eeService(vault: InMemoryKeyVault());
+    final env = await sender.encryptForRecipient(
+      plaintext: 'Old message survives reinstall',
+      recipientSignedPrekeyPubB64: original.signedPrekeyPub,
+      recipientIdentityPubKeyB64: original.identityPubKey,
+      recipientSignedPrekeySigB64: original.signedPrekeySig,
+    );
+
+    final backupJson = await alice.exportEncryptedKeyBackup('StrongPass!2026');
+    await alice.wipeKeys();
+
+    // Wrong password must fail authentication without restoring keys.
+    expect(
+      () => alice.importEncryptedKeyBackup(backupJson, 'WrongPassword!'),
+      throwsA(anything),
+    );
+
+    // Correct password restores identical identity + signed prekey and decrypts old message.
+    final restored = await alice.importEncryptedKeyBackup(
+      backupJson,
+      'StrongPass!2026',
+    );
+    expect(restored.identityPubKey, equals(original.identityPubKey));
+    expect(restored.signedPrekeyPub, equals(original.signedPrekeyPub));
+
+    final decrypted = await alice.decryptFromSender(
+      ciphertextB64: env.ciphertext,
+      nonceB64: env.nonce,
+      ephemeralPubKeyB64: env.ephemeralPubKey,
+    );
+    expect(decrypted, equals('Old message survives reinstall'));
+  });
+
+  test('Dual-recipient 1:1 encryptForMultiple lets both sender and recipient decrypt',
+      () async {
+    final alice = E2eeService(vault: InMemoryKeyVault());
+    final bob = E2eeService(vault: InMemoryKeyVault());
+    final eve = E2eeService(vault: InMemoryKeyVault());
+
+    final aliceBundle = await alice.ensureLocalBundle(oneTimePrekeyCount: 2);
+    final bobBundle = await bob.ensureLocalBundle(oneTimePrekeyCount: 2);
+    await eve.ensureLocalBundle(oneTimePrekeyCount: 2);
+
+    const secret = 'Both sides can always decrypt this DM.';
+    final payload = await alice.encryptForMultiple(
+      plaintext: secret,
+      recipientPubKeys: <String, String>{
+        'alice': aliceBundle.signedPrekeyPub,
+        'bob': bobBundle.signedPrekeyPub,
+      },
+    );
+
+    expect(payload, isNot(contains(secret)));
+    expect(
+      await alice.decryptForSelf(payloadJson: payload, selfUserId: 'alice'),
+      equals(secret),
+    );
+    expect(
+      await bob.decryptForSelf(payloadJson: payload, selfUserId: 'bob'),
+      equals(secret),
+    );
+    expect(
+      () => eve.decryptForSelf(payloadJson: payload, selfUserId: 'eve'),
+      throwsA(anything),
+    );
+  });
 }

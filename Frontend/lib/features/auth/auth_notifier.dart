@@ -77,8 +77,10 @@ class AuthFlowNotifier extends Notifier<AuthActionState> {
       final e2ee = ref.read(e2eeServiceProvider);
       final api = ref.read(apiClientProvider);
 
-      // Ensure fresh local identity + signed prekey + one-time prekeys.
+      // Ensure fresh local identity + signed prekey + one-time prekeys and
+      // create a zero-knowledge password-encrypted backup of the private seeds.
       final bundle = await e2ee.ensureLocalBundle(oneTimePrekeyCount: 20);
+      final encryptedKeyBackup = await e2ee.exportEncryptedKeyBackup(password);
       final trimmedEmail = email?.trim();
 
       final response = await api.post<Map<String, dynamic>>(
@@ -90,6 +92,7 @@ class AuthFlowNotifier extends Notifier<AuthActionState> {
           if (trimmedEmail != null && trimmedEmail.isNotEmpty)
             'email': trimmedEmail.toLowerCase(),
           'deviceName': _deviceLabel(),
+          'encryptedKeyBackup': encryptedKeyBackup,
           ...bundle.toJson(),
         },
       );
@@ -148,18 +151,15 @@ class AuthFlowNotifier extends Notifier<AuthActionState> {
     try {
       final e2ee = ref.read(e2eeServiceProvider);
       final api = ref.read(apiClientProvider);
-      final bundle = await e2ee.ensureLocalBundle(oneTimePrekeyCount: 20);
 
+      // Authenticate first so we can inspect encryptedKeyBackup before
+      // deciding whether to restore existing private keys or keep local keys.
       final response = await api.post<Map<String, dynamic>>(
         '/api/auth/login',
         data: <String, dynamic>{
           'username': username.trim().replaceFirst(RegExp(r'^@'), '').toLowerCase(),
           'password': password,
           'deviceName': _deviceLabel(),
-          'identityPubKey': bundle.identityPubKey,
-          'signedPrekeyPub': bundle.signedPrekeyPub,
-          'signedPrekeySig': bundle.signedPrekeySig,
-          'oneTimePrekeys': bundle.oneTimePrekeys,
         },
       );
 
@@ -173,6 +173,64 @@ class AuthFlowNotifier extends Notifier<AuthActionState> {
       final deviceId = data['deviceId'] as String;
       final accessToken = data['accessToken'] as String;
       final refreshToken = data['refreshToken'] as String;
+      final backupJson = data['encryptedKeyBackup'] as String?;
+
+      // Restore exact Ed25519 + X25519 private keys if a backup exists.
+      bool restoredFromBackup = false;
+      var effectiveIdentityPubKey = user['identityPubKey'] as String;
+      final localBundle = await () async {
+        if (backupJson != null && backupJson.isNotEmpty) {
+          try {
+            final restored = await e2ee.importEncryptedKeyBackup(
+              backupJson,
+              password,
+            );
+            restoredFromBackup = true;
+            effectiveIdentityPubKey = restored.identityPubKey;
+            return restored;
+          } catch (_) {
+            // Fall through to ensureLocalBundle if backup cannot be decrypted.
+          }
+        }
+        final created = await e2ee.ensureLocalBundle(oneTimePrekeyCount: 20);
+        effectiveIdentityPubKey = created.identityPubKey;
+        return created;
+      }();
+
+      // Save tokens temporarily so authenticated key-bundle / backup sync calls work.
+      await ref.read(tokenStoreProvider).saveTokens(
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+          );
+
+      // Sync prekey bundle so peers always receive our active X25519 signed prekey.
+      try {
+        await api.put<Map<String, dynamic>>(
+          '/api/auth/keys/bundle',
+          data: <String, dynamic>{
+            'identityPubKey': localBundle.identityPubKey,
+            'signedPrekeyPub': localBundle.signedPrekeyPub,
+            'signedPrekeySig': localBundle.signedPrekeySig,
+            'oneTimePrekeys': localBundle.oneTimePrekeys,
+          },
+        );
+      } catch (_) {
+        // Non-fatal; next online refresh can resync.
+      }
+
+      // Legacy account without backup or post-recovery password mismatch:
+      // upload a fresh backup encrypted under the active login password.
+      if (!restoredFromBackup) {
+        try {
+          final createdBackup = await e2ee.exportEncryptedKeyBackup(password);
+          await api.put<Map<String, dynamic>>(
+            '/api/auth/key-backup',
+            data: <String, dynamic>{'encryptedKeyBackup': createdBackup},
+          );
+        } catch (_) {
+          // Non-fatal; user still logs in cleanly.
+        }
+      }
 
       final session = AuthUserSession(
         userId: user['id'] as String,
@@ -182,7 +240,7 @@ class AuthFlowNotifier extends Notifier<AuthActionState> {
         bio: (user['bio'] as String?) ?? '',
         avatarUrl: user['avatarUrl'] as String?,
         email: user['email'] as String?,
-        identityPubKey: user['identityPubKey'] as String,
+        identityPubKey: effectiveIdentityPubKey,
       );
 
       ref.read(pendingRecoveryKeyProvider.notifier).clear();

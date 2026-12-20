@@ -8,6 +8,11 @@ export const ALLOWED_MIME_TYPES = new Set<string>([
   "video/mp4",
   "audio/ogg",
   "audio/webm",
+  "audio/mp4",
+  "audio/m4a",
+  "audio/x-m4a",
+  "audio/aac",
+  "audio/mpeg",
   "application/octet-stream",
 ]);
 
@@ -18,6 +23,11 @@ const MIME_EXTENSIONS: Record<string, string> = {
   "video/mp4": ".mp4",
   "audio/ogg": ".ogg",
   "audio/webm": ".webm",
+  "audio/mp4": ".m4a",
+  "audio/m4a": ".m4a",
+  "audio/x-m4a": ".m4a",
+  "audio/aac": ".aac",
+  "audio/mpeg": ".mp3",
   "application/octet-stream": ".bin",
 };
 

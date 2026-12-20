@@ -159,6 +159,8 @@ function toMessagePayload(
     mediaId: row.mediaId,
     replyToId: row.replyToId,
     expiresAt: row.expiresAt,
+    editedAt: row.editedAt ?? null,
+    deletedAt: row.deletedAt ?? null,
     createdAt: row.createdAt,
   };
   if (clientTempId) {
@@ -410,16 +412,22 @@ export function toggleReaction(
   ts: number;
 } {
   const msg = db
-    .select({ id: messages.id, conversationId: messages.conversationId })
+    .select({
+      id: messages.id,
+      conversationId: messages.conversationId,
+      deletedAt: messages.deletedAt,
+    })
     .from(messages)
     .where(eq(messages.id, messageId))
     .get();
   if (!msg) {
     throw new ChatServiceError(404, "MESSAGE_NOT_FOUND", "Message not found");
   }
-
   if (!isConversationMember(msg.conversationId, userId)) {
     throw new ChatServiceError(403, "FORBIDDEN", "Not a member of this conversation");
+  }
+  if (msg.deletedAt !== null) {
+    throw new ChatServiceError(400, "MESSAGE_DELETED", "Cannot react to a deleted message");
   }
 
   const now = Date.now();
@@ -595,6 +603,130 @@ export function markConversationRead(
     conversationId,
     lastReadMsgId: effectiveLastRead,
     markedCount: unreadMsgs.length,
+  };
+}
+
+export function editMessage(
+  userId: string,
+  messageId: string,
+  input: { ciphertext: string; nonce: string; ephemeralPubKey?: string },
+  hub: WsHub = wsHub,
+): {
+  conversationId: string;
+  messageId: string;
+  ciphertext: string;
+  nonce: string;
+  ephemeralPubKey: string | null;
+  editedAt: number;
+} {
+  const msg = db
+    .select({
+      id: messages.id,
+      conversationId: messages.conversationId,
+      senderId: messages.senderId,
+      deletedAt: messages.deletedAt,
+      ephemeralPubKey: messages.ephemeralPubKey,
+    })
+    .from(messages)
+    .where(eq(messages.id, messageId))
+    .get();
+  if (!msg) {
+    throw new ChatServiceError(404, "MESSAGE_NOT_FOUND", "Message not found");
+  }
+  if (!isConversationMember(msg.conversationId, userId) || msg.senderId !== userId) {
+    throw new ChatServiceError(403, "FORBIDDEN", "Only the sender can edit this message");
+  }
+  if (msg.deletedAt !== null) {
+    throw new ChatServiceError(400, "MESSAGE_DELETED", "Cannot edit a deleted message");
+  }
+
+  const editedAt = Date.now();
+  const nextEphemeralPubKey = input.ephemeralPubKey ?? msg.ephemeralPubKey ?? null;
+
+  db.update(messages)
+    .set({
+      ciphertext: input.ciphertext,
+      nonce: input.nonce,
+      ephemeralPubKey: nextEphemeralPubKey,
+      editedAt,
+    })
+    .where(eq(messages.id, messageId))
+    .run();
+
+  const memberIds = getConversationMemberIds(msg.conversationId);
+  hub.broadcastToUsers(memberIds, {
+    type: "msg.edit",
+    conversationId: msg.conversationId,
+    messageId,
+    ciphertext: input.ciphertext,
+    nonce: input.nonce,
+    ephemeralPubKey: nextEphemeralPubKey,
+    editedAt,
+  });
+
+  return {
+    conversationId: msg.conversationId,
+    messageId,
+    ciphertext: input.ciphertext,
+    nonce: input.nonce,
+    ephemeralPubKey: nextEphemeralPubKey,
+    editedAt,
+  };
+}
+
+export function deleteMessage(
+  userId: string,
+  messageId: string,
+  hub: WsHub = wsHub,
+): { conversationId: string; messageId: string; deletedAt: number } {
+  const msg = db
+    .select({
+      id: messages.id,
+      conversationId: messages.conversationId,
+      senderId: messages.senderId,
+      deletedAt: messages.deletedAt,
+    })
+    .from(messages)
+    .where(eq(messages.id, messageId))
+    .get();
+  if (!msg) {
+    throw new ChatServiceError(404, "MESSAGE_NOT_FOUND", "Message not found");
+  }
+  if (!isConversationMember(msg.conversationId, userId) || msg.senderId !== userId) {
+    throw new ChatServiceError(403, "FORBIDDEN", "Only the sender can delete this message");
+  }
+  if (msg.deletedAt !== null) {
+    return {
+      conversationId: msg.conversationId,
+      messageId,
+      deletedAt: msg.deletedAt,
+    };
+  }
+
+  const deletedAt = Date.now();
+  db.update(messages)
+    .set({
+      ciphertext: "",
+      nonce: "",
+      ephemeralPubKey: "",
+      mediaId: null,
+      deletedAt,
+    })
+    .where(eq(messages.id, messageId))
+    .run();
+
+  const memberIds = getConversationMemberIds(msg.conversationId);
+  hub.broadcastToUsers(memberIds, {
+    type: "msg.delete",
+    conversationId: msg.conversationId,
+    messageId,
+    deletedAt,
+  });
+
+  return {
+    conversationId: msg.conversationId,
+    messageId,
+    deletedAt,
   };
 }
 

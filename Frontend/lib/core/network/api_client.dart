@@ -38,6 +38,7 @@ class ApiClient {
     required this.tokenStore,
     String? baseUrl,
     this.onSessionExpired,
+    this.onTokenRefreshed,
     Dio? dioOverride,
   })  : _baseUrl = baseUrl ?? ApiConfig.baseUrl,
         _dio = dioOverride ??
@@ -77,6 +78,7 @@ class ApiClient {
   final Dio _dio;
   final Dio _refreshDio;
   final void Function()? onSessionExpired;
+  final void Function()? onTokenRefreshed;
 
   Completer<bool>? _refreshCompleter;
 
@@ -173,6 +175,7 @@ class ApiClient {
         accessToken: newAccess,
         refreshToken: newRefresh,
       );
+      onTokenRefreshed?.call();
       completer.complete(true);
       return true;
     } on DioException catch (err) {

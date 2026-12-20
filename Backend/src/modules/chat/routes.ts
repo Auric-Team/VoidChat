@@ -16,6 +16,8 @@ import { type WsHub, wsHub } from "../../ws/hub";
 import { messageKindSchema } from "../../ws/protocol";
 import {
   ChatServiceError,
+  deleteMessage,
+  editMessage,
   getBlockedSetForUsers,
   getPublicMembersForConversations,
   isBlockedBetween,
@@ -45,6 +47,12 @@ const sendMessageSchema = z.object({
   expiresAt: z.number().int().positive().optional(),
   viewOnce: z.boolean().optional(),
   maxViews: z.number().int().min(1).max(10).optional(),
+});
+
+const editMessageSchema = z.object({
+  ciphertext: z.string().min(1).max(65_536),
+  nonce: z.string().min(1).max(512),
+  ephemeralPubKey: z.string().min(1).max(512).optional(),
 });
 
 const reactionSchema = z.object({
@@ -104,6 +112,8 @@ export function createChatRoutes(hub: WsHub = wsHub) {
           mediaId: messages.mediaId,
           replyToId: messages.replyToId,
           expiresAt: messages.expiresAt,
+          editedAt: messages.editedAt,
+          deletedAt: messages.deletedAt,
           createdAt: messages.createdAt,
         })
         .from(messages)
@@ -427,6 +437,8 @@ export function createChatRoutes(hub: WsHub = wsHub) {
       mediaId: m.mediaId,
       replyToId: m.replyToId,
       expiresAt: m.expiresAt,
+      editedAt: m.editedAt,
+      deletedAt: m.deletedAt,
       createdAt: m.createdAt,
       receipts: receiptsByMsg.get(m.id) ?? [],
       reactions: reactionsByMsg.get(m.id) ?? [],
@@ -461,6 +473,41 @@ export function createChatRoutes(hub: WsHub = wsHub) {
         { message: result.message, duplicate: result.duplicate },
         result.duplicate ? 200 : 201,
       );
+    } catch (err) {
+      if (err instanceof ChatServiceError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  router.patch("/messages/:id", async (c) => {
+    const auth = c.get("auth");
+    const messageId = c.req.param("id");
+    const body = await c.req.json().catch(() => null);
+    const parsed = editMessageSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid request payload", details: parsed.error.flatten() }, 400);
+    }
+
+    try {
+      const result = editMessage(auth.userId, messageId, parsed.data, hub);
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof ChatServiceError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  router.delete("/messages/:id", (c) => {
+    const auth = c.get("auth");
+    const messageId = c.req.param("id");
+
+    try {
+      const result = deleteMessage(auth.userId, messageId, hub);
+      return c.json(result);
     } catch (err) {
       if (err instanceof ChatServiceError) {
         return c.json({ error: err.message, code: err.code }, err.status);

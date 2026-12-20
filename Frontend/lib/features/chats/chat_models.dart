@@ -322,7 +322,9 @@ abstract final class ChatTimeFormat {
 String formatMessagePreview({
   required String kind,
   required String? plaintext,
+  bool isDeleted = false,
 }) {
+  if (isDeleted) return 'Message deleted';
   return switch (kind) {
     'media' => () {
         final meta = EncryptedMediaPayloadMeta.tryParse(plaintext);

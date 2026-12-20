@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS users (
   email TEXT,
   recovery_hash TEXT NOT NULL,
   identity_pub_key TEXT NOT NULL,
+  encrypted_key_backup TEXT,
   created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_idx ON users (username);
@@ -113,6 +114,8 @@ CREATE TABLE IF NOT EXISTS messages (
   ephemeral_pub_key TEXT,
   media_id TEXT REFERENCES media_objects(id) ON DELETE SET NULL,
   reply_to_id TEXT,
+  edited_at INTEGER,
+  deleted_at INTEGER,
   expires_at INTEGER,
   created_at INTEGER NOT NULL
 );
@@ -224,9 +227,34 @@ applyPragmas(sqlite);
 
 export const db = drizzle(sqlite, { schema });
 
+function ensureMessagesPhase2Columns(targetSqlite: Database): void {
+  const columns = targetSqlite.query("PRAGMA table_info(messages)").all() as Array<{
+    name?: string;
+  }>;
+  const existing = new Set(columns.map((c) => c.name));
+  if (!existing.has("edited_at")) {
+    targetSqlite.exec("ALTER TABLE messages ADD COLUMN edited_at INTEGER;");
+  }
+  if (!existing.has("deleted_at")) {
+    targetSqlite.exec("ALTER TABLE messages ADD COLUMN deleted_at INTEGER;");
+  }
+}
+
+function ensureUsersPhase3Columns(targetSqlite: Database): void {
+  const columns = targetSqlite.query("PRAGMA table_info(users)").all() as Array<{
+    name?: string;
+  }>;
+  const existing = new Set(columns.map((c) => c.name));
+  if (!existing.has("encrypted_key_backup")) {
+    targetSqlite.exec("ALTER TABLE users ADD COLUMN encrypted_key_backup TEXT;");
+  }
+}
+
 export function initDb(targetSqlite: Database = sqlite): void {
   applyPragmas(targetSqlite);
   targetSqlite.exec(INIT_SCHEMA_SQL);
+  ensureMessagesPhase2Columns(targetSqlite);
+  ensureUsersPhase3Columns(targetSqlite);
 }
 
 initDb(sqlite);

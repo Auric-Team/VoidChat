@@ -1851,6 +1851,28 @@ class $LocalMessagesTable extends LocalMessages
     type: DriftSqlType.int,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _editedAtMeta = const VerificationMeta(
+    'editedAt',
+  );
+  @override
+  late final GeneratedColumn<int> editedAt = GeneratedColumn<int>(
+    'edited_at',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _deletedAtMeta = const VerificationMeta(
+    'deletedAt',
+  );
+  @override
+  late final GeneratedColumn<int> deletedAt = GeneratedColumn<int>(
+    'deleted_at',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
   static const VerificationMeta _createdAtMeta = const VerificationMeta(
     'createdAt',
   );
@@ -1881,6 +1903,8 @@ class $LocalMessagesTable extends LocalMessages
     reactionsJson,
     status,
     expiresAt,
+    editedAt,
+    deletedAt,
     createdAt,
   ];
   @override
@@ -2021,6 +2045,18 @@ class $LocalMessagesTable extends LocalMessages
         expiresAt.isAcceptableOrUnknown(data['expires_at']!, _expiresAtMeta),
       );
     }
+    if (data.containsKey('edited_at')) {
+      context.handle(
+        _editedAtMeta,
+        editedAt.isAcceptableOrUnknown(data['edited_at']!, _editedAtMeta),
+      );
+    }
+    if (data.containsKey('deleted_at')) {
+      context.handle(
+        _deletedAtMeta,
+        deletedAt.isAcceptableOrUnknown(data['deleted_at']!, _deletedAtMeta),
+      );
+    }
     if (data.containsKey('created_at')) {
       context.handle(
         _createdAtMeta,
@@ -2106,6 +2142,14 @@ class $LocalMessagesTable extends LocalMessages
         DriftSqlType.int,
         data['${effectivePrefix}expires_at'],
       ),
+      editedAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}edited_at'],
+      ),
+      deletedAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}deleted_at'],
+      ),
       createdAt: attachedDatabase.typeMapping.read(
         DriftSqlType.int,
         data['${effectivePrefix}created_at'],
@@ -2137,6 +2181,8 @@ class LocalMessage extends DataClass implements Insertable<LocalMessage> {
   final String reactionsJson;
   final String status;
   final int? expiresAt;
+  final int? editedAt;
+  final int? deletedAt;
   final int createdAt;
   const LocalMessage({
     required this.id,
@@ -2156,6 +2202,8 @@ class LocalMessage extends DataClass implements Insertable<LocalMessage> {
     required this.reactionsJson,
     required this.status,
     this.expiresAt,
+    this.editedAt,
+    this.deletedAt,
     required this.createdAt,
   });
   @override
@@ -2195,6 +2243,12 @@ class LocalMessage extends DataClass implements Insertable<LocalMessage> {
     map['status'] = Variable<String>(status);
     if (!nullToAbsent || expiresAt != null) {
       map['expires_at'] = Variable<int>(expiresAt);
+    }
+    if (!nullToAbsent || editedAt != null) {
+      map['edited_at'] = Variable<int>(editedAt);
+    }
+    if (!nullToAbsent || deletedAt != null) {
+      map['deleted_at'] = Variable<int>(deletedAt);
     }
     map['created_at'] = Variable<int>(createdAt);
     return map;
@@ -2237,6 +2291,12 @@ class LocalMessage extends DataClass implements Insertable<LocalMessage> {
       expiresAt: expiresAt == null && nullToAbsent
           ? const Value.absent()
           : Value(expiresAt),
+      editedAt: editedAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(editedAt),
+      deletedAt: deletedAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(deletedAt),
       createdAt: Value(createdAt),
     );
   }
@@ -2264,6 +2324,8 @@ class LocalMessage extends DataClass implements Insertable<LocalMessage> {
       reactionsJson: serializer.fromJson<String>(json['reactionsJson']),
       status: serializer.fromJson<String>(json['status']),
       expiresAt: serializer.fromJson<int?>(json['expiresAt']),
+      editedAt: serializer.fromJson<int?>(json['editedAt']),
+      deletedAt: serializer.fromJson<int?>(json['deletedAt']),
       createdAt: serializer.fromJson<int>(json['createdAt']),
     );
   }
@@ -2288,6 +2350,8 @@ class LocalMessage extends DataClass implements Insertable<LocalMessage> {
       'reactionsJson': serializer.toJson<String>(reactionsJson),
       'status': serializer.toJson<String>(status),
       'expiresAt': serializer.toJson<int?>(expiresAt),
+      'editedAt': serializer.toJson<int?>(editedAt),
+      'deletedAt': serializer.toJson<int?>(deletedAt),
       'createdAt': serializer.toJson<int>(createdAt),
     };
   }
@@ -2310,6 +2374,8 @@ class LocalMessage extends DataClass implements Insertable<LocalMessage> {
     String? reactionsJson,
     String? status,
     Value<int?> expiresAt = const Value.absent(),
+    Value<int?> editedAt = const Value.absent(),
+    Value<int?> deletedAt = const Value.absent(),
     int? createdAt,
   }) => LocalMessage(
     id: id ?? this.id,
@@ -2333,6 +2399,8 @@ class LocalMessage extends DataClass implements Insertable<LocalMessage> {
     reactionsJson: reactionsJson ?? this.reactionsJson,
     status: status ?? this.status,
     expiresAt: expiresAt.present ? expiresAt.value : this.expiresAt,
+    editedAt: editedAt.present ? editedAt.value : this.editedAt,
+    deletedAt: deletedAt.present ? deletedAt.value : this.deletedAt,
     createdAt: createdAt ?? this.createdAt,
   );
   LocalMessage copyWithCompanion(LocalMessagesCompanion data) {
@@ -2368,6 +2436,8 @@ class LocalMessage extends DataClass implements Insertable<LocalMessage> {
           : this.reactionsJson,
       status: data.status.present ? data.status.value : this.status,
       expiresAt: data.expiresAt.present ? data.expiresAt.value : this.expiresAt,
+      editedAt: data.editedAt.present ? data.editedAt.value : this.editedAt,
+      deletedAt: data.deletedAt.present ? data.deletedAt.value : this.deletedAt,
       createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
     );
   }
@@ -2392,6 +2462,8 @@ class LocalMessage extends DataClass implements Insertable<LocalMessage> {
           ..write('reactionsJson: $reactionsJson, ')
           ..write('status: $status, ')
           ..write('expiresAt: $expiresAt, ')
+          ..write('editedAt: $editedAt, ')
+          ..write('deletedAt: $deletedAt, ')
           ..write('createdAt: $createdAt')
           ..write(')'))
         .toString();
@@ -2416,6 +2488,8 @@ class LocalMessage extends DataClass implements Insertable<LocalMessage> {
     reactionsJson,
     status,
     expiresAt,
+    editedAt,
+    deletedAt,
     createdAt,
   );
   @override
@@ -2439,6 +2513,8 @@ class LocalMessage extends DataClass implements Insertable<LocalMessage> {
           other.reactionsJson == this.reactionsJson &&
           other.status == this.status &&
           other.expiresAt == this.expiresAt &&
+          other.editedAt == this.editedAt &&
+          other.deletedAt == this.deletedAt &&
           other.createdAt == this.createdAt);
 }
 
@@ -2460,6 +2536,8 @@ class LocalMessagesCompanion extends UpdateCompanion<LocalMessage> {
   final Value<String> reactionsJson;
   final Value<String> status;
   final Value<int?> expiresAt;
+  final Value<int?> editedAt;
+  final Value<int?> deletedAt;
   final Value<int> createdAt;
   final Value<int> rowid;
   const LocalMessagesCompanion({
@@ -2480,6 +2558,8 @@ class LocalMessagesCompanion extends UpdateCompanion<LocalMessage> {
     this.reactionsJson = const Value.absent(),
     this.status = const Value.absent(),
     this.expiresAt = const Value.absent(),
+    this.editedAt = const Value.absent(),
+    this.deletedAt = const Value.absent(),
     this.createdAt = const Value.absent(),
     this.rowid = const Value.absent(),
   });
@@ -2501,6 +2581,8 @@ class LocalMessagesCompanion extends UpdateCompanion<LocalMessage> {
     this.reactionsJson = const Value.absent(),
     this.status = const Value.absent(),
     this.expiresAt = const Value.absent(),
+    this.editedAt = const Value.absent(),
+    this.deletedAt = const Value.absent(),
     required int createdAt,
     this.rowid = const Value.absent(),
   }) : id = Value(id),
@@ -2528,6 +2610,8 @@ class LocalMessagesCompanion extends UpdateCompanion<LocalMessage> {
     Expression<String>? reactionsJson,
     Expression<String>? status,
     Expression<int>? expiresAt,
+    Expression<int>? editedAt,
+    Expression<int>? deletedAt,
     Expression<int>? createdAt,
     Expression<int>? rowid,
   }) {
@@ -2549,6 +2633,8 @@ class LocalMessagesCompanion extends UpdateCompanion<LocalMessage> {
       if (reactionsJson != null) 'reactions_json': reactionsJson,
       if (status != null) 'status': status,
       if (expiresAt != null) 'expires_at': expiresAt,
+      if (editedAt != null) 'edited_at': editedAt,
+      if (deletedAt != null) 'deleted_at': deletedAt,
       if (createdAt != null) 'created_at': createdAt,
       if (rowid != null) 'rowid': rowid,
     });
@@ -2572,6 +2658,8 @@ class LocalMessagesCompanion extends UpdateCompanion<LocalMessage> {
     Value<String>? reactionsJson,
     Value<String>? status,
     Value<int?>? expiresAt,
+    Value<int?>? editedAt,
+    Value<int?>? deletedAt,
     Value<int>? createdAt,
     Value<int>? rowid,
   }) {
@@ -2593,6 +2681,8 @@ class LocalMessagesCompanion extends UpdateCompanion<LocalMessage> {
       reactionsJson: reactionsJson ?? this.reactionsJson,
       status: status ?? this.status,
       expiresAt: expiresAt ?? this.expiresAt,
+      editedAt: editedAt ?? this.editedAt,
+      deletedAt: deletedAt ?? this.deletedAt,
       createdAt: createdAt ?? this.createdAt,
       rowid: rowid ?? this.rowid,
     );
@@ -2652,6 +2742,12 @@ class LocalMessagesCompanion extends UpdateCompanion<LocalMessage> {
     if (expiresAt.present) {
       map['expires_at'] = Variable<int>(expiresAt.value);
     }
+    if (editedAt.present) {
+      map['edited_at'] = Variable<int>(editedAt.value);
+    }
+    if (deletedAt.present) {
+      map['deleted_at'] = Variable<int>(deletedAt.value);
+    }
     if (createdAt.present) {
       map['created_at'] = Variable<int>(createdAt.value);
     }
@@ -2681,6 +2777,8 @@ class LocalMessagesCompanion extends UpdateCompanion<LocalMessage> {
           ..write('reactionsJson: $reactionsJson, ')
           ..write('status: $status, ')
           ..write('expiresAt: $expiresAt, ')
+          ..write('editedAt: $editedAt, ')
+          ..write('deletedAt: $deletedAt, ')
           ..write('createdAt: $createdAt, ')
           ..write('rowid: $rowid')
           ..write(')'))
@@ -4090,6 +4188,8 @@ typedef $$LocalMessagesTableCreateCompanionBuilder =
       Value<String> reactionsJson,
       Value<String> status,
       Value<int?> expiresAt,
+      Value<int?> editedAt,
+      Value<int?> deletedAt,
       required int createdAt,
       Value<int> rowid,
     });
@@ -4112,6 +4212,8 @@ typedef $$LocalMessagesTableUpdateCompanionBuilder =
       Value<String> reactionsJson,
       Value<String> status,
       Value<int?> expiresAt,
+      Value<int?> editedAt,
+      Value<int?> deletedAt,
       Value<int> createdAt,
       Value<int> rowid,
     });
@@ -4207,6 +4309,16 @@ class $$LocalMessagesTableFilterComposer
 
   ColumnFilters<int> get expiresAt => $composableBuilder(
     column: $table.expiresAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get editedAt => $composableBuilder(
+    column: $table.editedAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get deletedAt => $composableBuilder(
+    column: $table.deletedAt,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -4310,6 +4422,16 @@ class $$LocalMessagesTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<int> get editedAt => $composableBuilder(
+    column: $table.editedAt,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get deletedAt => $composableBuilder(
+    column: $table.deletedAt,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<int> get createdAt => $composableBuilder(
     column: $table.createdAt,
     builder: (column) => ColumnOrderings(column),
@@ -4390,6 +4512,12 @@ class $$LocalMessagesTableAnnotationComposer
   GeneratedColumn<int> get expiresAt =>
       $composableBuilder(column: $table.expiresAt, builder: (column) => column);
 
+  GeneratedColumn<int> get editedAt =>
+      $composableBuilder(column: $table.editedAt, builder: (column) => column);
+
+  GeneratedColumn<int> get deletedAt =>
+      $composableBuilder(column: $table.deletedAt, builder: (column) => column);
+
   GeneratedColumn<int> get createdAt =>
       $composableBuilder(column: $table.createdAt, builder: (column) => column);
 }
@@ -4442,6 +4570,8 @@ class $$LocalMessagesTableTableManager
                 Value<String> reactionsJson = const Value.absent(),
                 Value<String> status = const Value.absent(),
                 Value<int?> expiresAt = const Value.absent(),
+                Value<int?> editedAt = const Value.absent(),
+                Value<int?> deletedAt = const Value.absent(),
                 Value<int> createdAt = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => LocalMessagesCompanion(
@@ -4462,6 +4592,8 @@ class $$LocalMessagesTableTableManager
                 reactionsJson: reactionsJson,
                 status: status,
                 expiresAt: expiresAt,
+                editedAt: editedAt,
+                deletedAt: deletedAt,
                 createdAt: createdAt,
                 rowid: rowid,
               ),
@@ -4484,6 +4616,8 @@ class $$LocalMessagesTableTableManager
                 Value<String> reactionsJson = const Value.absent(),
                 Value<String> status = const Value.absent(),
                 Value<int?> expiresAt = const Value.absent(),
+                Value<int?> editedAt = const Value.absent(),
+                Value<int?> deletedAt = const Value.absent(),
                 required int createdAt,
                 Value<int> rowid = const Value.absent(),
               }) => LocalMessagesCompanion.insert(
@@ -4504,6 +4638,8 @@ class $$LocalMessagesTableTableManager
                 reactionsJson: reactionsJson,
                 status: status,
                 expiresAt: expiresAt,
+                editedAt: editedAt,
+                deletedAt: deletedAt,
                 createdAt: createdAt,
                 rowid: rowid,
               ),

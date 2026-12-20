@@ -1,5 +1,7 @@
 # Runtime data & SQLite databases
 Backend/data/
+Backend/update/*.apk
+Backend/update/*.zip
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
@@ -15,6 +17,7 @@ node_modules/
 
 # Flutter / Android / iOS build artifacts
 Frontend/build/
+Frontend/android/build/
 Frontend/.dart_tool/
 Frontend/.flutter-plugins*
 Frontend/android/.gradle/

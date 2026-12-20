@@ -1,15 +1,27 @@
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
-import { db } from "../../db/client";
+import { db, sqlite } from "../../db/client";
 import { relationships, users } from "../../db/schema/index";
 import { type AppVariables, authMiddleware } from "../../middleware/auth";
 
+const USERNAME_REGEX = /^[a-z0-9_]{3,24}$/;
+
+const updateUsernameSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(USERNAME_REGEX, "Username must be 3-24 chars using lowercase letters, numbers, or underscores");
+
 const updateProfileSchema = z
   .object({
+    username: updateUsernameSchema.optional(),
     displayName: z.string().trim().min(1).max(64).optional(),
     bio: z.string().trim().max(240).optional(),
-    avatarUrl: z.string().trim().url().max(512).nullable().optional(),
+    avatarUrl: z.string().trim().max(512).refine(
+      (v) => v.startsWith("/") || v.startsWith("http://") || v.startsWith("https://"),
+      "avatarUrl must be a relative path or http(s) URL",
+    ).nullable().optional(),
   })
   .refine((v) => Object.keys(v).length > 0, { message: "At least one field is required" });
 
@@ -40,6 +52,38 @@ function getBlockedUserIds(currentUserId: string): Set<string> {
 export const usersRoutes = new Hono<{ Variables: AppVariables }>();
 
 usersRoutes.use("*", authMiddleware);
+
+usersRoutes.get("/check-username", (c) => {
+  const auth = c.get("auth");
+  const raw = (c.req.query("username") ?? "").trim().replace(/^@/, "").toLowerCase();
+
+  if (!USERNAME_REGEX.test(raw)) {
+    return c.json({
+      available: false,
+      username: raw,
+      reason: "Username must be 3-24 characters using lowercase letters, numbers, or underscores",
+    });
+  }
+
+  const existing = db
+    .select({ id: users.id })
+    .from(users)
+    .where(and(sql`LOWER(${users.username}) = ${raw}`, ne(users.id, auth.userId)))
+    .get();
+
+  if (existing) {
+    return c.json({
+      available: false,
+      username: raw,
+      reason: "Username is already taken",
+    });
+  }
+
+  return c.json({
+    available: true,
+    username: raw,
+  });
+});
 
 usersRoutes.get("/search", (c) => {
   const auth = c.get("auth");
@@ -86,16 +130,44 @@ usersRoutes.patch("/me", async (c) => {
   }
 
   const patch: Partial<{
+    username: string;
     displayName: string;
     bio: string;
     avatarUrl: string | null;
   }> = {};
 
+  if (parsed.data.username !== undefined) patch.username = parsed.data.username;
   if (parsed.data.displayName !== undefined) patch.displayName = parsed.data.displayName;
   if (parsed.data.bio !== undefined) patch.bio = parsed.data.bio;
   if (parsed.data.avatarUrl !== undefined) patch.avatarUrl = parsed.data.avatarUrl;
 
-  db.update(users).set(patch).where(eq(users.id, auth.userId)).run();
+  const updateResult = sqlite.transaction(() => {
+    const current = db
+      .select({ id: users.id, username: users.username })
+      .from(users)
+      .where(eq(users.id, auth.userId))
+      .get();
+    if (!current) return { status: "not_found" as const };
+
+    if (patch.username !== undefined && patch.username !== current.username.toLowerCase()) {
+      const taken = db
+        .select({ id: users.id })
+        .from(users)
+        .where(and(sql`LOWER(${users.username}) = ${patch.username}`, ne(users.id, auth.userId)))
+        .get();
+      if (taken) return { status: "conflict" as const };
+    }
+
+    db.update(users).set(patch).where(eq(users.id, auth.userId)).run();
+    return { status: "ok" as const };
+  })();
+
+  if (updateResult.status === "not_found") {
+    return c.json({ error: "User not found" }, 404);
+  }
+  if (updateResult.status === "conflict") {
+    return c.json({ error: "Username is already taken" }, 409);
+  }
 
   const updated = db
     .select({

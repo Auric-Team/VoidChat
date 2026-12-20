@@ -16,6 +16,19 @@ import '../features/stories_feed/stories_feed_screen.dart';
 import 'providers.dart';
 import 'theme/void_colors.dart';
 
+class ActiveTabIndexNotifier extends Notifier<int> {
+  @override
+  int build() => 0;
+
+  void setIndex(int index) {
+    if (state != index) state = index;
+  }
+}
+
+final activeTabIndexProvider = NotifierProvider<ActiveTabIndexNotifier, int>(
+  ActiveTabIndexNotifier.new,
+);
+
 class _RouterRefreshListenable extends ChangeNotifier {
   _RouterRefreshListenable(Ref ref) {
     ref.listen<AuthSessionState>(authStateProvider, (_, _) => notifyListeners());
@@ -130,14 +143,20 @@ final routerProvider = Provider<GoRouter>((ref) {
   );
 });
 
-class _VoidShellScaffold extends StatelessWidget {
+class _VoidShellScaffold extends ConsumerWidget {
   const _VoidShellScaffold({required this.navigationShell});
 
   final StatefulNavigationShell navigationShell;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final c = VoidColors.of(context);
+    final currentIdx = navigationShell.currentIndex;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (ref.read(activeTabIndexProvider) != currentIdx) {
+        ref.read(activeTabIndexProvider.notifier).setIndex(currentIdx);
+      }
+    });
     return Scaffold(
       body: navigationShell,
       bottomNavigationBar: Container(
@@ -146,11 +165,12 @@ class _VoidShellScaffold extends StatelessWidget {
           border: Border(top: BorderSide(color: c.border, width: 1)),
         ),
         child: NavigationBar(
-          selectedIndex: navigationShell.currentIndex,
+          selectedIndex: currentIdx,
           onDestinationSelected: (index) {
+            ref.read(activeTabIndexProvider.notifier).setIndex(index);
             navigationShell.goBranch(
               index,
-              initialLocation: index == navigationShell.currentIndex,
+              initialLocation: index == currentIdx,
             );
           },
           destinations: const [

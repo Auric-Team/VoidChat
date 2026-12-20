@@ -9,6 +9,7 @@ import '../core/db/app_database.dart';
 import '../core/media/media_compressor.dart';
 import '../core/network/api_client.dart';
 import '../core/network/ws_client.dart';
+import '../core/update/auto_update_service.dart';
 
 enum AuthStatus { loading, unauthenticated, authenticated }
 
@@ -241,6 +242,11 @@ final mediaCompressorProvider = Provider<MediaCompressor>((ref) {
 final apiClientProvider = Provider<ApiClient>((ref) {
   return ApiClient(
     tokenStore: ref.watch(tokenStoreProvider),
+    onTokenRefreshed: () {
+      if (ref.mounted) {
+        ref.invalidate(authHeadersProvider);
+      }
+    },
     onSessionExpired: () {
       unawaited(ref.read(authStateProvider.notifier).clear(wipeLocalData: false));
     },
@@ -281,3 +287,18 @@ final themeModeProvider = NotifierProvider<ThemeModeNotifier, ThemeMode>(
 final authStateProvider = NotifierProvider<AuthStateNotifier, AuthSessionState>(
   AuthStateNotifier.new,
 );
+
+/// Bearer header map for authenticated [VoidAvatar] and [VoidNetworkImage] fetches.
+final authHeadersProvider = FutureProvider<Map<String, String>>((ref) async {
+  final auth = ref.watch(authStateProvider);
+  if (!auth.isAuthenticated) return const <String, String>{};
+  final token = await ref.read(tokenStoreProvider).getAccessToken();
+  if (token == null || token.isEmpty) return const <String, String>{};
+  return <String, String>{'Authorization': 'Bearer $token'};
+});
+
+final autoUpdateServiceProvider = Provider<AutoUpdateService>((ref) {
+  return AutoUpdateService(
+    keyVault: ref.watch(keyVaultProvider),
+  );
+});

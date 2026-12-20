@@ -19,6 +19,8 @@ sealed class WsServerEvent {
       return switch (decoded['type']) {
         'msg.new' => WsMessageNewEvent.fromJson(decoded),
         'msg.ack' => WsMessageAckEvent.fromJson(decoded),
+        'msg.edit' => WsMessageEditEvent.fromJson(decoded),
+        'msg.delete' => WsMessageDeleteEvent.fromJson(decoded),
         'typing' => WsTypingEvent.fromJson(decoded),
         'presence' => WsPresenceEvent.fromJson(decoded),
         'msg.reaction' => WsReactionEvent.fromJson(decoded),
@@ -45,6 +47,8 @@ class WsMessagePayload {
     this.mediaId,
     this.replyToId,
     this.expiresAt,
+    this.editedAt,
+    this.deletedAt,
     this.clientTempId,
   });
 
@@ -58,6 +62,8 @@ class WsMessagePayload {
   final String? mediaId;
   final String? replyToId;
   final int? expiresAt;
+  final int? editedAt;
+  final int? deletedAt;
   final int createdAt;
   final String? clientTempId;
 
@@ -73,6 +79,8 @@ class WsMessagePayload {
       mediaId: json['mediaId'] as String?,
       replyToId: json['replyToId'] as String?,
       expiresAt: (json['expiresAt'] as num?)?.toInt(),
+      editedAt: (json['editedAt'] as num?)?.toInt(),
+      deletedAt: (json['deletedAt'] as num?)?.toInt(),
       createdAt: (json['createdAt'] as num).toInt(),
       clientTempId: json['clientTempId'] as String?,
     );
@@ -86,6 +94,55 @@ class WsMessageNewEvent extends WsServerEvent {
   factory WsMessageNewEvent.fromJson(Map<String, dynamic> json) {
     return WsMessageNewEvent(
       message: WsMessagePayload.fromJson(json['message'] as Map<String, dynamic>),
+    );
+  }
+}
+
+class WsMessageEditEvent extends WsServerEvent {
+  const WsMessageEditEvent({
+    required this.conversationId,
+    required this.messageId,
+    required this.ciphertext,
+    required this.nonce,
+    required this.editedAt,
+    this.ephemeralPubKey,
+  });
+
+  final String conversationId;
+  final String messageId;
+  final String ciphertext;
+  final String nonce;
+  final String? ephemeralPubKey;
+  final int editedAt;
+
+  factory WsMessageEditEvent.fromJson(Map<String, dynamic> json) {
+    return WsMessageEditEvent(
+      conversationId: json['conversationId'] as String,
+      messageId: json['messageId'] as String,
+      ciphertext: json['ciphertext'] as String,
+      nonce: json['nonce'] as String,
+      ephemeralPubKey: json['ephemeralPubKey'] as String?,
+      editedAt: (json['editedAt'] as num).toInt(),
+    );
+  }
+}
+
+class WsMessageDeleteEvent extends WsServerEvent {
+  const WsMessageDeleteEvent({
+    required this.conversationId,
+    required this.messageId,
+    required this.deletedAt,
+  });
+
+  final String conversationId;
+  final String messageId;
+  final int deletedAt;
+
+  factory WsMessageDeleteEvent.fromJson(Map<String, dynamic> json) {
+    return WsMessageDeleteEvent(
+      conversationId: json['conversationId'] as String,
+      messageId: json['messageId'] as String,
+      deletedAt: (json['deletedAt'] as num).toInt(),
     );
   }
 }

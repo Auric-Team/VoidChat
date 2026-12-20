@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../app/providers.dart';
 import '../../app/theme/void_colors.dart';
 import '../../app/theme/void_components.dart';
 import '../../app/theme/void_typography.dart';
@@ -125,6 +126,7 @@ class _NewChatScreenState extends ConsumerState<NewChatScreen> {
   @override
   Widget build(BuildContext context) {
     final c = VoidColors.of(context);
+    final authHeaders = ref.watch(authHeadersProvider).asData?.value;
 
     return Scaffold(
       appBar: AppBar(
@@ -283,6 +285,7 @@ class _NewChatScreenState extends ConsumerState<NewChatScreen> {
                                   VoidAvatar(
                                     displayName: user.displayName,
                                     imageUrl: user.avatarUrl,
+                                    httpHeaders: authHeaders,
                                     size: 42,
                                   ),
                                   const SizedBox(width: VoidSpacing.md),

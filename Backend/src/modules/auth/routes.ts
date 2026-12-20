@@ -32,6 +32,7 @@ const registerSchema = z.object({
   signedPrekeySig: z.string().trim().min(16).max(512),
   oneTimePrekeys: z.array(z.string().trim().min(16).max(512)).max(200).optional(),
   deviceName: z.string().trim().min(1).max(64).optional(),
+  encryptedKeyBackup: z.string().min(1).max(16384).optional(),
 });
 
 const loginSchema = z.object({
@@ -56,9 +57,14 @@ const recoverSchema = z.object({
 });
 
 const updateKeysSchema = z.object({
+  identityPubKey: z.string().trim().min(16).max(512).optional(),
   signedPrekeyPub: z.string().trim().min(16).max(512),
   signedPrekeySig: z.string().trim().min(16).max(512),
   oneTimePrekeys: z.array(z.string().trim().min(16).max(512)).max(200).optional(),
+});
+
+const keyBackupSchema = z.object({
+  encryptedKeyBackup: z.string().min(1).max(16384),
 });
 
 function publicUser(user: typeof users.$inferSelect) {
@@ -155,6 +161,7 @@ authRoutes.post("/register", async (c) => {
         email: input.email ?? null,
         recoveryHash,
         identityPubKey: input.identityPubKey,
+        encryptedKeyBackup: input.encryptedKeyBackup ?? null,
         createdAt: now,
       })
       .run();
@@ -296,6 +303,7 @@ authRoutes.post("/login", async (c) => {
     deviceId,
     accessToken: tokens.accessToken,
     refreshToken: tokens.refreshToken,
+    encryptedKeyBackup: user.encryptedKeyBackup ?? null,
   });
 });
 
@@ -397,6 +405,36 @@ authRoutes.get("/me", authMiddleware, (c) => {
   });
 });
 
+authRoutes.put("/key-backup", authMiddleware, async (c) => {
+  const auth = c.get("auth");
+  const body = await c.req.json().catch(() => null);
+  const parsed = keyBackupSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: "Invalid request payload", details: parsed.error.flatten() }, 400);
+  }
+
+  db.update(users)
+    .set({ encryptedKeyBackup: parsed.data.encryptedKeyBackup })
+    .where(eq(users.id, auth.userId))
+    .run();
+
+  return c.json({ ok: true });
+});
+
+authRoutes.get("/key-backup", authMiddleware, (c) => {
+  const auth = c.get("auth");
+  const user = db
+    .select({ encryptedKeyBackup: users.encryptedKeyBackup })
+    .from(users)
+    .where(eq(users.id, auth.userId))
+    .get();
+  if (!user) {
+    return c.json({ error: "User not found" }, 404);
+  }
+
+  return c.json({ encryptedKeyBackup: user.encryptedKeyBackup ?? null });
+});
+
 authRoutes.put("/keys/bundle", authMiddleware, async (c) => {
   const auth = c.get("auth");
   const body = await c.req.json().catch(() => null);
@@ -419,15 +457,24 @@ authRoutes.put("/keys/bundle", authMiddleware, async (c) => {
     ? [...existing, ...parsed.data.oneTimePrekeys].slice(-200)
     : existing;
 
-  db.update(devices)
-    .set({
-      signedPrekeyPub: parsed.data.signedPrekeyPub,
-      signedPrekeySig: parsed.data.signedPrekeySig,
-      oneTimePrekeysJson: JSON.stringify(updatedPrekeys),
-      lastSeenAt: Date.now(),
-    })
-    .where(eq(devices.id, device.id))
-    .run();
+  sqlite.transaction(() => {
+    if (parsed.data.identityPubKey) {
+      db.update(users)
+        .set({ identityPubKey: parsed.data.identityPubKey })
+        .where(eq(users.id, auth.userId))
+        .run();
+    }
+
+    db.update(devices)
+      .set({
+        signedPrekeyPub: parsed.data.signedPrekeyPub,
+        signedPrekeySig: parsed.data.signedPrekeySig,
+        oneTimePrekeysJson: JSON.stringify(updatedPrekeys),
+        lastSeenAt: Date.now(),
+      })
+      .where(eq(devices.id, device.id))
+      .run();
+  })();
 
   return c.json({
     deviceId: device.id,
