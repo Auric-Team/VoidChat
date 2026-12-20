@@ -1,0 +1,203 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+
+import '../features/auth/auth_notifier.dart';
+import '../features/auth/login_screen.dart';
+import '../features/auth/recover_password_screen.dart';
+import '../features/auth/recovery_key_screen.dart';
+import '../features/auth/register_screen.dart';
+import '../features/camera/camera_tab_screen.dart';
+import '../features/chats/chat_thread_screen.dart';
+import '../features/chats/chats_list_screen.dart';
+import '../features/chats/new_chat_screen.dart';
+import '../features/profile/profile_screen.dart';
+import '../features/stories_feed/stories_feed_screen.dart';
+import 'providers.dart';
+import 'theme/void_colors.dart';
+
+class _RouterRefreshListenable extends ChangeNotifier {
+  _RouterRefreshListenable(Ref ref) {
+    ref.listen<AuthSessionState>(authStateProvider, (_, _) => notifyListeners());
+    ref.listen<String?>(pendingRecoveryKeyProvider, (_, _) => notifyListeners());
+  }
+}
+
+final routerProvider = Provider<GoRouter>((ref) {
+  final refreshListenable = _RouterRefreshListenable(ref);
+  ref.onDispose(refreshListenable.dispose);
+
+  return GoRouter(
+    initialLocation: '/chats',
+    refreshListenable: refreshListenable,
+    redirect: (context, state) {
+      final auth = ref.read(authStateProvider);
+      final pendingRecovery = ref.read(pendingRecoveryKeyProvider);
+      final loc = state.matchedLocation;
+
+      if (auth.status == AuthStatus.loading) {
+        return loc == '/splash' ? null : '/splash';
+      }
+
+      final onAuthRoute = loc.startsWith('/auth');
+      if (!auth.isAuthenticated) {
+        if (loc == '/splash') return '/auth/login';
+        if (loc == '/auth/recovery') return '/auth/login';
+        return onAuthRoute ? null : '/auth/login';
+      }
+
+      // Mandatory one-time recovery key gate after registration.
+      if (pendingRecovery != null && pendingRecovery.isNotEmpty) {
+        return loc == '/auth/recovery' ? null : '/auth/recovery';
+      }
+
+      if (onAuthRoute || loc == '/splash') {
+        return '/chats';
+      }
+      return null;
+    },
+    routes: [
+      GoRoute(
+        path: '/splash',
+        builder: (_, _) => const _SplashScreen(),
+      ),
+      GoRoute(
+        path: '/auth/login',
+        builder: (_, _) => const LoginScreen(),
+      ),
+      GoRoute(
+        path: '/auth/register',
+        builder: (_, _) => const RegisterScreen(),
+      ),
+      GoRoute(
+        path: '/auth/recover',
+        builder: (_, _) => const RecoverPasswordScreen(),
+      ),
+      GoRoute(
+        path: '/auth/recovery',
+        builder: (_, _) => const RecoveryKeyScreen(),
+      ),
+      StatefulShellRoute.indexedStack(
+        builder: (context, state, navigationShell) {
+          return _VoidShellScaffold(navigationShell: navigationShell);
+        },
+        branches: [
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/chats',
+                builder: (_, _) => const ChatsListScreen(),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/feed',
+                builder: (_, _) => const StoriesFeedScreen(),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/camera',
+                builder: (_, _) => const CameraTabScreen(),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/profile',
+                builder: (_, _) => const ProfileScreen(),
+              ),
+            ],
+          ),
+        ],
+      ),
+      GoRoute(
+        path: '/new-chat',
+        builder: (_, _) => const NewChatScreen(),
+      ),
+      GoRoute(
+        path: '/chat/:conversationId',
+        builder: (_, state) => ChatThreadScreen(
+          conversationId: state.pathParameters['conversationId']!,
+        ),
+      ),
+    ],
+  );
+});
+
+class _VoidShellScaffold extends StatelessWidget {
+  const _VoidShellScaffold({required this.navigationShell});
+
+  final StatefulNavigationShell navigationShell;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VoidColors.of(context);
+    return Scaffold(
+      body: navigationShell,
+      bottomNavigationBar: Container(
+        decoration: BoxDecoration(
+          color: c.canvas,
+          border: Border(top: BorderSide(color: c.border, width: 1)),
+        ),
+        child: NavigationBar(
+          selectedIndex: navigationShell.currentIndex,
+          onDestinationSelected: (index) {
+            navigationShell.goBranch(
+              index,
+              initialLocation: index == navigationShell.currentIndex,
+            );
+          },
+          destinations: const [
+            NavigationDestination(
+              icon: Icon(Icons.chat_bubble_outline_rounded),
+              selectedIcon: Icon(Icons.chat_bubble_rounded),
+              label: 'Chats',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.dynamic_feed_outlined),
+              selectedIcon: Icon(Icons.dynamic_feed_rounded),
+              label: 'Feed',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.camera_alt_outlined),
+              selectedIcon: Icon(Icons.camera_alt_rounded),
+              label: 'Camera',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.person_outline_rounded),
+              selectedIcon: Icon(Icons.person_rounded),
+              label: 'Profile',
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SplashScreen extends StatelessWidget {
+  const _SplashScreen();
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VoidColors.of(context);
+    return Scaffold(
+      body: Center(
+        child: SizedBox(
+          width: 22,
+          height: 22,
+          child: CircularProgressIndicator(
+            strokeWidth: 1.8,
+            valueColor: AlwaysStoppedAnimation<Color>(c.inkSecondary),
+          ),
+        ),
+      ),
+    );
+  }
+}

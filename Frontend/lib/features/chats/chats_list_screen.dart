@@ -1,0 +1,413 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+
+import '../../app/providers.dart';
+import '../../app/theme/void_colors.dart';
+import '../../app/theme/void_components.dart';
+import '../../app/theme/void_typography.dart';
+import '../../core/db/app_database.dart';
+import '../../core/network/ws_client.dart';
+import 'chat_models.dart';
+import 'chat_repository.dart';
+
+class ChatsListScreen extends ConsumerStatefulWidget {
+  const ChatsListScreen({super.key});
+
+  @override
+  ConsumerState<ChatsListScreen> createState() => _ChatsListScreenState();
+}
+
+class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
+  final _searchController = TextEditingController();
+  String _query = '';
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    try {
+      await ref.read(chatRepositoryProvider).syncConversations();
+    } catch (_) {
+      // Offline-first: cached Drift conversations stay visible.
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VoidColors.of(context);
+    final conversationsAsync = ref.watch(conversationsStreamProvider);
+    final wsStatus = ref.watch(wsStatusProvider).asData?.value;
+    final typingMap = ref.watch(typingUsersProvider);
+    final selfId = ref.watch(authStateProvider).session?.userId;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Row(
+          children: [
+            const Text('Chats'),
+            if (wsStatus == WsConnectionStatus.connecting) ...[
+              const SizedBox(width: VoidSpacing.sm),
+              SizedBox(
+                width: 12,
+                height: 12,
+                child: CircularProgressIndicator(
+                  strokeWidth: 1.5,
+                  valueColor: AlwaysStoppedAnimation<Color>(c.inkMuted),
+                ),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          VoidIconButton(
+            icon: Icons.edit_square,
+            tooltip: 'New chat',
+            onPressed: () => context.push('/new-chat'),
+          ),
+          const SizedBox(width: VoidSpacing.sm),
+        ],
+      ),
+      body: Column(
+        children: [
+          if (wsStatus == WsConnectionStatus.disconnected)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(
+                horizontal: VoidSpacing.lg,
+                vertical: VoidSpacing.xs + 2,
+              ),
+              decoration: BoxDecoration(
+                color: c.surface1,
+                border: Border(bottom: BorderSide(color: c.border)),
+              ),
+              child: Text(
+                'Offline · Showing cached messages',
+                style: VoidTypography.micro.copyWith(color: c.inkSecondary),
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              VoidSpacing.lg,
+              VoidSpacing.md,
+              VoidSpacing.lg,
+              VoidSpacing.sm,
+            ),
+            child: VoidTextField(
+              controller: _searchController,
+              hint: 'Search conversations',
+              prefixIcon: Icons.search_rounded,
+              onChanged: (value) => setState(() => _query = value.trim().toLowerCase()),
+              suffix: _query.isNotEmpty
+                  ? IconButton(
+                      icon: Icon(Icons.close_rounded, size: 18, color: c.inkMuted),
+                      onPressed: () {
+                        _searchController.clear();
+                        setState(() => _query = '');
+                      },
+                    )
+                  : null,
+            ),
+          ),
+          Expanded(
+            child: conversationsAsync.when(
+              loading: () => Center(
+                child: SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.8,
+                    valueColor: AlwaysStoppedAnimation<Color>(c.inkSecondary),
+                  ),
+                ),
+              ),
+              error: (err, _) => _EmptyState(
+                icon: Icons.error_outline_rounded,
+                title: 'Unable to load chats',
+                subtitle: 'Pull down to retry syncing.',
+                actionLabel: 'Retry',
+                onAction: _refresh,
+              ),
+              data: (conversations) {
+                final filtered = _query.isEmpty
+                    ? conversations
+                    : conversations.where((conv) {
+                        final name = _displayName(conv).toLowerCase();
+                        final handle = (conv.peerUsername ?? '').toLowerCase();
+                        final preview = (conv.lastMessagePreview ?? '').toLowerCase();
+                        return name.contains(_query) ||
+                            handle.contains(_query) ||
+                            preview.contains(_query);
+                      }).toList(growable: false);
+
+                if (filtered.isEmpty) {
+                  return RefreshIndicator(
+                    color: c.inkPrimary,
+                    backgroundColor: c.surface1,
+                    onRefresh: _refresh,
+                    child: ListView(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      children: [
+                        SizedBox(
+                          height: MediaQuery.of(context).size.height * 0.56,
+                          child: _EmptyState(
+                            icon: Icons.chat_bubble_outline_rounded,
+                            title: _query.isEmpty
+                                ? 'No conversations yet'
+                                : 'No matches',
+                            subtitle: _query.isEmpty
+                                ? 'Start an encrypted DM or create a group by @username.'
+                                : 'Try a different name or handle.',
+                            actionLabel: _query.isEmpty ? 'New chat' : null,
+                            onAction: _query.isEmpty
+                                ? () => context.push('/new-chat')
+                                : null,
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }
+
+                return RefreshIndicator(
+                  color: c.inkPrimary,
+                  backgroundColor: c.surface1,
+                  onRefresh: _refresh,
+                  child: ListView.separated(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    itemCount: filtered.length,
+                    separatorBuilder: (_, _) => const VoidDivider(indent: 72),
+                    itemBuilder: (context, index) {
+                      final conv = filtered[index];
+                      final isTyping = (typingMap[conv.id]?.isNotEmpty ?? false);
+                      return _ConversationTile(
+                        conversation: conv,
+                        selfId: selfId,
+                        isTyping: isTyping,
+                        onTap: () => context.push('/chat/${conv.id}'),
+                      );
+                    },
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () => context.push('/new-chat'),
+        tooltip: 'New chat',
+        child: const Icon(Icons.add_rounded, size: 24),
+      ),
+    );
+  }
+
+  String _displayName(LocalConversation conv) {
+    if (conv.type == 'group') return conv.title ?? 'Group';
+    return conv.peerDisplayName ?? conv.peerUsername ?? 'Direct message';
+  }
+}
+
+class _ConversationTile extends StatelessWidget {
+  const _ConversationTile({
+    required this.conversation,
+    required this.selfId,
+    required this.isTyping,
+    required this.onTap,
+  });
+
+  final LocalConversation conversation;
+  final String? selfId;
+  final bool isTyping;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VoidColors.of(context);
+    final isGroup = conversation.type == 'group';
+    final name = isGroup
+        ? (conversation.title ?? 'Group')
+        : (conversation.peerDisplayName ??
+            conversation.peerUsername ??
+            'Direct message');
+    final avatarUrl =
+        isGroup ? conversation.avatarUrl : conversation.peerAvatarUrl;
+    final hasUnread = conversation.unreadCount > 0;
+
+    final String subtitle;
+    if (isTyping) {
+      subtitle = 'Typing...';
+    } else if (conversation.lastMessagePreview != null &&
+        conversation.lastMessagePreview!.isNotEmpty) {
+      final prefix = (selfId != null &&
+              conversation.lastMessageSenderId == selfId)
+          ? 'You: '
+          : '';
+      subtitle = '$prefix${conversation.lastMessagePreview!}';
+    } else {
+      subtitle = isGroup ? 'Group created' : 'No messages yet';
+    }
+
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: VoidSpacing.lg,
+          vertical: VoidSpacing.md,
+        ),
+        child: Row(
+          children: [
+            VoidAvatar(
+              displayName: name,
+              imageUrl: avatarUrl,
+              size: 48,
+              isOnline: !isGroup && conversation.isOnline,
+              showOnlineIndicator: !isGroup,
+              isGroup: isGroup,
+            ),
+            const SizedBox(width: VoidSpacing.md),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: VoidTypography.body.copyWith(
+                            color: c.inkPrimary,
+                            fontWeight:
+                                hasUnread ? FontWeight.w600 : FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: VoidSpacing.sm),
+                      Text(
+                        ChatTimeFormat.listTimestamp(conversation.lastMessageAt),
+                        style: VoidTypography.micro.copyWith(
+                          color: hasUnread ? c.inkPrimary : c.inkMuted,
+                          fontWeight:
+                              hasUnread ? FontWeight.w600 : FontWeight.w400,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: VoidTypography.meta.copyWith(
+                            color: isTyping
+                                ? c.online
+                                : (hasUnread ? c.inkPrimary : c.inkSecondary),
+                            fontWeight:
+                                hasUnread ? FontWeight.w500 : FontWeight.w400,
+                          ),
+                        ),
+                      ),
+                      if (hasUnread) ...[
+                        const SizedBox(width: VoidSpacing.sm),
+                        Container(
+                          constraints: const BoxConstraints(minWidth: 20),
+                          height: 20,
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          decoration: BoxDecoration(
+                            color: c.unreadBadge,
+                            borderRadius: VoidRadii.pillAll,
+                          ),
+                          alignment: Alignment.center,
+                          child: Text(
+                            conversation.unreadCount > 99
+                                ? '99+'
+                                : '${conversation.unreadCount}',
+                            style: VoidTypography.micro.copyWith(
+                              color: c.unreadBadgeInk,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _EmptyState extends StatelessWidget {
+  const _EmptyState({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    this.actionLabel,
+    this.onAction,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VoidColors.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(VoidSpacing.xxl),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 52,
+              height: 52,
+              decoration: BoxDecoration(
+                color: c.surface1,
+                shape: BoxShape.circle,
+                border: Border.all(color: c.border, width: 1),
+              ),
+              alignment: Alignment.center,
+              child: Icon(icon, size: 24, color: c.inkSecondary),
+            ),
+            const SizedBox(height: VoidSpacing.lg),
+            Text(
+              title,
+              style: VoidTypography.title.copyWith(color: c.inkPrimary),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: VoidSpacing.xs + 2),
+            Text(
+              subtitle,
+              style: VoidTypography.meta.copyWith(color: c.inkSecondary),
+              textAlign: TextAlign.center,
+            ),
+            if (actionLabel != null && onAction != null) ...[
+              const SizedBox(height: VoidSpacing.xl),
+              VoidButton(
+                label: actionLabel!,
+                expanded: false,
+                compact: true,
+                onPressed: onAction,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}

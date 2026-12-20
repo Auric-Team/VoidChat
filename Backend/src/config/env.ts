@@ -1,0 +1,58 @@
+import { randomBytes } from "node:crypto";
+import { resolve } from "node:path";
+
+function parsePositiveInt(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`Invalid environment variable ${name}: expected positive integer`);
+  }
+  return parsed;
+}
+
+const isProduction = process.env.NODE_ENV === "production";
+const rawJwtSecret = process.env.JWT_SECRET?.trim();
+const rawRefreshSecret = process.env.JWT_REFRESH_SECRET?.trim();
+
+if (isProduction && (!rawJwtSecret || rawJwtSecret.length < 32)) {
+  throw new Error("JWT_SECRET must be set to at least 32 characters in production");
+}
+
+const resolvedJwtSecret = rawJwtSecret || randomBytes(32).toString("hex");
+const resolvedRefreshSecret = rawRefreshSecret || resolvedJwtSecret;
+
+export interface EnvConfig {
+  PORT: number;
+  DB_PATH: string;
+  JWT_SECRET: string;
+  JWT_REFRESH_SECRET: string;
+  ACCESS_TOKEN_TTL_SECONDS: number;
+  REFRESH_TOKEN_TTL_SECONDS: number;
+  MEDIA_DIR: string;
+  MAX_MEDIA_MB: number;
+  MAX_MEDIA_BYTES: number;
+  CORS_ORIGIN: string;
+  NODE_ENV: string;
+}
+
+export const env: EnvConfig = {
+  PORT: parsePositiveInt(process.env.PORT, 3000, "PORT"),
+  DB_PATH: resolve(process.env.DB_PATH?.trim() || "./data/voidchat.sqlite"),
+  JWT_SECRET: resolvedJwtSecret,
+  JWT_REFRESH_SECRET: resolvedRefreshSecret,
+  ACCESS_TOKEN_TTL_SECONDS: parsePositiveInt(
+    process.env.ACCESS_TOKEN_TTL_SECONDS,
+    15 * 60,
+    "ACCESS_TOKEN_TTL_SECONDS",
+  ),
+  REFRESH_TOKEN_TTL_SECONDS: parsePositiveInt(
+    process.env.REFRESH_TOKEN_TTL_SECONDS,
+    30 * 24 * 60 * 60,
+    "REFRESH_TOKEN_TTL_SECONDS",
+  ),
+  MEDIA_DIR: resolve(process.env.MEDIA_DIR?.trim() || "./data/media"),
+  MAX_MEDIA_MB: parsePositiveInt(process.env.MAX_MEDIA_MB, 25, "MAX_MEDIA_MB"),
+  MAX_MEDIA_BYTES: parsePositiveInt(process.env.MAX_MEDIA_MB, 25, "MAX_MEDIA_MB") * 1024 * 1024,
+  CORS_ORIGIN: process.env.CORS_ORIGIN?.trim() || "*",
+  NODE_ENV: process.env.NODE_ENV?.trim() || "development",
+};

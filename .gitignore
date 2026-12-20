@@ -1,0 +1,26 @@
+# Runtime data & SQLite databases
+Backend/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+
+# Flutter / Android / iOS build artifacts
+Frontend/build/
+Frontend/.dart_tool/
+Frontend/.flutter-plugins*
+Frontend/android/.gradle/
+*.apk
+*.aab
+
+# OS metadata
+.DS_Store
+Thumbs.db
