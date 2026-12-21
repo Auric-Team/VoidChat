@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, inArray, isNull, lte, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lte, ne, or } from "drizzle-orm";
 import { ulid } from "ulid";
 import { db, sqlite } from "../../db/client";
 import {
@@ -727,6 +727,405 @@ export function deleteMessage(
     conversationId: msg.conversationId,
     messageId,
     deletedAt,
+  };
+}
+
+export function getConversationDetails(
+  userId: string,
+  conversationId: string,
+  hub: WsHub = wsHub,
+) {
+  const conv = db
+    .select({
+      id: conversations.id,
+      type: conversations.type,
+      title: conversations.title,
+      avatarUrl: conversations.avatarUrl,
+      disappearSeconds: conversations.disappearSeconds,
+      createdAt: conversations.createdAt,
+    })
+    .from(conversations)
+    .where(eq(conversations.id, conversationId))
+    .get();
+  if (!conv) {
+    throw new ChatServiceError(404, "CONVERSATION_NOT_FOUND", "Conversation not found");
+  }
+
+  const rows = db
+    .select({
+      userId: conversationMembers.userId,
+      role: conversationMembers.role,
+      joinedAt: conversationMembers.joinedAt,
+      username: users.username,
+      displayName: users.displayName,
+      avatarUrl: users.avatarUrl,
+    })
+    .from(conversationMembers)
+    .innerJoin(users, eq(users.id, conversationMembers.userId))
+    .where(eq(conversationMembers.conversationId, conversationId))
+    .orderBy(asc(conversationMembers.joinedAt), asc(conversationMembers.userId))
+    .all();
+
+  const myMembership = rows.find((r) => r.userId === userId);
+  if (!myMembership) {
+    throw new ChatServiceError(403, "FORBIDDEN", "Not a member of this conversation");
+  }
+
+  return {
+    conversation: conv,
+    myRole: myMembership.role,
+    members: rows.map((r) => ({
+      userId: r.userId,
+      username: r.username,
+      displayName: r.displayName,
+      avatarUrl: r.avatarUrl,
+      role: r.role,
+      joinedAt: r.joinedAt,
+      online: hub.isOnline(r.userId),
+    })),
+  };
+}
+
+export function updateGroupMetadata(
+  actorUserId: string,
+  conversationId: string,
+  patch: { title?: string; avatarUrl?: string | null },
+  hub: WsHub = wsHub,
+) {
+  const conv = db
+    .select({ id: conversations.id, type: conversations.type })
+    .from(conversations)
+    .where(eq(conversations.id, conversationId))
+    .get();
+  if (!conv) {
+    throw new ChatServiceError(404, "CONVERSATION_NOT_FOUND", "Conversation not found");
+  }
+  if (conv.type !== "group") {
+    throw new ChatServiceError(400, "NOT_A_GROUP", "Only group conversations can be updated");
+  }
+
+  const actor = db
+    .select({ role: conversationMembers.role })
+    .from(conversationMembers)
+    .where(
+      and(
+        eq(conversationMembers.conversationId, conversationId),
+        eq(conversationMembers.userId, actorUserId),
+      ),
+    )
+    .get();
+  if (!actor) {
+    throw new ChatServiceError(403, "FORBIDDEN", "Not a member of this conversation");
+  }
+  if (actor.role !== "owner" && actor.role !== "admin") {
+    throw new ChatServiceError(403, "FORBIDDEN", "Only group owners and admins can edit group details");
+  }
+
+  const updateFields: Partial<{ title: string; avatarUrl: string | null }> = {};
+  if (patch.title !== undefined) updateFields.title = patch.title;
+  if (patch.avatarUrl !== undefined) updateFields.avatarUrl = patch.avatarUrl;
+
+  db.update(conversations).set(updateFields).where(eq(conversations.id, conversationId)).run();
+
+  const memberIds = getConversationMemberIds(conversationId);
+  hub.broadcastToUsers(memberIds, {
+    type: "conv.updated",
+    conversationId,
+    reason: "metadata",
+    actorUserId,
+  });
+
+  return getConversationDetails(actorUserId, conversationId, hub);
+}
+
+export function addGroupMembers(
+  actorUserId: string,
+  conversationId: string,
+  userIds: string[],
+  hub: WsHub = wsHub,
+) {
+  const conv = db
+    .select({ id: conversations.id, type: conversations.type })
+    .from(conversations)
+    .where(eq(conversations.id, conversationId))
+    .get();
+  if (!conv) {
+    throw new ChatServiceError(404, "CONVERSATION_NOT_FOUND", "Conversation not found");
+  }
+  if (conv.type !== "group") {
+    throw new ChatServiceError(400, "NOT_A_GROUP", "Members can only be added to group chats");
+  }
+
+  const actor = db
+    .select({ role: conversationMembers.role })
+    .from(conversationMembers)
+    .where(
+      and(
+        eq(conversationMembers.conversationId, conversationId),
+        eq(conversationMembers.userId, actorUserId),
+      ),
+    )
+    .get();
+  if (!actor) {
+    throw new ChatServiceError(403, "FORBIDDEN", "Not a member of this conversation");
+  }
+  if (actor.role !== "owner" && actor.role !== "admin") {
+    throw new ChatServiceError(403, "FORBIDDEN", "Only group owners and admins can add members");
+  }
+
+  const uniqueIds = Array.from(new Set(userIds));
+  const existingUsers = db
+    .select({ id: users.id })
+    .from(users)
+    .where(inArray(users.id, uniqueIds))
+    .all();
+  if (existingUsers.length !== uniqueIds.length) {
+    throw new ChatServiceError(400, "INVALID_MEMBER", "One or more users do not exist");
+  }
+
+  const blocked = getBlockedSetForUsers(actorUserId, uniqueIds);
+  if (blocked.size > 0) {
+    throw new ChatServiceError(403, "BLOCKED", "Cannot add blocked users to a group");
+  }
+
+  const now = Date.now();
+  let addedCount = 0;
+  sqlite.transaction(() => {
+    for (const memberId of uniqueIds) {
+      const inserted = db
+        .insert(conversationMembers)
+        .values({
+          conversationId,
+          userId: memberId,
+          role: "member",
+          mutedUntil: null,
+          lastReadMsgId: null,
+          joinedAt: now,
+        })
+        .onConflictDoNothing()
+        .returning({ userId: conversationMembers.userId })
+        .get();
+      if (inserted) addedCount += 1;
+    }
+  })();
+
+  const allMemberIds = getConversationMemberIds(conversationId);
+  hub.broadcastToUsers(allMemberIds, {
+    type: "conv.updated",
+    conversationId,
+    reason: "members",
+    actorUserId,
+  });
+
+  return {
+    addedCount,
+    ...getConversationDetails(actorUserId, conversationId, hub),
+  };
+}
+
+export function removeGroupMember(
+  actorUserId: string,
+  conversationId: string,
+  targetUserId: string,
+  hub: WsHub = wsHub,
+) {
+  const conv = db
+    .select({ id: conversations.id, type: conversations.type })
+    .from(conversations)
+    .where(eq(conversations.id, conversationId))
+    .get();
+  if (!conv) {
+    throw new ChatServiceError(404, "CONVERSATION_NOT_FOUND", "Conversation not found");
+  }
+  if (conv.type !== "group") {
+    throw new ChatServiceError(400, "NOT_A_GROUP", "Cannot remove members from a DM conversation");
+  }
+
+  const actor = db
+    .select({ role: conversationMembers.role })
+    .from(conversationMembers)
+    .where(
+      and(
+        eq(conversationMembers.conversationId, conversationId),
+        eq(conversationMembers.userId, actorUserId),
+      ),
+    )
+    .get();
+  if (!actor) {
+    throw new ChatServiceError(403, "FORBIDDEN", "Not a member of this conversation");
+  }
+
+  const target = db
+    .select({ role: conversationMembers.role })
+    .from(conversationMembers)
+    .where(
+      and(
+        eq(conversationMembers.conversationId, conversationId),
+        eq(conversationMembers.userId, targetUserId),
+      ),
+    )
+    .get();
+  if (!target) {
+    throw new ChatServiceError(404, "MEMBER_NOT_FOUND", "Target user is not in this group");
+  }
+
+  const isSelfLeave = targetUserId === actorUserId;
+  if (!isSelfLeave) {
+    if (actor.role === "member") {
+      throw new ChatServiceError(403, "FORBIDDEN", "Members cannot remove other users");
+    }
+    if (actor.role === "admin" && (target.role === "admin" || target.role === "owner")) {
+      throw new ChatServiceError(
+        403,
+        "FORBIDDEN",
+        "Admins cannot remove other admins or the group owner",
+      );
+    }
+  }
+
+  const beforeMemberIds = getConversationMemberIds(conversationId);
+  let promotedOwnerId: string | null = null;
+
+  sqlite.transaction(() => {
+    db.delete(conversationMembers)
+      .where(
+        and(
+          eq(conversationMembers.conversationId, conversationId),
+          eq(conversationMembers.userId, targetUserId),
+        ),
+      )
+      .run();
+
+    if (target.role === "owner") {
+      const remaining = db
+        .select({
+          userId: conversationMembers.userId,
+          role: conversationMembers.role,
+          joinedAt: conversationMembers.joinedAt,
+        })
+        .from(conversationMembers)
+        .where(eq(conversationMembers.conversationId, conversationId))
+        .orderBy(asc(conversationMembers.joinedAt), asc(conversationMembers.userId))
+        .all();
+
+      const nextOwner =
+        remaining.find((r) => r.role === "admin") ?? remaining[0] ?? null;
+      if (nextOwner) {
+        db.update(conversationMembers)
+          .set({ role: "owner" })
+          .where(
+            and(
+              eq(conversationMembers.conversationId, conversationId),
+              eq(conversationMembers.userId, nextOwner.userId),
+            ),
+          )
+          .run();
+        promotedOwnerId = nextOwner.userId;
+      }
+    }
+  })();
+
+  // Notify remaining members AND the removed/leaving user.
+  const notifyIds = Array.from(new Set([...beforeMemberIds, targetUserId]));
+  hub.broadcastToUsers(notifyIds, {
+    type: "conv.updated",
+    conversationId,
+    reason: "members",
+    actorUserId,
+  });
+
+  return {
+    removed: true,
+    conversationId,
+    targetUserId,
+    promotedOwnerId,
+  };
+}
+
+export function updateGroupMemberRole(
+  actorUserId: string,
+  conversationId: string,
+  targetUserId: string,
+  newRole: "admin" | "member",
+  hub: WsHub = wsHub,
+) {
+  const conv = db
+    .select({ id: conversations.id, type: conversations.type })
+    .from(conversations)
+    .where(eq(conversations.id, conversationId))
+    .get();
+  if (!conv) {
+    throw new ChatServiceError(404, "CONVERSATION_NOT_FOUND", "Conversation not found");
+  }
+  if (conv.type !== "group") {
+    throw new ChatServiceError(400, "NOT_A_GROUP", "Roles only exist in group conversations");
+  }
+
+  const actor = db
+    .select({ role: conversationMembers.role })
+    .from(conversationMembers)
+    .where(
+      and(
+        eq(conversationMembers.conversationId, conversationId),
+        eq(conversationMembers.userId, actorUserId),
+      ),
+    )
+    .get();
+  if (!actor) {
+    throw new ChatServiceError(403, "FORBIDDEN", "Not a member of this conversation");
+  }
+
+  const target = db
+    .select({ role: conversationMembers.role })
+    .from(conversationMembers)
+    .where(
+      and(
+        eq(conversationMembers.conversationId, conversationId),
+        eq(conversationMembers.userId, targetUserId),
+      ),
+    )
+    .get();
+  if (!target) {
+    throw new ChatServiceError(404, "MEMBER_NOT_FOUND", "Target user is not in this group");
+  }
+
+  if (target.role === "owner") {
+    throw new ChatServiceError(403, "FORBIDDEN", "Cannot modify the group owner's role");
+  }
+  if (actor.role === "member") {
+    throw new ChatServiceError(403, "FORBIDDEN", "Members cannot change roles");
+  }
+  if (actor.role === "admin" && target.role === "admin" && newRole === "member") {
+    throw new ChatServiceError(
+      403,
+      "FORBIDDEN",
+      "Only the group owner can demote another admin",
+    );
+  }
+
+  db.update(conversationMembers)
+    .set({ role: newRole })
+    .where(
+      and(
+        eq(conversationMembers.conversationId, conversationId),
+        eq(conversationMembers.userId, targetUserId),
+      ),
+    )
+    .run();
+
+  const memberIds = getConversationMemberIds(conversationId);
+  hub.broadcastToUsers(memberIds, {
+    type: "conv.updated",
+    conversationId,
+    reason: "role",
+    actorUserId,
+  });
+
+  return {
+    updated: true,
+    conversationId,
+    targetUserId,
+    role: newRole,
   };
 }
 

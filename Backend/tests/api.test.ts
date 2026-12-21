@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +17,10 @@ process.env.MEDIA_DIR = testMediaDir;
 process.env.JWT_SECRET = "test-jwt-secret-key-at-least-32-bytes-long";
 process.env.JWT_REFRESH_SECRET = "test-refresh-secret-key-at-least-32-bytes-long";
 process.env.MAX_MEDIA_MB = "1";
+process.env.TURN_HOST = "turn.voidchat.test";
+process.env.TURN_PORT = "3478";
+process.env.TURN_SECRET = "test-turn-hmac-secret";
+process.env.TURN_TTL_SECONDS = "3600";
 
 const { sqlite, db } = await import("../src/db/client");
 const { stories, streaks } = await import("../src/db/schema/index");
@@ -1282,5 +1287,337 @@ describe("VoidChat Backend Phase 1", () => {
       headers: { Range: `bytes=${latest2.apkSizeBytes}-` },
     });
     expect(apkBadRange.status).toBe(416);
+  });
+
+  test("user profile by id returns counts and mutualGroupsCount", async () => {
+    const res = await api(`/api/users/id/${bob.user.id}`, {}, alice.accessToken);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      user: { id: string; username: string };
+      followerCount: number;
+      followingCount: number;
+      postCount: number;
+      mutualGroupsCount: number;
+      isFollowing: boolean;
+      isBlocked: boolean;
+      blockedByTarget: boolean;
+    };
+    expect(body.user.id).toBe(bob.user.id);
+    expect(body.user.username).toBe("bob");
+    expect(typeof body.followerCount).toBe("number");
+    expect(typeof body.followingCount).toBe("number");
+    expect(typeof body.postCount).toBe("number");
+    expect(body.mutualGroupsCount).toBeGreaterThanOrEqual(1);
+    expect(body.isBlocked).toBe(false);
+    expect(body.blockedByTarget).toBe(false);
+  });
+
+  test("group management: details, metadata authz, add, roles, admin-cannot-kick/demote-admin, owner leave", async () => {
+    const dave = await registerUser("dave", "Dave");
+    const aliceWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${alice.accessToken}`);
+    const bobWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${bob.accessToken}`);
+
+    try {
+      // Alice creates group with Bob and Charlie.
+      const createRes = await api(
+        "/api/chat/conversations/group",
+        {
+          method: "POST",
+          body: JSON.stringify({ title: "Ops Room", memberIds: [bob.user.id, charlie.user.id] }),
+        },
+        alice.accessToken,
+      );
+      expect(createRes.status).toBe(201);
+      const groupId = ((await createRes.json()) as { conversation: { id: string } }).conversation.id;
+
+      // Details.
+      const detailsRes = await api(`/api/chat/conversations/${groupId}/details`, {}, bob.accessToken);
+      expect(detailsRes.status).toBe(200);
+      const details = (await detailsRes.json()) as {
+        myRole: string;
+        members: Array<{ userId: string; role: string }>;
+      };
+      expect(details.myRole).toBe("member");
+      expect(details.members.length).toBe(3);
+
+      // Member (Bob) cannot edit metadata or add members.
+      expect(
+        (
+          await api(
+            `/api/chat/conversations/${groupId}`,
+            { method: "PATCH", body: JSON.stringify({ title: "Hacked" }) },
+            bob.accessToken,
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await api(
+            `/api/chat/conversations/${groupId}/members`,
+            { method: "POST", body: JSON.stringify({ userIds: [dave.user.id] }) },
+            bob.accessToken,
+          )
+        ).status,
+      ).toBe(403);
+
+      // Alice (owner) promotes Bob and Charlie to admin.
+      expect(
+        (
+          await api(
+            `/api/chat/conversations/${groupId}/members/${bob.user.id}/role`,
+            { method: "PATCH", body: JSON.stringify({ role: "admin" }) },
+            alice.accessToken,
+          )
+        ).status,
+      ).toBe(200);
+      const roleEvent = await bobWs.waitFor(
+        (f) => f.type === "conv.updated" && f.conversationId === groupId && f.reason === "role",
+      );
+      expect(roleEvent.actorUserId).toBe(alice.user.id);
+
+      expect(
+        (
+          await api(
+            `/api/chat/conversations/${groupId}/members/${charlie.user.id}/role`,
+            { method: "PATCH", body: JSON.stringify({ role: "admin" }) },
+            alice.accessToken,
+          )
+        ).status,
+      ).toBe(200);
+
+      // Admin (Bob) CAN edit title/avatarUrl and add Dave as member.
+      const patchRes = await api(
+        `/api/chat/conversations/${groupId}`,
+        { method: "PATCH", body: JSON.stringify({ title: "Ops Core", avatarUrl: "/api/media/01ICON" }) },
+        bob.accessToken,
+      );
+      expect(patchRes.status).toBe(200);
+      expect(
+        ((await patchRes.json()) as { conversation: { title: string; avatarUrl: string } }).conversation.title,
+      ).toBe("Ops Core");
+      await aliceWs.waitFor(
+        (f) => f.type === "conv.updated" && f.conversationId === groupId && f.reason === "metadata",
+      );
+
+      const addRes = await api(
+        `/api/chat/conversations/${groupId}/members`,
+        { method: "POST", body: JSON.stringify({ userIds: [dave.user.id] }) },
+        bob.accessToken,
+      );
+      expect(addRes.status).toBe(200);
+      expect(((await addRes.json()) as { addedCount: number }).addedCount).toBe(1);
+
+      // Admin (Bob) CANNOT kick another admin (Charlie) or owner (Alice).
+      const adminKickAdmin = await api(
+        `/api/chat/conversations/${groupId}/members/${charlie.user.id}`,
+        { method: "DELETE" },
+        bob.accessToken,
+      );
+      expect(adminKickAdmin.status).toBe(403);
+      expect(((await adminKickAdmin.json()) as { error: string }).error).toBe(
+        "Admins cannot remove other admins or the group owner",
+      );
+
+      const adminKickOwner = await api(
+        `/api/chat/conversations/${groupId}/members/${alice.user.id}`,
+        { method: "DELETE" },
+        bob.accessToken,
+      );
+      expect(adminKickOwner.status).toBe(403);
+
+      // Admin (Bob) CANNOT demote another admin (Charlie).
+      const adminDemoteAdmin = await api(
+        `/api/chat/conversations/${groupId}/members/${charlie.user.id}/role`,
+        { method: "PATCH", body: JSON.stringify({ role: "member" }) },
+        bob.accessToken,
+      );
+      expect(adminDemoteAdmin.status).toBe(403);
+
+      // Admin (Bob) CAN kick regular member (Dave).
+      expect(
+        (
+          await api(
+            `/api/chat/conversations/${groupId}/members/${dave.user.id}`,
+            { method: "DELETE" },
+            bob.accessToken,
+          )
+        ).status,
+      ).toBe(200);
+
+      // Owner (Alice) CAN demote and kick admin (Charlie).
+      expect(
+        (
+          await api(
+            `/api/chat/conversations/${groupId}/members/${charlie.user.id}/role`,
+            { method: "PATCH", body: JSON.stringify({ role: "member" }) },
+            alice.accessToken,
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await api(
+            `/api/chat/conversations/${groupId}/members/${charlie.user.id}`,
+            { method: "DELETE" },
+            alice.accessToken,
+          )
+        ).status,
+      ).toBe(200);
+
+      // Owner (Alice) leaves -> Bob (oldest admin) auto-promoted to owner.
+      const leaveRes = await api(
+        `/api/chat/conversations/${groupId}/members/${alice.user.id}`,
+        { method: "DELETE" },
+        alice.accessToken,
+      );
+      expect(leaveRes.status).toBe(200);
+      const leaveData = (await leaveRes.json()) as { promotedOwnerId: string | null };
+      expect(leaveData.promotedOwnerId).toBe(bob.user.id);
+
+      const postLeaveDetails = (await (
+        await api(`/api/chat/conversations/${groupId}/details`, {}, bob.accessToken)
+      ).json()) as { myRole: string };
+      expect(postLeaveDetails.myRole).toBe("owner");
+    } finally {
+      aliceWs.close();
+      bobWs.close();
+    }
+  });
+
+  test("GET /api/calls/ice-servers returns Coturn STUN/TURN with valid HMAC-SHA1 credential", async () => {
+    expect((await api("/api/calls/ice-servers")).status).toBe(401);
+
+    const res = await api("/api/calls/ice-servers", {}, alice.accessToken);
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      iceServers: Array<{ urls: string[]; username?: string; credential?: string }>;
+      ttlSeconds: number;
+    };
+    expect(data.ttlSeconds).toBe(3600);
+    expect(data.iceServers[0]?.urls).toEqual(["stun:turn.voidchat.test:3478"]);
+    const turn = data.iceServers[1]!;
+    expect(turn.urls).toEqual([
+      "turn:turn.voidchat.test:3478?transport=udp",
+      "turn:turn.voidchat.test:3478?transport=tcp",
+    ]);
+    expect(turn.username?.endsWith(`:${alice.user.id}`)).toBe(true);
+    const expectedCred = createHmac("sha1", "test-turn-hmac-secret")
+      .update(turn.username!)
+      .digest("base64");
+    expect(turn.credential).toBe(expectedCred);
+  });
+
+  test("live WebRTC WS signaling: invite, accept, offer/answer/ice relay, busy, end, and late-connect replay", async () => {
+    const aliceWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${alice.accessToken}`);
+    const bobWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${bob.accessToken}`);
+    const charlieWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${charlie.accessToken}`);
+
+    try {
+      // 1. Invite -> ringing + incoming.
+      aliceWs.send({
+        type: "call.invite",
+        callId: "call-1",
+        targetUserId: bob.user.id,
+        conversationId: dmId,
+        mediaType: "video",
+      });
+      const ringing = await aliceWs.waitFor((f) => f.type === "call.ringing" && f.callId === "call-1");
+      expect(ringing.calleeOnline).toBe(true);
+      const incoming = await bobWs.waitFor((f) => f.type === "call.incoming" && f.callId === "call-1");
+      expect(incoming.mediaType).toBe("video");
+      expect((incoming.caller as { id: string }).id).toBe(alice.user.id);
+
+      // 2. Busy check: Charlie calling Bob gets call.declined reason "busy".
+      charlieWs.send({
+        type: "call.invite",
+        callId: "call-busy",
+        targetUserId: bob.user.id,
+        mediaType: "audio",
+      });
+      const busyFrame = await charlieWs.waitFor(
+        (f) => f.type === "call.declined" && f.callId === "call-busy",
+      );
+      expect(busyFrame.reason).toBe("busy");
+
+      // 3. Accept -> caller receives call.accepted.
+      bobWs.send({ type: "call.accept", callId: "call-1" });
+      const accepted = await aliceWs.waitFor((f) => f.type === "call.accepted" && f.callId === "call-1");
+      expect(accepted.acceptedByUserId).toBe(bob.user.id);
+
+      // 4. Offer / Answer / ICE relay strictly between participants.
+      aliceWs.send({ type: "call.offer", callId: "call-1", sdp: "v=0-offer", sdpType: "offer" });
+      const offer = await bobWs.waitFor((f) => f.type === "call.offer" && f.callId === "call-1");
+      expect(offer.sdp).toBe("v=0-offer");
+      expect(offer.fromUserId).toBe(alice.user.id);
+
+      bobWs.send({ type: "call.answer", callId: "call-1", sdp: "v=0-answer", sdpType: "answer" });
+      const answer = await aliceWs.waitFor((f) => f.type === "call.answer" && f.callId === "call-1");
+      expect(answer.sdp).toBe("v=0-answer");
+      expect(answer.fromUserId).toBe(bob.user.id);
+
+      aliceWs.send({
+        type: "call.ice",
+        callId: "call-1",
+        candidate: "candidate:1 1 UDP 2122252543 127.0.0.1 5000 typ host",
+        sdpMid: "0",
+        sdpMLineIndex: 0,
+      });
+      const ice = await bobWs.waitFor((f) => f.type === "call.ice" && f.callId === "call-1");
+      expect(ice.sdpMid).toBe("0");
+      expect(ice.sdpMLineIndex).toBe(0);
+
+      // Non-participant Charlie cannot inject ICE into call-1.
+      charlieWs.send({
+        type: "call.ice",
+        callId: "call-1",
+        candidate: "candidate:evil",
+      });
+      const charlieErr = await charlieWs.waitFor(
+        (f) => f.type === "error" && f.ref === "call-1",
+      );
+      expect(charlieErr.code).toBe("FORBIDDEN");
+
+      // 5. End call -> both peers receive call.ended.
+      aliceWs.send({ type: "call.end", callId: "call-1", reason: "hangup" });
+      const bobEnded = await bobWs.waitFor((f) => f.type === "call.ended" && f.callId === "call-1");
+      expect(bobEnded.endedByUserId).toBe(alice.user.id);
+      await aliceWs.waitFor((f) => f.type === "call.ended" && f.callId === "call-1");
+
+      // 6. Late-connecting callee replay: Bob disconnects, Alice calls, Bob reconnects and gets call.incoming immediately.
+      bobWs.close();
+      await Bun.sleep(40);
+
+      aliceWs.send({
+        type: "call.invite",
+        callId: "call-replay",
+        targetUserId: bob.user.id,
+        mediaType: "audio",
+      });
+      const replayRinging = await aliceWs.waitFor(
+        (f) => f.type === "call.ringing" && f.callId === "call-replay",
+      );
+      expect(replayRinging.calleeOnline).toBe(false);
+
+      const bobReconnected = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${bob.accessToken}`);
+      try {
+        const replayed = await bobReconnected.waitFor(
+          (f) => f.type === "call.incoming" && f.callId === "call-replay",
+        );
+        expect(replayed.mediaType).toBe("audio");
+        expect((replayed.caller as { id: string }).id).toBe(alice.user.id);
+
+        bobReconnected.send({ type: "call.decline", callId: "call-replay", reason: "declined" });
+        const declined = await aliceWs.waitFor(
+          (f) => f.type === "call.declined" && f.callId === "call-replay",
+        );
+        expect(declined.reason).toBe("declined");
+      } finally {
+        bobReconnected.close();
+      }
+    } finally {
+      aliceWs.close();
+      bobWs.close();
+      charlieWs.close();
+    }
   });
 });

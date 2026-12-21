@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../app/providers.dart';
@@ -279,11 +280,17 @@ class _StoriesFeedScreenState extends ConsumerState<StoriesFeedScreen> {
                                 child: Row(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    VoidAvatar(
-                                      displayName: cm.author.displayName,
-                                      imageUrl: cm.author.avatarUrl,
-                                      httpHeaders: authHeaders,
-                                      size: 34,
+                                    GestureDetector(
+                                      onTap: () {
+                                        Navigator.of(ctx).pop();
+                                        context.push('/user/${cm.author.id}');
+                                      },
+                                      child: VoidAvatar(
+                                        displayName: cm.author.displayName,
+                                        imageUrl: cm.author.avatarUrl,
+                                        httpHeaders: authHeaders,
+                                        size: 34,
+                                      ),
                                     ),
                                     const SizedBox(width: VoidSpacing.md),
                                     Expanded(
@@ -293,12 +300,20 @@ class _StoriesFeedScreenState extends ConsumerState<StoriesFeedScreen> {
                                         children: [
                                           Row(
                                             children: [
-                                              Text(
-                                                '@${cm.author.username}',
-                                                style: VoidTypography.meta
-                                                    .copyWith(
-                                                  color: c.inkPrimary,
-                                                  fontWeight: FontWeight.w600,
+                                              GestureDetector(
+                                                onTap: () {
+                                                  Navigator.of(ctx).pop();
+                                                  context.push(
+                                                    '/user/${cm.author.id}',
+                                                  );
+                                                },
+                                                child: Text(
+                                                  '@${cm.author.username}',
+                                                  style: VoidTypography.meta
+                                                      .copyWith(
+                                                    color: c.inkPrimary,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
                                                 ),
                                               ),
                                               const SizedBox(
@@ -799,31 +814,40 @@ class _FeedPostCard extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: VoidSpacing.lg),
             child: Row(
               children: [
-                VoidAvatar(
-                  displayName: post.author.displayName,
-                  imageUrl: post.author.avatarUrl,
-                  httpHeaders: httpHeaders,
-                  size: 36,
-                ),
-                const SizedBox(width: VoidSpacing.md),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                GestureDetector(
+                  onTap: () => context.push('/user/${post.author.id}'),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
-                        post.author.displayName,
-                        style: VoidTypography.meta.copyWith(
-                          color: c.inkPrimary,
-                          fontWeight: FontWeight.w600,
-                        ),
+                      VoidAvatar(
+                        displayName: post.author.displayName,
+                        imageUrl: post.author.avatarUrl,
+                        httpHeaders: httpHeaders,
+                        size: 36,
                       ),
-                      Text(
-                        '@${post.author.username} · ${ChatTimeFormat.listTimestamp(post.createdAt)}',
-                        style: VoidTypography.micro.copyWith(color: c.inkMuted),
+                      const SizedBox(width: VoidSpacing.md),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            post.author.displayName,
+                            style: VoidTypography.meta.copyWith(
+                              color: c.inkPrimary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          Text(
+                            '@${post.author.username} · ${ChatTimeFormat.listTimestamp(post.createdAt)}',
+                            style: VoidTypography.micro.copyWith(
+                              color: c.inkMuted,
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
                 ),
+                const Spacer(),
                 if (isOwn)
                   VoidIconButton(
                     icon: Icons.delete_outline_rounded,

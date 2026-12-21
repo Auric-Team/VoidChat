@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/providers.dart';
 import '../../core/network/api_client.dart';
+import '../../core/network/api_config.dart';
 
 class PendingRecoveryKeyNotifier extends Notifier<String?> {
   @override
@@ -128,6 +129,13 @@ class AuthFlowNotifier extends Notifier<AuthActionState> {
             accessToken: accessToken,
             refreshToken: refreshToken,
           );
+      unawaited(
+        ref.read(callNativeBridgeProvider).configureService(
+              baseUrl: ApiConfig.baseUrl,
+              accessToken: accessToken,
+              refreshToken: refreshToken,
+            ),
+      );
 
       if (ref.mounted) {
         state = const AuthActionState();
@@ -249,6 +257,13 @@ class AuthFlowNotifier extends Notifier<AuthActionState> {
             accessToken: accessToken,
             refreshToken: refreshToken,
           );
+      unawaited(
+        ref.read(callNativeBridgeProvider).configureService(
+              baseUrl: ApiConfig.baseUrl,
+              accessToken: accessToken,
+              refreshToken: refreshToken,
+            ),
+      );
 
       if (ref.mounted) {
         state = const AuthActionState();
@@ -296,6 +311,7 @@ class AuthFlowNotifier extends Notifier<AuthActionState> {
 
   Future<void> signOut() async {
     ref.read(pendingRecoveryKeyProvider.notifier).clear();
+    await ref.read(callNativeBridgeProvider).stopService();
     await ref.read(authStateProvider.notifier).clear(wipeLocalData: true);
     if (ref.mounted) {
       state = const AuthActionState();

@@ -4,10 +4,13 @@ import 'package:drift/drift.dart' show Value;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/calls/call_bridge.dart';
+import '../core/calls/webrtc_call_service.dart';
 import '../core/crypto/e2ee_service.dart';
 import '../core/db/app_database.dart';
 import '../core/media/media_compressor.dart';
 import '../core/network/api_client.dart';
+import '../core/network/api_config.dart';
 import '../core/network/ws_client.dart';
 import '../core/update/auto_update_service.dart';
 
@@ -240,12 +243,27 @@ final mediaCompressorProvider = Provider<MediaCompressor>((ref) {
 });
 
 final apiClientProvider = Provider<ApiClient>((ref) {
+  final tokenStore = ref.watch(tokenStoreProvider);
   return ApiClient(
-    tokenStore: ref.watch(tokenStoreProvider),
+    tokenStore: tokenStore,
     onTokenRefreshed: () {
-      if (ref.mounted) {
-        ref.invalidate(authHeadersProvider);
-      }
+      if (!ref.mounted) return;
+      ref.invalidate(authHeadersProvider);
+      unawaited(() async {
+        final access = await tokenStore.getAccessToken();
+        final refresh = await tokenStore.getRefreshToken();
+        if (access != null &&
+            refresh != null &&
+            access.isNotEmpty &&
+            refresh.isNotEmpty &&
+            ref.mounted) {
+          await ref.read(callNativeBridgeProvider).configureService(
+                baseUrl: ApiConfig.baseUrl,
+                accessToken: access,
+                refreshToken: refresh,
+              );
+        }
+      }());
     },
     onSessionExpired: () {
       unawaited(ref.read(authStateProvider.notifier).clear(wipeLocalData: false));
@@ -302,3 +320,35 @@ final autoUpdateServiceProvider = Provider<AutoUpdateService>((ref) {
     keyVault: ref.watch(keyVaultProvider),
   );
 });
+
+final callNativeBridgeProvider = Provider<VoidCallNativeBridge>((ref) {
+  final bridge = VoidCallNativeBridge();
+  ref.onDispose(() {
+    unawaited(bridge.dispose());
+  });
+  return bridge;
+});
+
+/// Factory provider for [WebRtcCallDriver]; override in unit tests.
+final webRtcDriverProvider = Provider<WebRtcCallDriver Function()>((ref) {
+  return DefaultWebRtcCallDriver.new;
+});
+
+/// Fetches ephemeral Coturn STUN/TURN credentials from `/api/calls/ice-servers`.
+final callIceServersFetcherProvider = Provider<IceServersFetcher>((ref) {
+  return () async {
+    final response =
+        await ref.read(apiClientProvider).get<Map<String, dynamic>>(
+              '/api/calls/ice-servers',
+            );
+    final rawList = response.data?['iceServers'];
+    if (rawList is! List) return const <Map<String, dynamic>>[];
+    return rawList
+        .whereType<Map<String, dynamic>>()
+        .toList(growable: false);
+  };
+});
+
+final callControllerProvider = NotifierProvider<CallController, CallState>(
+  CallController.new,
+);

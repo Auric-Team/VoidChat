@@ -32,6 +32,18 @@ abstract final class VoidPermissionService {
     );
   }
 
+  static Future<bool> ensureNotifications(BuildContext context) async {
+    if (!Platform.isAndroid && !Platform.isIOS) return true;
+    return _ensureSingle(
+      context,
+      permission: Permission.notification,
+      title: 'Notification access needed',
+      description:
+          'Allow notifications so incoming encrypted voice and video calls ring reliably even when VoidChat is closed.',
+      icon: Icons.notifications_none_rounded,
+    );
+  }
+
   static Future<bool> ensureGallery(BuildContext context) async {
     final photosStatus = await Permission.photos.status;
     if (_isUsable(photosStatus)) return true;

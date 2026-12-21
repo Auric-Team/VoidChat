@@ -57,6 +57,55 @@ export const pingFrameSchema = z.object({
   ts: z.number().int().optional(),
 });
 
+export const callMediaTypeSchema = z.enum(["audio", "video"]);
+
+export const callInviteFrameSchema = z.object({
+  type: z.literal("call.invite"),
+  callId: z.string().min(1).max(128),
+  targetUserId: z.string().min(1).max(128),
+  conversationId: z.string().min(1).max(128).optional(),
+  mediaType: callMediaTypeSchema,
+});
+
+export const callAcceptFrameSchema = z.object({
+  type: z.literal("call.accept"),
+  callId: z.string().min(1).max(128),
+});
+
+export const callDeclineFrameSchema = z.object({
+  type: z.literal("call.decline"),
+  callId: z.string().min(1).max(128),
+  reason: z.string().min(1).max(64).optional(),
+});
+
+export const callEndFrameSchema = z.object({
+  type: z.literal("call.end"),
+  callId: z.string().min(1).max(128),
+  reason: z.string().min(1).max(64).optional(),
+});
+
+export const callOfferFrameSchema = z.object({
+  type: z.literal("call.offer"),
+  callId: z.string().min(1).max(128),
+  sdp: z.string().min(1).max(65_536),
+  sdpType: z.string().min(1).max(32),
+});
+
+export const callAnswerFrameSchema = z.object({
+  type: z.literal("call.answer"),
+  callId: z.string().min(1).max(128),
+  sdp: z.string().min(1).max(65_536),
+  sdpType: z.string().min(1).max(32),
+});
+
+export const callIceFrameSchema = z.object({
+  type: z.literal("call.ice"),
+  callId: z.string().min(1).max(128),
+  candidate: z.string().min(1).max(4096),
+  sdpMid: z.string().max(128).nullable().optional(),
+  sdpMLineIndex: z.number().int().min(0).max(100).nullable().optional(),
+});
+
 export const clientFrameSchema = z.discriminatedUnion("type", [
   msgSendFrameSchema,
   msgAckFrameSchema,
@@ -64,6 +113,13 @@ export const clientFrameSchema = z.discriminatedUnion("type", [
   typingStopFrameSchema,
   presenceSubscribeFrameSchema,
   pingFrameSchema,
+  callInviteFrameSchema,
+  callAcceptFrameSchema,
+  callDeclineFrameSchema,
+  callEndFrameSchema,
+  callOfferFrameSchema,
+  callAnswerFrameSchema,
+  callIceFrameSchema,
 ]);
 
 export type ClientFrame = z.infer<typeof clientFrameSchema>;
@@ -158,6 +214,78 @@ export const pongServerFrameSchema = z.object({
   ts: z.number().int(),
 });
 
+export const convUpdatedServerFrameSchema = z.object({
+  type: z.literal("conv.updated"),
+  conversationId: z.string(),
+  reason: z.enum(["metadata", "members", "role"]),
+  actorUserId: z.string(),
+});
+
+export const callIncomingServerFrameSchema = z.object({
+  type: z.literal("call.incoming"),
+  callId: z.string(),
+  conversationId: z.string().nullable(),
+  mediaType: callMediaTypeSchema,
+  caller: z.object({
+    id: z.string(),
+    username: z.string(),
+    displayName: z.string(),
+    avatarUrl: z.string().nullable(),
+  }),
+  createdAt: z.number().int(),
+});
+
+export const callRingingServerFrameSchema = z.object({
+  type: z.literal("call.ringing"),
+  callId: z.string(),
+  calleeOnline: z.boolean(),
+});
+
+export const callAcceptedServerFrameSchema = z.object({
+  type: z.literal("call.accepted"),
+  callId: z.string(),
+  acceptedByUserId: z.string(),
+  acceptedByDeviceId: z.string(),
+});
+
+export const callDeclinedServerFrameSchema = z.object({
+  type: z.literal("call.declined"),
+  callId: z.string(),
+  reason: z.string(),
+});
+
+export const callEndedServerFrameSchema = z.object({
+  type: z.literal("call.ended"),
+  callId: z.string(),
+  reason: z.string(),
+  endedByUserId: z.string(),
+});
+
+export const callOfferServerFrameSchema = z.object({
+  type: z.literal("call.offer"),
+  callId: z.string(),
+  fromUserId: z.string(),
+  sdp: z.string(),
+  sdpType: z.string(),
+});
+
+export const callAnswerServerFrameSchema = z.object({
+  type: z.literal("call.answer"),
+  callId: z.string(),
+  fromUserId: z.string(),
+  sdp: z.string(),
+  sdpType: z.string(),
+});
+
+export const callIceServerFrameSchema = z.object({
+  type: z.literal("call.ice"),
+  callId: z.string(),
+  fromUserId: z.string(),
+  candidate: z.string(),
+  sdpMid: z.string().nullable(),
+  sdpMLineIndex: z.number().int().nullable(),
+});
+
 export const serverFrameSchema = z.discriminatedUnion("type", [
   msgNewServerFrameSchema,
   msgAckServerFrameSchema,
@@ -166,6 +294,15 @@ export const serverFrameSchema = z.discriminatedUnion("type", [
   typingServerFrameSchema,
   presenceServerFrameSchema,
   reactionServerFrameSchema,
+  convUpdatedServerFrameSchema,
+  callIncomingServerFrameSchema,
+  callRingingServerFrameSchema,
+  callAcceptedServerFrameSchema,
+  callDeclinedServerFrameSchema,
+  callEndedServerFrameSchema,
+  callOfferServerFrameSchema,
+  callAnswerServerFrameSchema,
+  callIceServerFrameSchema,
   errorServerFrameSchema,
   pongServerFrameSchema,
 ]);

@@ -2,7 +2,13 @@ import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
 import { db, sqlite } from "../../db/client";
-import { relationships, users } from "../../db/schema/index";
+import {
+  conversationMembers,
+  conversations,
+  posts,
+  relationships,
+  users,
+} from "../../db/schema/index";
 import { type AppVariables, authMiddleware } from "../../middleware/auth";
 
 const USERNAME_REGEX = /^[a-z0-9_]{3,24}$/;
@@ -292,6 +298,169 @@ usersRoutes.delete("/:userId/block", (c) => {
   return c.json({ blocked: false, targetId });
 });
 
+function getUserStats(viewerUserId: string, targetUserId: string) {
+  const followerRow = db
+    .select({ count: sql<number>`count(*)` })
+    .from(relationships)
+    .where(and(eq(relationships.targetId, targetUserId), eq(relationships.type, "follow")))
+    .get();
+  const followingRow = db
+    .select({ count: sql<number>`count(*)` })
+    .from(relationships)
+    .where(and(eq(relationships.userId, targetUserId), eq(relationships.type, "follow")))
+    .get();
+  const postRow = db
+    .select({ count: sql<number>`count(*)` })
+    .from(posts)
+    .where(eq(posts.userId, targetUserId))
+    .get();
+
+  let mutualGroupsCount = 0;
+  if (viewerUserId !== targetUserId) {
+    const viewerGroups = db
+      .select({ conversationId: conversationMembers.conversationId })
+      .from(conversationMembers)
+      .innerJoin(conversations, eq(conversations.id, conversationMembers.conversationId))
+      .where(and(eq(conversationMembers.userId, viewerUserId), eq(conversations.type, "group")))
+      .all();
+
+    if (viewerGroups.length > 0) {
+      const groupIds = viewerGroups.map((g) => g.conversationId);
+      const mutualRow = db
+        .select({ count: sql<number>`count(*)` })
+        .from(conversationMembers)
+        .where(
+          and(
+            eq(conversationMembers.userId, targetUserId),
+            inArray(conversationMembers.conversationId, groupIds),
+          ),
+        )
+        .get();
+      mutualGroupsCount = Number(mutualRow?.count ?? 0);
+    }
+  }
+
+  return {
+    followerCount: Number(followerRow?.count ?? 0),
+    followingCount: Number(followingRow?.count ?? 0),
+    postCount: Number(postRow?.count ?? 0),
+    mutualGroupsCount,
+  };
+}
+
+function buildPublicProfileResponse(
+  viewerUserId: string,
+  target: {
+    id: string;
+    username: string;
+    displayName: string;
+    bio: string;
+    avatarUrl: string | null;
+    identityPubKey: string;
+    createdAt: number;
+  },
+) {
+  const stats = getUserStats(viewerUserId, target.id);
+
+  if (target.id === viewerUserId) {
+    return {
+      found: true as const,
+      payload: {
+        user: target,
+        isFollowing: false,
+        isBlocked: false,
+        blockedByTarget: false,
+        ...stats,
+        relationship: {
+          isSelf: true,
+          isFollowing: false,
+          isFollowedBy: false,
+          isCloseFriend: false,
+          isBlocked: false,
+          isBlockedBy: false,
+        },
+      },
+    };
+  }
+
+  const relRows = db
+    .select({
+      userId: relationships.userId,
+      targetId: relationships.targetId,
+      type: relationships.type,
+    })
+    .from(relationships)
+    .where(
+      or(
+        and(eq(relationships.userId, viewerUserId), eq(relationships.targetId, target.id)),
+        and(eq(relationships.userId, target.id), eq(relationships.targetId, viewerUserId)),
+      ),
+    )
+    .all();
+
+  const isFollowing = relRows.some(
+    (r) => r.userId === viewerUserId && r.targetId === target.id && r.type === "follow",
+  );
+  const isFollowedBy = relRows.some(
+    (r) => r.userId === target.id && r.targetId === viewerUserId && r.type === "follow",
+  );
+  const isCloseFriend = relRows.some(
+    (r) => r.userId === viewerUserId && r.targetId === target.id && r.type === "close_friend",
+  );
+  const isBlocked = relRows.some(
+    (r) => r.userId === viewerUserId && r.targetId === target.id && r.type === "block",
+  );
+  const isBlockedBy = relRows.some(
+    (r) => r.userId === target.id && r.targetId === viewerUserId && r.type === "block",
+  );
+
+  return {
+    found: true as const,
+    blockedByTarget: isBlockedBy,
+    payload: {
+      user: target,
+      isFollowing,
+      isBlocked,
+      blockedByTarget: isBlockedBy,
+      ...stats,
+      relationship: {
+        isSelf: false,
+        isFollowing,
+        isFollowedBy,
+        isCloseFriend,
+        isBlocked,
+        isBlockedBy,
+      },
+    },
+  };
+}
+
+usersRoutes.get("/id/:userId", (c) => {
+  const auth = c.get("auth");
+  const targetId = c.req.param("userId").trim();
+
+  const target = db
+    .select({
+      id: users.id,
+      username: users.username,
+      displayName: users.displayName,
+      bio: users.bio,
+      avatarUrl: users.avatarUrl,
+      identityPubKey: users.identityPubKey,
+      createdAt: users.createdAt,
+    })
+    .from(users)
+    .where(eq(users.id, targetId))
+    .get();
+
+  if (!target) {
+    return c.json({ error: "User not found" }, 404);
+  }
+
+  const profile = buildPublicProfileResponse(auth.userId, target);
+  return c.json(profile.payload);
+});
+
 usersRoutes.get("/:username", (c) => {
   const auth = c.get("auth");
   const normalizedUsername = c.req.param("username").trim().replace(/^@/, "").toLowerCase();
@@ -314,64 +483,10 @@ usersRoutes.get("/:username", (c) => {
     return c.json({ error: "User not found" }, 404);
   }
 
-  if (target.id === auth.userId) {
-    return c.json({
-      user: target,
-      relationship: {
-        isSelf: true,
-        isFollowing: false,
-        isFollowedBy: false,
-        isCloseFriend: false,
-        isBlocked: false,
-        isBlockedBy: false,
-      },
-    });
-  }
-
-  const relRows = db
-    .select({
-      userId: relationships.userId,
-      targetId: relationships.targetId,
-      type: relationships.type,
-    })
-    .from(relationships)
-    .where(
-      or(
-        and(eq(relationships.userId, auth.userId), eq(relationships.targetId, target.id)),
-        and(eq(relationships.userId, target.id), eq(relationships.targetId, auth.userId)),
-      ),
-    )
-    .all();
-
-  const isFollowing = relRows.some(
-    (r) => r.userId === auth.userId && r.targetId === target.id && r.type === "follow",
-  );
-  const isFollowedBy = relRows.some(
-    (r) => r.userId === target.id && r.targetId === auth.userId && r.type === "follow",
-  );
-  const isCloseFriend = relRows.some(
-    (r) => r.userId === auth.userId && r.targetId === target.id && r.type === "close_friend",
-  );
-  const isBlocked = relRows.some(
-    (r) => r.userId === auth.userId && r.targetId === target.id && r.type === "block",
-  );
-  const isBlockedBy = relRows.some(
-    (r) => r.userId === target.id && r.targetId === auth.userId && r.type === "block",
-  );
-
-  if (isBlockedBy) {
+  const profile = buildPublicProfileResponse(auth.userId, target);
+  if (profile.blockedByTarget) {
     return c.json({ error: "User not found" }, 404);
   }
 
-  return c.json({
-    user: target,
-    relationship: {
-      isSelf: false,
-      isFollowing,
-      isFollowedBy,
-      isCloseFriend,
-      isBlocked,
-      isBlockedBy: false,
-    },
-  });
+  return c.json(profile.payload);
 });

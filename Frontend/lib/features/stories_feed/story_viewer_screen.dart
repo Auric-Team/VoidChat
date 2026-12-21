@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../app/providers.dart';
 import '../../app/theme/void_colors.dart';
@@ -154,6 +155,11 @@ class _StoryViewerScreenState extends ConsumerState<StoryViewerScreen>
                     itemBuilder: (_, index) {
                       final v = viewers[index];
                       return ListTile(
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          Navigator.of(context).pop(true);
+                          context.push('/user/${v.userId}');
+                        },
                         leading: VoidAvatar(
                           displayName: v.displayName,
                           imageUrl: v.avatarUrl,

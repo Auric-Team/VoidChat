@@ -24,6 +24,15 @@ sealed class WsServerEvent {
         'typing' => WsTypingEvent.fromJson(decoded),
         'presence' => WsPresenceEvent.fromJson(decoded),
         'msg.reaction' => WsReactionEvent.fromJson(decoded),
+        'conv.updated' => WsConversationUpdatedEvent.fromJson(decoded),
+        'call.incoming' => WsCallIncomingEvent.fromJson(decoded),
+        'call.ringing' => WsCallRingingEvent.fromJson(decoded),
+        'call.accepted' => WsCallAcceptedEvent.fromJson(decoded),
+        'call.declined' => WsCallDeclinedEvent.fromJson(decoded),
+        'call.ended' => WsCallEndedEvent.fromJson(decoded),
+        'call.offer' => WsCallOfferEvent.fromJson(decoded),
+        'call.answer' => WsCallAnswerEvent.fromJson(decoded),
+        'call.ice' => WsCallIceEvent.fromJson(decoded),
         'error' => WsErrorEvent.fromJson(decoded),
         'pong' => WsPongEvent(ts: (decoded['ts'] as num?)?.toInt() ?? 0),
         _ => null,
@@ -271,6 +280,221 @@ class WsErrorEvent extends WsServerEvent {
 class WsPongEvent extends WsServerEvent {
   const WsPongEvent({required this.ts});
   final int ts;
+}
+
+class WsConversationUpdatedEvent extends WsServerEvent {
+  const WsConversationUpdatedEvent({
+    required this.conversationId,
+    required this.reason,
+    required this.actorUserId,
+  });
+
+  final String conversationId;
+  final String reason; // 'metadata' | 'members' | 'role'
+  final String actorUserId;
+
+  factory WsConversationUpdatedEvent.fromJson(Map<String, dynamic> json) {
+    return WsConversationUpdatedEvent(
+      conversationId: json['conversationId'] as String,
+      reason: (json['reason'] as String?) ?? 'metadata',
+      actorUserId: (json['actorUserId'] as String?) ?? '',
+    );
+  }
+}
+
+class WsCallCaller {
+  const WsCallCaller({
+    required this.id,
+    required this.username,
+    required this.displayName,
+    this.avatarUrl,
+  });
+
+  final String id;
+  final String username;
+  final String displayName;
+  final String? avatarUrl;
+
+  factory WsCallCaller.fromJson(Map<String, dynamic> json) {
+    return WsCallCaller(
+      id: json['id'] as String,
+      username: (json['username'] as String?) ?? '',
+      displayName: (json['displayName'] as String?) ?? '',
+      avatarUrl: json['avatarUrl'] as String?,
+    );
+  }
+}
+
+class WsCallIncomingEvent extends WsServerEvent {
+  const WsCallIncomingEvent({
+    required this.callId,
+    required this.mediaType,
+    required this.caller,
+    required this.createdAt,
+    this.conversationId,
+  });
+
+  final String callId;
+  final String? conversationId;
+  final String mediaType; // 'audio' | 'video'
+  final WsCallCaller caller;
+  final int createdAt;
+
+  factory WsCallIncomingEvent.fromJson(Map<String, dynamic> json) {
+    return WsCallIncomingEvent(
+      callId: json['callId'] as String,
+      conversationId: json['conversationId'] as String?,
+      mediaType: (json['mediaType'] as String?) ?? 'audio',
+      caller: WsCallCaller.fromJson(json['caller'] as Map<String, dynamic>),
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class WsCallRingingEvent extends WsServerEvent {
+  const WsCallRingingEvent({
+    required this.callId,
+    required this.calleeOnline,
+  });
+
+  final String callId;
+  final bool calleeOnline;
+
+  factory WsCallRingingEvent.fromJson(Map<String, dynamic> json) {
+    return WsCallRingingEvent(
+      callId: json['callId'] as String,
+      calleeOnline: json['calleeOnline'] as bool? ?? false,
+    );
+  }
+}
+
+class WsCallAcceptedEvent extends WsServerEvent {
+  const WsCallAcceptedEvent({
+    required this.callId,
+    required this.acceptedByUserId,
+    required this.acceptedByDeviceId,
+  });
+
+  final String callId;
+  final String acceptedByUserId;
+  final String acceptedByDeviceId;
+
+  factory WsCallAcceptedEvent.fromJson(Map<String, dynamic> json) {
+    return WsCallAcceptedEvent(
+      callId: json['callId'] as String,
+      acceptedByUserId: (json['acceptedByUserId'] as String?) ?? '',
+      acceptedByDeviceId: (json['acceptedByDeviceId'] as String?) ?? '',
+    );
+  }
+}
+
+class WsCallDeclinedEvent extends WsServerEvent {
+  const WsCallDeclinedEvent({
+    required this.callId,
+    required this.reason,
+  });
+
+  final String callId;
+  final String reason;
+
+  factory WsCallDeclinedEvent.fromJson(Map<String, dynamic> json) {
+    return WsCallDeclinedEvent(
+      callId: json['callId'] as String,
+      reason: (json['reason'] as String?) ?? 'declined',
+    );
+  }
+}
+
+class WsCallEndedEvent extends WsServerEvent {
+  const WsCallEndedEvent({
+    required this.callId,
+    required this.reason,
+    required this.endedByUserId,
+  });
+
+  final String callId;
+  final String reason;
+  final String endedByUserId;
+
+  factory WsCallEndedEvent.fromJson(Map<String, dynamic> json) {
+    return WsCallEndedEvent(
+      callId: json['callId'] as String,
+      reason: (json['reason'] as String?) ?? 'ended',
+      endedByUserId: (json['endedByUserId'] as String?) ?? '',
+    );
+  }
+}
+
+class WsCallOfferEvent extends WsServerEvent {
+  const WsCallOfferEvent({
+    required this.callId,
+    required this.fromUserId,
+    required this.sdp,
+    required this.sdpType,
+  });
+
+  final String callId;
+  final String fromUserId;
+  final String sdp;
+  final String sdpType;
+
+  factory WsCallOfferEvent.fromJson(Map<String, dynamic> json) {
+    return WsCallOfferEvent(
+      callId: json['callId'] as String,
+      fromUserId: (json['fromUserId'] as String?) ?? '',
+      sdp: json['sdp'] as String,
+      sdpType: (json['sdpType'] as String?) ?? 'offer',
+    );
+  }
+}
+
+class WsCallAnswerEvent extends WsServerEvent {
+  const WsCallAnswerEvent({
+    required this.callId,
+    required this.fromUserId,
+    required this.sdp,
+    required this.sdpType,
+  });
+
+  final String callId;
+  final String fromUserId;
+  final String sdp;
+  final String sdpType;
+
+  factory WsCallAnswerEvent.fromJson(Map<String, dynamic> json) {
+    return WsCallAnswerEvent(
+      callId: json['callId'] as String,
+      fromUserId: (json['fromUserId'] as String?) ?? '',
+      sdp: json['sdp'] as String,
+      sdpType: (json['sdpType'] as String?) ?? 'answer',
+    );
+  }
+}
+
+class WsCallIceEvent extends WsServerEvent {
+  const WsCallIceEvent({
+    required this.callId,
+    required this.fromUserId,
+    required this.candidate,
+    this.sdpMid,
+    this.sdpMLineIndex,
+  });
+
+  final String callId;
+  final String fromUserId;
+  final String candidate;
+  final String? sdpMid;
+  final int? sdpMLineIndex;
+
+  factory WsCallIceEvent.fromJson(Map<String, dynamic> json) {
+    return WsCallIceEvent(
+      callId: json['callId'] as String,
+      fromUserId: (json['fromUserId'] as String?) ?? '',
+      candidate: json['candidate'] as String,
+      sdpMid: json['sdpMid'] as String?,
+      sdpMLineIndex: (json['sdpMLineIndex'] as num?)?.toInt(),
+    );
+  }
 }
 
 /// Real-time WebSocket client with 25s heartbeat and exponential backoff.
@@ -521,6 +745,85 @@ class WsClient {
     return _sendJson(<String, dynamic>{
       'type': 'ping',
       'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+  }
+
+  bool sendCallInvite({
+    required String callId,
+    required String targetUserId,
+    required String mediaType,
+    String? conversationId,
+  }) {
+    return _sendJson(<String, dynamic>{
+      'type': 'call.invite',
+      'callId': callId,
+      'targetUserId': targetUserId,
+      'mediaType': mediaType,
+      'conversationId': ?conversationId,
+    });
+  }
+
+  bool sendCallAccept({required String callId}) {
+    return _sendJson(<String, dynamic>{
+      'type': 'call.accept',
+      'callId': callId,
+    });
+  }
+
+  bool sendCallDecline({required String callId, String? reason}) {
+    return _sendJson(<String, dynamic>{
+      'type': 'call.decline',
+      'callId': callId,
+      'reason': ?reason,
+    });
+  }
+
+  bool sendCallEnd({required String callId, String? reason}) {
+    return _sendJson(<String, dynamic>{
+      'type': 'call.end',
+      'callId': callId,
+      'reason': ?reason,
+    });
+  }
+
+  bool sendCallOffer({
+    required String callId,
+    required String sdp,
+    String sdpType = 'offer',
+  }) {
+    return _sendJson(<String, dynamic>{
+      'type': 'call.offer',
+      'callId': callId,
+      'sdp': sdp,
+      'sdpType': sdpType,
+    });
+  }
+
+  bool sendCallAnswer({
+    required String callId,
+    required String sdp,
+    String sdpType = 'answer',
+  }) {
+    return _sendJson(<String, dynamic>{
+      'type': 'call.answer',
+      'callId': callId,
+      'sdp': sdp,
+      'sdpType': sdpType,
+    });
+  }
+
+  bool sendCallIce({
+    required String callId,
+    required String candidate,
+    String? sdpMid,
+    int? sdpMLineIndex,
+  }) {
+    return _sendJson(<String, dynamic>{
+      'type': 'call.ice',
+      'callId': callId,
+      'candidate': candidate,
+      'sdpMid': ?sdpMid,
+      'sdpMLineIndex': ?sdpMLineIndex,
     });
   }
 

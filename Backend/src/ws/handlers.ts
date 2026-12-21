@@ -11,6 +11,7 @@ import {
   persistMessage,
   recordReceipt,
 } from "../modules/chat/service";
+import { CallManager, type CallManagerOptions } from "./call_manager";
 import { type WsData, type WsHub, wsHub } from "./hub";
 import { clientFrameSchema } from "./protocol";
 
@@ -24,7 +25,12 @@ function updateDeviceLastSeen(deviceId: string, now: number): void {
   }
 }
 
-export function createWsHandlers(hub: WsHub = wsHub) {
+export function createWsHandlers(
+  hub: WsHub = wsHub,
+  callOptions?: CallManagerOptions,
+) {
+  const callManager = new CallManager(hub, callOptions);
+
   function broadcastPresence(userId: string, online: boolean, lastSeenAt: number): void {
     const recipients = getPresenceRecipients(userId, hub);
     if (recipients.length === 0) return;
@@ -37,6 +43,7 @@ export function createWsHandlers(hub: WsHub = wsHub) {
   }
 
   return {
+    callManager,
     broadcastPresence,
 
     open(ws: ServerWebSocket<WsData>): void {
@@ -46,6 +53,8 @@ export function createWsHandlers(hub: WsHub = wsHub) {
       if (wasOffline) {
         broadcastPresence(ws.data.userId, true, now);
       }
+      // Replay any pending ringing call immediately on connect / reconnect.
+      callManager.handleUserConnected(ws);
     },
 
     message(ws: ServerWebSocket<WsData>, raw: string | Buffer | Uint8Array): void {
@@ -164,6 +173,59 @@ export function createWsHandlers(hub: WsHub = wsHub) {
             recordReceipt(userId, frame.messageId, frame.status, hub);
             break;
           }
+
+          case "call.invite": {
+            callManager.handleInvite(ws, {
+              callId: frame.callId,
+              targetUserId: frame.targetUserId,
+              conversationId: frame.conversationId,
+              mediaType: frame.mediaType,
+            });
+            break;
+          }
+
+          case "call.accept": {
+            callManager.handleAccept(ws, frame.callId);
+            break;
+          }
+
+          case "call.decline": {
+            callManager.handleDecline(ws, frame.callId, frame.reason);
+            break;
+          }
+
+          case "call.end": {
+            callManager.handleEnd(ws, frame.callId, frame.reason);
+            break;
+          }
+
+          case "call.offer": {
+            callManager.handleOffer(ws, {
+              callId: frame.callId,
+              sdp: frame.sdp,
+              sdpType: frame.sdpType,
+            });
+            break;
+          }
+
+          case "call.answer": {
+            callManager.handleAnswer(ws, {
+              callId: frame.callId,
+              sdp: frame.sdp,
+              sdpType: frame.sdpType,
+            });
+            break;
+          }
+
+          case "call.ice": {
+            callManager.handleIce(ws, {
+              callId: frame.callId,
+              candidate: frame.candidate,
+              sdpMid: frame.sdpMid,
+              sdpMLineIndex: frame.sdpMLineIndex,
+            });
+            break;
+          }
         }
       } catch (err) {
         if (err instanceof ChatServiceError) {
@@ -193,6 +255,7 @@ export function createWsHandlers(hub: WsHub = wsHub) {
       const now = Date.now();
       updateDeviceLastSeen(ws.data.deviceId, now);
       if (wentOffline) {
+        callManager.handleUserOffline(ws.data.userId);
         broadcastPresence(ws.data.userId, false, now);
       }
     },

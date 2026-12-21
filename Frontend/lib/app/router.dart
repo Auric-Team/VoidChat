@@ -10,8 +10,10 @@ import '../features/auth/register_screen.dart';
 import '../features/camera/camera_tab_screen.dart';
 import '../features/chats/chat_thread_screen.dart';
 import '../features/chats/chats_list_screen.dart';
+import '../features/chats/group_info_screen.dart';
 import '../features/chats/new_chat_screen.dart';
 import '../features/profile/profile_screen.dart';
+import '../features/profile/user_profile_screen.dart';
 import '../features/stories_feed/stories_feed_screen.dart';
 import 'providers.dart';
 import 'theme/void_colors.dart';
@@ -137,6 +139,18 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: '/chat/:conversationId',
         builder: (_, state) => ChatThreadScreen(
           conversationId: state.pathParameters['conversationId']!,
+        ),
+      ),
+      GoRoute(
+        path: '/group/:conversationId',
+        builder: (_, state) => GroupInfoScreen(
+          conversationId: state.pathParameters['conversationId']!,
+        ),
+      ),
+      GoRoute(
+        path: '/user/:userId',
+        builder: (_, state) => UserProfileScreen(
+          userId: state.pathParameters['userId']!,
         ),
       ),
     ],

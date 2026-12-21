@@ -4,6 +4,7 @@ import { env } from "./config/env";
 import { initDb, sqlite } from "./db/client";
 import { type AppVariables, verifyAccessToken } from "./middleware/auth";
 import { authRoutes } from "./modules/auth/routes";
+import { callsRoutes } from "./modules/calls/routes";
 import { createChatRoutes } from "./modules/chat/routes";
 import { createFeedRoutes } from "./modules/feed/routes";
 import { createMediaRoutes } from "./modules/media/routes";
@@ -12,6 +13,7 @@ import { createStoriesRoutes } from "./modules/stories/routes";
 import { createUpdatesRoutes, type UpdatesRouteOptions } from "./modules/updates/routes";
 import { usersRoutes } from "./modules/users/routes";
 import { startExpiryWorker } from "./workers/expiry";
+import type { CallManagerOptions } from "./ws/call_manager";
 import { createWsHandlers } from "./ws/handlers";
 import { type WsData, type WsHub, wsHub } from "./ws/hub";
 
@@ -21,6 +23,7 @@ export interface AppOptions {
   maxMediaBytes?: number;
   enableLogger?: boolean;
   updates?: UpdatesRouteOptions;
+  calls?: CallManagerOptions;
 }
 
 export function createApp(options: AppOptions = {}) {
@@ -83,6 +86,7 @@ export function createApp(options: AppOptions = {}) {
   app.route("/api/stories", createStoriesRoutes());
   app.route("/api/feed", createFeedRoutes());
   app.route("/api/updates", createUpdatesRoutes(options.updates));
+  app.route("/api/calls", callsRoutes);
 
   return app;
 }
@@ -99,12 +103,15 @@ export function startServer(port: number = env.PORT, options: AppOptions = {}): 
   const hub = options.hub ?? wsHub;
   const mediaStorage = options.mediaStorage ?? new LocalDiskMediaStorage(env.MEDIA_DIR);
   const app = createApp({ ...options, hub, mediaStorage });
-  const wsHandlers = createWsHandlers(hub);
+  const wsHandlers = createWsHandlers(hub, options.calls);
 
   hub.startHeartbeat({
     intervalMs: 30_000,
     staleTimeoutMs: 90_000,
-    onUserOffline: (userId) => wsHandlers.broadcastPresence(userId, false, Date.now()),
+    onUserOffline: (userId) => {
+      wsHandlers.callManager.handleUserOffline(userId);
+      wsHandlers.broadcastPresence(userId, false, Date.now());
+    },
   });
   const expiryWorker = startExpiryWorker(mediaStorage, 60_000);
 
@@ -171,6 +178,7 @@ export function startServer(port: number = env.PORT, options: AppOptions = {}): 
     hub,
     stop() {
       expiryWorker.stop();
+      wsHandlers.callManager.stop();
       hub.closeAll(1001, "server shutdown");
       void server.stop(true);
     },

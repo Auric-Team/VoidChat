@@ -33,6 +33,10 @@ export interface EnvConfig {
   MAX_MEDIA_BYTES: number;
   CORS_ORIGIN: string;
   NODE_ENV: string;
+  TURN_HOST: string;
+  TURN_PORT: number;
+  TURN_SECRET: string;
+  TURN_TTL_SECONDS: number;
 }
 
 export const env: EnvConfig = {
@@ -55,4 +59,8 @@ export const env: EnvConfig = {
   MAX_MEDIA_BYTES: parsePositiveInt(process.env.MAX_MEDIA_MB, 25, "MAX_MEDIA_MB") * 1024 * 1024,
   CORS_ORIGIN: process.env.CORS_ORIGIN?.trim() || "*",
   NODE_ENV: process.env.NODE_ENV?.trim() || "development",
+  TURN_HOST: process.env.TURN_HOST?.trim() || "82.41.67.10",
+  TURN_PORT: parsePositiveInt(process.env.TURN_PORT, 3478, "TURN_PORT"),
+  TURN_SECRET: process.env.TURN_SECRET?.trim() || "voidchat-dev-turn-secret-change-in-prod",
+  TURN_TTL_SECONDS: parsePositiveInt(process.env.TURN_TTL_SECONDS, 43200, "TURN_TTL_SECONDS"),
 };

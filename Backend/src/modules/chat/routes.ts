@@ -16,15 +16,20 @@ import { type WsHub, wsHub } from "../../ws/hub";
 import { messageKindSchema } from "../../ws/protocol";
 import {
   ChatServiceError,
+  addGroupMembers,
   deleteMessage,
   editMessage,
   getBlockedSetForUsers,
+  getConversationDetails,
   getPublicMembersForConversations,
   isBlockedBetween,
   isConversationMember,
   markConversationRead,
   persistMessage,
+  removeGroupMember,
   toggleReaction,
+  updateGroupMemberRole,
+  updateGroupMetadata,
 } from "./service";
 
 const createDmSchema = z.object({
@@ -61,6 +66,30 @@ const reactionSchema = z.object({
 
 const readSchema = z.object({
   messageId: z.string().trim().min(1).max(128).optional(),
+});
+
+const groupAvatarUrlSchema = z
+  .string()
+  .trim()
+  .max(512)
+  .refine(
+    (v) => v.startsWith("/api/media/") || /^https?:\/\//i.test(v),
+    "avatarUrl must be an /api/media/... path or http(s) URL",
+  );
+
+const updateGroupSchema = z
+  .object({
+    title: z.string().trim().min(1).max(80).optional(),
+    avatarUrl: groupAvatarUrlSchema.nullable().optional(),
+  })
+  .refine((v) => Object.keys(v).length > 0, { message: "At least one field is required" });
+
+const addMembersSchema = z.object({
+  userIds: z.array(z.string().trim().min(1).max(128)).min(1).max(100),
+});
+
+const updateRoleSchema = z.object({
+  role: z.enum(["admin", "member"]),
 });
 
 export function createChatRoutes(hub: WsHub = wsHub) {
@@ -547,6 +576,103 @@ export function createChatRoutes(hub: WsHub = wsHub) {
 
     try {
       const result = markConversationRead(auth.userId, conversationId, parsed.data.messageId, hub);
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof ChatServiceError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  router.get("/conversations/:id/details", (c) => {
+    const auth = c.get("auth");
+    const conversationId = c.req.param("id");
+    try {
+      const result = getConversationDetails(auth.userId, conversationId, hub);
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof ChatServiceError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  router.patch("/conversations/:id", async (c) => {
+    const auth = c.get("auth");
+    const conversationId = c.req.param("id");
+    const body = await c.req.json().catch(() => null);
+    const parsed = updateGroupSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid request payload", details: parsed.error.flatten() }, 400);
+    }
+
+    try {
+      const result = updateGroupMetadata(auth.userId, conversationId, parsed.data, hub);
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof ChatServiceError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  router.post("/conversations/:id/members", async (c) => {
+    const auth = c.get("auth");
+    const conversationId = c.req.param("id");
+    const body = await c.req.json().catch(() => null);
+    const parsed = addMembersSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid request payload", details: parsed.error.flatten() }, 400);
+    }
+
+    try {
+      const result = addGroupMembers(auth.userId, conversationId, parsed.data.userIds, hub);
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof ChatServiceError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  router.delete("/conversations/:id/members/:targetUserId", (c) => {
+    const auth = c.get("auth");
+    const conversationId = c.req.param("id");
+    const targetUserId = c.req.param("targetUserId");
+
+    try {
+      const result = removeGroupMember(auth.userId, conversationId, targetUserId, hub);
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof ChatServiceError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  router.patch("/conversations/:id/members/:targetUserId/role", async (c) => {
+    const auth = c.get("auth");
+    const conversationId = c.req.param("id");
+    const targetUserId = c.req.param("targetUserId");
+    const body = await c.req.json().catch(() => null);
+    const parsed = updateRoleSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid request payload", details: parsed.error.flatten() }, 400);
+    }
+
+    try {
+      const result = updateGroupMemberRole(
+        auth.userId,
+        conversationId,
+        targetUserId,
+        parsed.data.role,
+        hub,
+      );
       return c.json(result);
     } catch (err) {
       if (err instanceof ChatServiceError) {

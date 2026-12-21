@@ -14,6 +14,7 @@ import '../../app/providers.dart';
 import '../../app/theme/void_colors.dart';
 import '../../app/theme/void_components.dart';
 import '../../app/theme/void_typography.dart';
+import '../../core/calls/webrtc_call_service.dart';
 import '../../core/db/app_database.dart';
 import '../../core/network/api_client.dart';
 import '../../core/network/ws_client.dart';
@@ -1119,55 +1120,116 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                   icon: Icons.arrow_back_rounded,
                   onPressed: () => context.pop(),
                 ),
-                title: Row(
-                  children: [
-                    VoidAvatar(
-                      displayName: title,
-                      imageUrl: avatarUrl,
-                      httpHeaders: authHeaders,
-                      size: 36,
-                      isOnline: !isGroup && (conv?.isOnline ?? false),
-                      showOnlineIndicator: !isGroup,
-                      isGroup: isGroup,
-                    ),
-                    const SizedBox(width: VoidSpacing.md),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: VoidTypography.body.copyWith(
-                              color: c.inkPrimary,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          Text(
-                            subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: VoidTypography.micro.copyWith(
-                              color: isTyping
-                                  ? c.online
-                                  : (conv?.isOnline == true && !isGroup
-                                      ? c.inkSecondary
-                                      : c.inkMuted),
-                            ),
-                          ),
-                        ],
+                title: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    if (isGroup) {
+                      context.push('/group/${widget.conversationId}');
+                    } else if (conv?.peerUserId != null) {
+                      context.push('/user/${conv!.peerUserId}');
+                    }
+                  },
+                  child: Row(
+                    children: [
+                      VoidAvatar(
+                        displayName: title,
+                        imageUrl: avatarUrl,
+                        httpHeaders: authHeaders,
+                        size: 36,
+                        isOnline: !isGroup && (conv?.isOnline ?? false),
+                        showOnlineIndicator: !isGroup,
+                        isGroup: isGroup,
                       ),
-                    ),
-                  ],
+                      const SizedBox(width: VoidSpacing.md),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: VoidTypography.body.copyWith(
+                                color: c.inkPrimary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: VoidTypography.micro.copyWith(
+                                color: isTyping
+                                    ? c.online
+                                    : (conv?.isOnline == true && !isGroup
+                                        ? c.inkSecondary
+                                        : c.inkMuted),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
                 actions: [
+                  if (!isGroup && conv?.peerUserId != null) ...[
+                    VoidIconButton(
+                      icon: Icons.call_outlined,
+                      tooltip: 'Voice call',
+                      size: 36,
+                      iconSize: 19,
+                      onPressed: () async {
+                        final ok =
+                            await VoidPermissionService.ensureMicrophone(context);
+                        if (!ok || !mounted || conv?.peerUserId == null) return;
+                        await ref
+                            .read(callControllerProvider.notifier)
+                            .startCall(
+                              peer: CallPeer(
+                                id: conv!.peerUserId!,
+                                username: conv.peerUsername ?? '',
+                                displayName:
+                                    conv.peerDisplayName ?? conv.peerUsername ?? '',
+                                avatarUrl: conv.peerAvatarUrl,
+                              ),
+                              mediaType: CallMediaType.audio,
+                              conversationId: widget.conversationId,
+                            );
+                      },
+                    ),
+                    VoidIconButton(
+                      icon: Icons.videocam_outlined,
+                      tooltip: 'Video call',
+                      size: 36,
+                      iconSize: 20,
+                      onPressed: () async {
+                        final ok =
+                            await VoidPermissionService.ensureCameraAndMic(context);
+                        if (!ok || !mounted || conv?.peerUserId == null) return;
+                        await ref
+                            .read(callControllerProvider.notifier)
+                            .startCall(
+                              peer: CallPeer(
+                                id: conv!.peerUserId!,
+                                username: conv.peerUsername ?? '',
+                                displayName:
+                                    conv.peerDisplayName ?? conv.peerUsername ?? '',
+                                avatarUrl: conv.peerAvatarUrl,
+                              ),
+                              mediaType: CallMediaType.video,
+                              conversationId: widget.conversationId,
+                            );
+                      },
+                    ),
+                  ],
                   if (!isGroup && conv?.peerIdentityPubKey != null)
                     VoidIconButton(
                       icon: Icons.verified_user_outlined,
                       tooltip: 'Verify safety number',
-                      iconSize: 19,
+                      size: 36,
+                      iconSize: 18,
                       onPressed: () => _showSafetyNumberSheet(conv!),
                     ),
                   const SizedBox(width: VoidSpacing.xs),
@@ -1881,133 +1943,186 @@ class _MessageBubble extends StatelessWidget {
                   borderRadius: radius,
                   border: border,
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (!isDeleted && replyMessage != null)
-                      GestureDetector(
-                        onTap: onTapReplyQuote,
-                        child: Container(
-                          width: double.infinity,
-                          margin: const EdgeInsets.only(bottom: 6),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            color: fg.withValues(alpha: 0.08),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 2.5,
-                                height: 26,
-                                decoration: BoxDecoration(
-                                  color: fg.withValues(alpha: 0.55),
-                                  borderRadius: VoidRadii.pillAll,
+                child: (!isDeleted && replyMessage != null)
+                    ? IntrinsicWidth(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            GestureDetector(
+                              onTap: onTapReplyQuote,
+                              child: Container(
+                                margin: const EdgeInsets.only(bottom: 6),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 6,
                                 ),
-                              ),
-                              const SizedBox(width: 8),
-                              Flexible(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                decoration: BoxDecoration(
+                                  color: fg.withValues(alpha: 0.08),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    Text(
-                                      replySenderLabel ?? 'Reply',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: VoidTypography.micro.copyWith(
-                                        color: fg.withValues(alpha: 0.85),
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w600,
+                                    Container(
+                                      width: 2.5,
+                                      height: 26,
+                                      decoration: BoxDecoration(
+                                        color: fg.withValues(alpha: 0.55),
+                                        borderRadius: VoidRadii.pillAll,
                                       ),
                                     ),
-                                    Text(
-                                      replyPreviewText ?? '',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: VoidTypography.micro.copyWith(
-                                        color: metaFg,
-                                        fontSize: 11,
+                                    const SizedBox(width: 8),
+                                    Flexible(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            replySenderLabel ?? 'Reply',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style:
+                                                VoidTypography.micro.copyWith(
+                                              color:
+                                                  fg.withValues(alpha: 0.85),
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                          Text(
+                                            replyPreviewText ?? '',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style:
+                                                VoidTypography.micro.copyWith(
+                                              color: metaFg,
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ),
                                   ],
                                 ),
                               ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    if (isDeleted)
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.block_rounded,
-                            size: 13,
-                            color: c.inkMuted,
-                          ),
-                          const SizedBox(width: 5),
-                          Text(
-                            'Message deleted',
-                            style: VoidTypography.meta.copyWith(
-                              color: c.inkMuted,
-                              fontStyle: FontStyle.italic,
                             ),
-                          ),
-                        ],
-                      )
-                    else if (isMedia)
-                      EncryptedImageBubble(
-                        message: message,
-                        isOutgoing: isOutgoing,
-                      )
-                    else if (isVoice)
-                      VoiceNoteBubble(
-                        message: message,
-                        isOutgoing: isOutgoing,
-                      )
-                    else
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        widthFactor: 1,
-                        child: Wrap(
-                          alignment: WrapAlignment.end,
-                          crossAxisAlignment: WrapCrossAlignment.end,
-                          spacing: 8,
-                          runSpacing: 2,
-                          children: [
-                            Text(
-                              message.plaintext ?? 'Encrypted on another device',
-                              style: VoidTypography.body.copyWith(
-                                color: message.plaintext == null ? metaFg : fg,
-                                fontStyle: message.plaintext == null
-                                    ? FontStyle.italic
-                                    : FontStyle.normal,
+                            if (isMedia)
+                              EncryptedImageBubble(
+                                message: message,
+                                isOutgoing: isOutgoing,
+                              )
+                            else if (isVoice)
+                              VoiceNoteBubble(
+                                message: message,
+                                isOutgoing: isOutgoing,
+                              )
+                            else
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  message.plaintext ??
+                                      'Encrypted on another device',
+                                  style: VoidTypography.body.copyWith(
+                                    color: message.plaintext == null
+                                        ? metaFg
+                                        : fg,
+                                    fontStyle: message.plaintext == null
+                                        ? FontStyle.italic
+                                        : FontStyle.normal,
+                                  ),
+                                ),
                               ),
-                            ),
-                            _BubbleMeta(
-                              message: message,
-                              isOutgoing: isOutgoing,
-                              metaFg: metaFg,
+                            const SizedBox(height: 3),
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: _BubbleMeta(
+                                message: message,
+                                isOutgoing: isOutgoing,
+                                metaFg: metaFg,
+                              ),
                             ),
                           ],
                         ),
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (isDeleted)
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.block_rounded,
+                                  size: 13,
+                                  color: c.inkMuted,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  'Message deleted',
+                                  style: VoidTypography.meta.copyWith(
+                                    color: c.inkMuted,
+                                    fontStyle: FontStyle.italic,
+                                  ),
+                                ),
+                              ],
+                            )
+                          else if (isMedia)
+                            EncryptedImageBubble(
+                              message: message,
+                              isOutgoing: isOutgoing,
+                            )
+                          else if (isVoice)
+                            VoiceNoteBubble(
+                              message: message,
+                              isOutgoing: isOutgoing,
+                            )
+                          else
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              widthFactor: 1,
+                              child: Wrap(
+                                alignment: WrapAlignment.end,
+                                crossAxisAlignment: WrapCrossAlignment.end,
+                                spacing: 8,
+                                runSpacing: 2,
+                                children: [
+                                  Text(
+                                    message.plaintext ??
+                                        'Encrypted on another device',
+                                    style: VoidTypography.body.copyWith(
+                                      color: message.plaintext == null
+                                          ? metaFg
+                                          : fg,
+                                      fontStyle: message.plaintext == null
+                                          ? FontStyle.italic
+                                          : FontStyle.normal,
+                                    ),
+                                  ),
+                                  _BubbleMeta(
+                                    message: message,
+                                    isOutgoing: isOutgoing,
+                                    metaFg: metaFg,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          if (isDeleted || isMedia || isVoice) ...[
+                            const SizedBox(height: 3),
+                            Align(
+                              alignment: Alignment.centerRight,
+                              widthFactor: 1,
+                              child: _BubbleMeta(
+                                message: message,
+                                isOutgoing: isOutgoing,
+                                metaFg: metaFg,
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
-                    if (isDeleted || isMedia || isVoice) ...[
-                      const SizedBox(height: 3),
-                      _BubbleMeta(
-                        message: message,
-                        isOutgoing: isOutgoing,
-                        metaFg: metaFg,
-                      ),
-                    ],
-                  ],
-                ),
               ),
             ),
             if (reactions.isNotEmpty)

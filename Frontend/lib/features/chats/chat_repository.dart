@@ -1093,6 +1093,20 @@ class ChatRepository {
           reactionsJson: updated,
         );
 
+      case WsConversationUpdatedEvent():
+        await syncConversations();
+
+      case WsCallIncomingEvent():
+      case WsCallRingingEvent():
+      case WsCallAcceptedEvent():
+      case WsCallDeclinedEvent():
+      case WsCallEndedEvent():
+      case WsCallOfferEvent():
+      case WsCallAnswerEvent():
+      case WsCallIceEvent():
+        // Handled by CallController.
+        break;
+
       case WsErrorEvent(:final ref):
         if (ref != null && ref.isNotEmpty) {
           final tempMsg = await db.getMessageByTempId(ref);
