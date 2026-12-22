@@ -9,10 +9,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
-import android.media.AudioManager
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.Ringtone
 import android.media.RingtoneManager
-import android.media.ToneGenerator
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -77,8 +77,9 @@ class VoidCallService : Service() {
         private const val NOTIF_ID_ACTIVE_CALL = 4102
         private const val HEARTBEAT_INTERVAL_MS = 25_000L
         private const val MAX_RECONNECT_MS = 30_000L
-        private const val RINGBACK_ON_MS = 2_000
-        private const val RINGBACK_CYCLE_MS = 6_000L
+        private const val RINGBACK_SAMPLE_RATE = 16_000
+        private const val RINGBACK_TONE_MS = 2_000
+        private const val RINGBACK_SILENCE_MS = 3_500
         private const val ACTIVE_CALL_WAKELOCK_MS = 4 * 60 * 60 * 1000L
     }
 
@@ -106,8 +107,7 @@ class VoidCallService : Service() {
     private var ringtone: Ringtone? = null
     private var vibrator: Vibrator? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var toneGenerator: ToneGenerator? = null
-    private var ringbackActive = false
+    private var ringbackTrack: AudioTrack? = null
 
     private val reconnectRunnable = Runnable { connectIfNeeded() }
     private val heartbeatRunnable = object : Runnable {
@@ -120,18 +120,6 @@ class VoidCallService : Service() {
                 ws.send(frame.toString())
                 mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
             }
-        }
-    }
-
-    private val ringbackRunnable = object : Runnable {
-        override fun run() {
-            if (!ringbackActive) return
-            try {
-                toneGenerator?.startTone(ToneGenerator.TONE_SUP_RINGTONE, RINGBACK_ON_MS)
-            } catch (_: Exception) {
-                // Ignore audio routing races.
-            }
-            mainHandler.postDelayed(this, RINGBACK_CYCLE_MS)
         }
     }
 
@@ -621,24 +609,75 @@ class VoidCallService : Service() {
 
     private fun startRingback() {
         stopRingback()
-        ringbackActive = true
         try {
-            toneGenerator = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 72)
-            mainHandler.post(ringbackRunnable)
+            val sampleRate = RINGBACK_SAMPLE_RATE
+            val toneSamples = (sampleRate * RINGBACK_TONE_MS) / 1000
+            val silenceSamples = (sampleRate * RINGBACK_SILENCE_MS) / 1000
+            val totalSamples = toneSamples + silenceSamples
+            val fadeSamples = (sampleRate * 25) / 1000 // 25ms cosine fade-in/out
+            val pcm = ShortArray(totalSamples)
+
+            val twoPi = 2.0 * Math.PI
+            val amplitude = 0.55 * 32767.0
+            for (i in 0 until toneSamples) {
+                val envelope = when {
+                    i < fadeSamples -> 0.5 * (1.0 - kotlin.math.cos(Math.PI * i / fadeSamples))
+                    i > toneSamples - fadeSamples -> {
+                        val rem = (toneSamples - i).coerceAtLeast(0)
+                        0.5 * (1.0 - kotlin.math.cos(Math.PI * rem / fadeSamples))
+                    }
+                    else -> 1.0
+                }
+                val t = i.toDouble() / sampleRate.toDouble()
+                val mix = 0.5 * (kotlin.math.sin(twoPi * 440.0 * t) + kotlin.math.sin(twoPi * 480.0 * t))
+                pcm[i] = (mix * amplitude * envelope).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            }
+
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build()
+
+            val bufferBytes = totalSamples * 2
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+
+            val written = track.write(pcm, 0, pcm.size)
+            if (written == pcm.size) {
+                track.setLoopPoints(0, totalSamples, -1)
+                track.play()
+                ringbackTrack = track
+            } else {
+                track.release()
+            }
         } catch (_: Exception) {
-            ringbackActive = false
+            stopRingback()
         }
     }
 
     private fun stopRingback() {
-        ringbackActive = false
-        mainHandler.removeCallbacks(ringbackRunnable)
-        val gen = toneGenerator
-        toneGenerator = null
-        try {
-            gen?.stopTone()
-            gen?.release()
-        } catch (_: Exception) {
+        val track = ringbackTrack
+        ringbackTrack = null
+        if (track != null) {
+            try {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.stop()
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                track.release()
+            } catch (_: Exception) {
+            }
         }
     }
 

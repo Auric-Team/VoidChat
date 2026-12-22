@@ -131,7 +131,31 @@ export function createChatRoutes(
 
     const membersByConv = getPublicMembersForConversations(convIds, hub);
 
-    const items = convRows.map((conv) => {
+    const seenConvIds = new Set<string>();
+    const seenDmKeys = new Set<string>();
+    const uniqueConvRows = convRows.filter((conv) => {
+      if (seenConvIds.has(conv.id)) return false;
+      seenConvIds.add(conv.id);
+
+      if (conv.type === "dm") {
+        const members = membersByConv.get(conv.id) ?? [];
+        const peerKey =
+          conv.dmKey ??
+          (members.length === 2
+            ? members
+                .map((m) => m.id)
+                .sort()
+                .join(":")
+            : null);
+        if (peerKey) {
+          if (seenDmKeys.has(peerKey)) return false;
+          seenDmKeys.add(peerKey);
+        }
+      }
+      return true;
+    });
+
+    const items = uniqueConvRows.map((conv) => {
       const mem = membershipMap.get(conv.id);
       const lastMsg = db
         .select({

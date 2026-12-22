@@ -323,7 +323,7 @@ void main() {
     expect(find.text('PDF'), findsOneWidget);
     expect(find.text('report.pdf'), findsOneWidget);
     expect(find.text('500.0 KB'), findsOneWidget);
-    expect(find.text('HQ'), findsOneWidget);
+    expect(find.text('Open in Maps'), findsOneWidget);
     expect(find.text('37.77490, -122.41940'), findsOneWidget);
   });
 

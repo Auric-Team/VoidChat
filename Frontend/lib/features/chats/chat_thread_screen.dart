@@ -423,7 +423,7 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
           (m) =>
               _selectedMessageIds.contains(m.id) &&
               m.deletedAt == null &&
-              m.kind == 'text' &&
+              inferEffectiveMessageKind(m.kind, m.plaintext) == 'text' &&
               (m.plaintext?.isNotEmpty ?? false),
         )
         .toList()
@@ -974,7 +974,7 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
     final isDeleted = msg.deletedAt != null;
     final isOwn = selfId != null && msg.senderId == selfId;
     final isText = !isDeleted &&
-        msg.kind == 'text' &&
+        inferEffectiveMessageKind(msg.kind, msg.plaintext) == 'text' &&
         (msg.plaintext?.isNotEmpty ?? false);
 
     HapticFeedback.mediumImpact();
@@ -1223,7 +1223,8 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
 
   String _cleanReplyPreview(LocalMessage msg) {
     if (msg.deletedAt != null) return 'Message deleted';
-    return switch (msg.kind) {
+    final effectiveKind = inferEffectiveMessageKind(msg.kind, msg.plaintext);
+    return switch (effectiveKind) {
       'media' => () {
           final meta = EncryptedMediaPayloadMeta.tryParse(msg.plaintext);
           final cap = meta?.caption?.trim();
@@ -1272,7 +1273,8 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
   @override
   Widget build(BuildContext context) {
     final c = VoidColors.of(context);
-    final selfId = ref.watch(authStateProvider).session?.userId;
+    final session = ref.watch(authStateProvider).session;
+    final selfId = session?.userId;
     final authHeaders = ref.watch(authHeadersProvider).asData?.value;
     final messagesAsync = ref.watch(messagesStreamProvider(widget.conversationId));
     final typingUsers =
@@ -1794,6 +1796,19 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                                         tightTop: sameSenderAsOlder,
                                         tightBottom: sameSenderAsNewer,
                                         selfId: selfId,
+                                        senderDisplayName: isOutgoing
+                                            ? (session?.displayName ?? 'You')
+                                            : (isGroup
+                                                ? 'Member'
+                                                : (conv?.peerDisplayName ??
+                                                    conv?.peerUsername ??
+                                                    'User')),
+                                        senderAvatarUrl: isOutgoing
+                                            ? session?.avatarUrl
+                                            : (isGroup
+                                                ? null
+                                                : conv?.peerAvatarUrl),
+                                        httpHeaders: authHeaders,
                                         onTap: _isSelecting
                                             ? () => _toggleSelection(msg.id)
                                             : null,
@@ -2219,8 +2234,11 @@ class _MessageBubble extends StatelessWidget {
     required this.tightTop,
     required this.tightBottom,
     required this.selfId,
+    required this.senderDisplayName,
     required this.onLongPress,
     required this.onToggleReaction,
+    this.senderAvatarUrl,
+    this.httpHeaders,
     this.onTap,
   });
 
@@ -2233,6 +2251,9 @@ class _MessageBubble extends StatelessWidget {
   final bool tightTop;
   final bool tightBottom;
   final String? selfId;
+  final String senderDisplayName;
+  final String? senderAvatarUrl;
+  final Map<String, String>? httpHeaders;
   final VoidCallback? onTap;
   final VoidCallback onLongPress;
   final ValueChanged<String> onToggleReaction;
@@ -2283,12 +2304,15 @@ class _MessageBubble extends StatelessWidget {
       ),
     );
 
-    final isMedia = !isDeleted && message.kind == 'media';
-    final isVoice = !isDeleted && message.kind == 'voice';
-    final isFile = !isDeleted && message.kind == 'file';
-    final isVideo = !isDeleted && message.kind == 'video';
-    final isLocation = !isDeleted && message.kind == 'location';
-    final isGif = !isDeleted && message.kind == 'gif';
+    final effectiveKind = isDeleted
+        ? message.kind
+        : inferEffectiveMessageKind(message.kind, message.plaintext);
+    final isMedia = !isDeleted && effectiveKind == 'media';
+    final isVoice = !isDeleted && effectiveKind == 'voice';
+    final isFile = !isDeleted && effectiveKind == 'file';
+    final isVideo = !isDeleted && effectiveKind == 'video';
+    final isLocation = !isDeleted && effectiveKind == 'location';
+    final isGif = !isDeleted && effectiveKind == 'gif';
     final isVisual = isMedia || isVideo || isGif;
     final isRichBlock = isVisual || isVoice || isFile || isLocation;
     final padH = isVisual ? 6.0 : (isLocation ? 8.0 : (isFile ? 10.0 : 12.0));
@@ -2405,6 +2429,9 @@ class _MessageBubble extends StatelessWidget {
                               LocationMessageBubble(
                                 message: message,
                                 isOutgoing: isOutgoing,
+                                senderDisplayName: senderDisplayName,
+                                senderAvatarUrl: senderAvatarUrl,
+                                httpHeaders: httpHeaders,
                               )
                             else if (isGif)
                               GifMessageBubble(message: message)
@@ -2483,6 +2510,9 @@ class _MessageBubble extends StatelessWidget {
                             LocationMessageBubble(
                               message: message,
                               isOutgoing: isOutgoing,
+                              senderDisplayName: senderDisplayName,
+                              senderAvatarUrl: senderAvatarUrl,
+                              httpHeaders: httpHeaders,
                             )
                           else if (isGif)
                             GifMessageBubble(message: message)

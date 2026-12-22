@@ -1741,19 +1741,58 @@ describe("VoidChat Backend Phase 1", () => {
   });
 
   test("server filter catalog, install/uninstall persistence, and default uninstall guard", async () => {
+    const allowedIcons = new Set([
+      "contrast",
+      "film",
+      "movie",
+      "face",
+      "auto_awesome",
+      "wb_sunny",
+      "nights_stay",
+      "palette",
+      "blur_on",
+      "grain",
+      "flare",
+      "landscape",
+      "filter_vintage",
+      "camera",
+      "tonality",
+      "invert_colors",
+    ]);
+
     const list1Res = await api("/api/filters", {}, alice.accessToken);
     expect(list1Res.status).toBe(200);
     const list1 = (await list1Res.json()) as {
-      filters: Array<{ id: string; isDefault: boolean; installed: boolean; matrix: number[] }>;
+      filters: Array<{
+        id: string;
+        category: string;
+        icon: string;
+        swatchHex: string;
+        isDefault: boolean;
+        installed: boolean;
+        matrix: number[];
+      }>;
     };
-    expect(list1.filters.length).toBe(12);
-    expect(list1.filters.filter((f) => f.isDefault).length).toBe(3);
-    expect(list1.filters.every((f) => f.matrix.length === 20)).toBe(true);
-    expect(list1.filters.find((f) => f.id === "cinestill_tungsten")?.installed).toBe(false);
+    expect(list1.filters.length).toBe(50);
+    expect(new Set(list1.filters.map((f) => f.id)).size).toBe(50);
+    expect(list1.filters.filter((f) => f.isDefault).length).toBe(10);
+    expect(list1.filters.filter((f) => !f.isDefault).length).toBe(40);
+    expect(
+      list1.filters.every(
+        (f) =>
+          f.matrix.length === 20 &&
+          f.matrix.every((n) => typeof n === "number" && Number.isFinite(n)),
+      ),
+    ).toBe(true);
+    expect(list1.filters.every((f) => allowedIcons.has(f.icon))).toBe(true);
+    expect(list1.filters.every((f) => /^#[0-9A-Fa-f]{6}$/.test(f.swatchHex))).toBe(true);
+
+    const installable = list1.filters.find((f) => !f.isDefault)!;
+    expect(installable.installed).toBe(false);
 
     // Install server filter.
     const instRes = await api(
-      "/api/filters/cinestill_tungsten/install",
+      `/api/filters/${installable.id}/install`,
       { method: "POST" },
       alice.accessToken,
     );
@@ -1762,7 +1801,7 @@ describe("VoidChat Backend Phase 1", () => {
 
     // Persisted on subsequent GET.
     const list2 = (await (await api("/api/filters", {}, alice.accessToken)).json()) as typeof list1;
-    expect(list2.filters.find((f) => f.id === "cinestill_tungsten")?.installed).toBe(true);
+    expect(list2.filters.find((f) => f.id === installable.id)?.installed).toBe(true);
 
     // Default filter cannot be uninstalled.
     const defaultDel = await api(
@@ -1774,12 +1813,27 @@ describe("VoidChat Backend Phase 1", () => {
 
     // Installed non-default filter uninstalls cleanly.
     const uninstRes = await api(
-      "/api/filters/cinestill_tungsten/uninstall",
+      `/api/filters/${installable.id}/uninstall`,
       { method: "DELETE" },
       alice.accessToken,
     );
     expect(uninstRes.status).toBe(200);
     expect(((await uninstRes.json()) as { installed: boolean }).installed).toBe(false);
+  });
+
+  test("conversations list deduplicates DM pairs and conversation IDs", async () => {
+    const res = await api("/api/chat/conversations", {}, alice.accessToken);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      conversations: Array<{ id: string; type: string; members: Array<{ id: string }> }>;
+    };
+    const ids = body.conversations.map((c) => c.id);
+    expect(new Set(ids).size).toBe(ids.length);
+
+    const dmPairs = body.conversations
+      .filter((c) => c.type === "dm")
+      .map((c) => c.members.map((m) => m.id).sort().join(":"));
+    expect(new Set(dmPairs).size).toBe(dmPairs.length);
   });
 
   test("GIF trending and search normalize upstream payload", async () => {

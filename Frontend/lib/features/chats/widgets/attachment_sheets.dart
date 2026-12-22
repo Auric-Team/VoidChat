@@ -163,11 +163,9 @@ class _FilesPickerSheet extends StatefulWidget {
   State<_FilesPickerSheet> createState() => _FilesPickerSheetState();
 }
 
-class _FilesPickerSheetState extends State<_FilesPickerSheet>
-    with SingleTickerProviderStateMixin {
-  late final TabController _tabController =
-      TabController(length: 3, vsync: this);
+class _FilesPickerSheetState extends State<_FilesPickerSheet> {
   final _picker = ImagePicker();
+  int _selectedTab = 0; // 0: Internal Storage | 1: VoidChat | 2: Gallery
   List<File> _voidChatFiles = const <File>[];
   bool _loadingLocal = true;
 
@@ -175,12 +173,6 @@ class _FilesPickerSheetState extends State<_FilesPickerSheet>
   void initState() {
     super.initState();
     unawaited(_scanVoidChatMedia());
-  }
-
-  @override
-  void dispose() {
-    _tabController.dispose();
-    super.dispose();
   }
 
   Future<void> _scanVoidChatMedia() async {
@@ -221,8 +213,38 @@ class _FilesPickerSheetState extends State<_FilesPickerSheet>
     );
   }
 
-  Future<void> _pickInternalStorage() async {
-    final files = await FilePicker.pickFiles(type: FileType.any);
+  Future<void> _pickInternal({
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+  }) async {
+    HapticFeedback.selectionClick();
+    List<PlatformFile> files;
+    try {
+      files = await FilePicker.pickFiles(
+        type: type,
+        allowedExtensions: allowedExtensions,
+      );
+    } catch (_) {
+      if (type == FileType.custom) {
+        try {
+          files = await FilePicker.pickFiles(type: FileType.any);
+        } catch (_) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Could not open file manager.')),
+            );
+          }
+          return;
+        }
+      } else {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Could not open file manager.')),
+          );
+        }
+        return;
+      }
+    }
     if (files.isEmpty) return;
     final file = files.first;
     final path = file.path;
@@ -247,131 +269,322 @@ class _FilesPickerSheetState extends State<_FilesPickerSheet>
     );
   }
 
+  Widget _buildSegmentedControl(VoidColors c) {
+    const labels = <String>['Internal Storage', 'VoidChat', 'Gallery'];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        VoidSpacing.lg,
+        VoidSpacing.sm,
+        VoidSpacing.lg,
+        VoidSpacing.md,
+      ),
+      child: Container(
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(
+          color: c.surface2,
+          borderRadius: VoidRadii.pillAll,
+          border: Border.all(color: c.border),
+        ),
+        child: Row(
+          children: [
+            for (var i = 0; i < labels.length; i++)
+              Expanded(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    if (_selectedTab == i) return;
+                    HapticFeedback.selectionClick();
+                    setState(() => _selectedTab = i);
+                  },
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    decoration: BoxDecoration(
+                      color: _selectedTab == i ? c.accent : Colors.transparent,
+                      borderRadius: VoidRadii.pillAll,
+                    ),
+                    alignment: Alignment.center,
+                    child: Text(
+                      labels[i],
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: VoidTypography.micro.copyWith(
+                        color: _selectedTab == i ? c.accentInk : c.inkSecondary,
+                        fontWeight: _selectedTab == i
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildInternalCategories(VoidColors c) {
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(
+        VoidSpacing.lg,
+        0,
+        VoidSpacing.lg,
+        VoidSpacing.md,
+      ),
+      children: [
+        _FileCategoryRow(
+          icon: Icons.folder_open_rounded,
+          title: 'All Files & Folders',
+          subtitle: 'Browse device storage up to 100 MB',
+          onTap: () => unawaited(_pickInternal(type: FileType.any)),
+        ),
+        const SizedBox(height: VoidSpacing.xs + 2),
+        _FileCategoryRow(
+          icon: Icons.description_outlined,
+          title: 'Documents',
+          subtitle: 'PDF, DOC, DOCX, XLS, XLSX, TXT, CSV',
+          onTap: () => unawaited(
+            _pickInternal(
+              type: FileType.custom,
+              allowedExtensions: const <String>[
+                'pdf',
+                'doc',
+                'docx',
+                'xls',
+                'xlsx',
+                'ppt',
+                'pptx',
+                'txt',
+                'csv',
+                'json',
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: VoidSpacing.xs + 2),
+        _FileCategoryRow(
+          icon: Icons.folder_zip_outlined,
+          title: 'Archives',
+          subtitle: 'ZIP, RAR, 7Z, TAR, GZ',
+          onTap: () => unawaited(
+            _pickInternal(
+              type: FileType.custom,
+              allowedExtensions: const <String>['zip', 'rar', '7z', 'tar', 'gz'],
+            ),
+          ),
+        ),
+        const SizedBox(height: VoidSpacing.xs + 2),
+        _FileCategoryRow(
+          icon: Icons.audiotrack_outlined,
+          title: 'Audio & Music',
+          subtitle: 'MP3, M4A, WAV, OGG, FLAC',
+          onTap: () => unawaited(_pickInternal(type: FileType.audio)),
+        ),
+        const SizedBox(height: VoidSpacing.xs + 2),
+        _FileCategoryRow(
+          icon: Icons.videocam_outlined,
+          title: 'Videos',
+          subtitle: 'MP4, MOV, WebM, MKV',
+          onTap: () => unawaited(_pickInternal(type: FileType.video)),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildVoidChatTab(VoidColors c) {
+    if (_loadingLocal) {
+      return const Center(child: CircularProgressIndicator(strokeWidth: 1.8));
+    }
+    if (_voidChatFiles.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(VoidSpacing.xl),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.inbox_outlined, size: 28, color: c.inkMuted),
+              const SizedBox(height: VoidSpacing.sm),
+              Text(
+                'No saved VoidChat files yet.',
+                style: VoidTypography.meta.copyWith(color: c.inkMuted),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return ListView.separated(
+      itemCount: _voidChatFiles.length,
+      separatorBuilder: (_, _) => const VoidDivider(indent: 68),
+      itemBuilder: (_, index) {
+        final file = _voidChatFiles[index];
+        final name = p.basename(file.path);
+        final ext = p.extension(name).toLowerCase();
+        final icon = const {'.jpg', '.jpeg', '.png', '.webp'}.contains(ext)
+            ? Icons.image_outlined
+            : (const {'.mp4', '.mov', '.webm', '.mkv'}.contains(ext)
+                ? Icons.videocam_outlined
+                : Icons.insert_drive_file_outlined);
+        return ListTile(
+          leading: Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              color: c.surface2,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: c.border),
+            ),
+            child: Icon(icon, size: 19, color: c.inkPrimary),
+          ),
+          title: Text(
+            name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: VoidTypography.body.copyWith(color: c.inkPrimary),
+          ),
+          subtitle: Text(
+            formatBytes(file.lengthSync()),
+            style: VoidTypography.micro.copyWith(color: c.inkMuted),
+          ),
+          onTap: () => Navigator.of(context).pop(_classify(file.path)),
+        );
+      },
+    );
+  }
+
+  Widget _buildGalleryTab(VoidColors c) {
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(
+        VoidSpacing.lg,
+        0,
+        VoidSpacing.lg,
+        VoidSpacing.md,
+      ),
+      children: [
+        _FileCategoryRow(
+          icon: Icons.photo_outlined,
+          title: 'Choose photo',
+          subtitle: 'Pick an image from your gallery',
+          onTap: () => unawaited(_pickGalleryMedia(video: false)),
+        ),
+        const SizedBox(height: VoidSpacing.xs + 2),
+        _FileCategoryRow(
+          icon: Icons.videocam_outlined,
+          title: 'Choose video',
+          subtitle: 'Pick a video up to 100 MB',
+          onTap: () => unawaited(_pickGalleryMedia(video: true)),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = VoidColors.of(context);
     return SafeArea(
       top: false,
       child: SizedBox(
-        height: MediaQuery.of(context).size.height * 0.56,
+        height: MediaQuery.of(context).size.height * 0.60,
         child: Column(
           children: [
-            const VoidSheetHeader(title: 'Send file'),
-            TabBar(
-              controller: _tabController,
-              indicatorColor: c.inkPrimary,
-              labelColor: c.inkPrimary,
-              unselectedLabelColor: c.inkMuted,
-              labelStyle: VoidTypography.micro.copyWith(
-                fontWeight: FontWeight.w600,
-              ),
-              tabs: const [
-                Tab(text: 'Internal'),
-                Tab(text: 'VoidChat'),
-                Tab(text: 'Gallery'),
-              ],
+            const VoidSheetHeader(
+              title: 'Send file',
+              subtitle: 'Encrypted end-to-end before upload',
             ),
-            const VoidDivider(),
+            _buildSegmentedControl(c),
             Expanded(
-              child: TabBarView(
-                controller: _tabController,
-                children: [
-                  Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(VoidSpacing.xl),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.folder_open_rounded,
-                            size: 32,
-                            color: c.inkSecondary,
-                          ),
-                          const SizedBox(height: VoidSpacing.md),
-                          Text(
-                            'Documents, archives, audio & video up to 100 MB',
-                            style: VoidTypography.meta.copyWith(
-                              color: c.inkSecondary,
-                            ),
-                            textAlign: TextAlign.center,
-                          ),
-                          const SizedBox(height: VoidSpacing.lg),
-                          VoidButton(
-                            label: 'Browse storage',
-                            expanded: false,
-                            compact: true,
-                            onPressed: _pickInternalStorage,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  _loadingLocal
-                      ? const Center(
-                          child: CircularProgressIndicator(strokeWidth: 1.8),
-                        )
-                      : _voidChatFiles.isEmpty
-                          ? Center(
-                              child: Text(
-                                'No saved VoidChat files yet.',
-                                style: VoidTypography.meta.copyWith(
-                                  color: c.inkMuted,
-                                ),
-                              ),
-                            )
-                          : ListView.separated(
-                              itemCount: _voidChatFiles.length,
-                              separatorBuilder: (_, _) =>
-                                  const VoidDivider(indent: 56),
-                              itemBuilder: (_, index) {
-                                final file = _voidChatFiles[index];
-                                final name = p.basename(file.path);
-                                return ListTile(
-                                  leading: Icon(
-                                    Icons.insert_drive_file_outlined,
-                                    color: c.inkSecondary,
-                                  ),
-                                  title: Text(
-                                    name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  subtitle: Text(
-                                    formatBytes(file.lengthSync()),
-                                    style: VoidTypography.micro.copyWith(
-                                      color: c.inkMuted,
-                                    ),
-                                  ),
-                                  onTap: () => Navigator.of(context)
-                                      .pop(_classify(file.path)),
-                                );
-                              },
-                            ),
-                  Padding(
-                    padding: const EdgeInsets.all(VoidSpacing.xl),
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        VoidButton(
-                          label: 'Choose photo',
-                          icon: Icons.photo_outlined,
-                          variant: VoidButtonVariant.secondary,
-                          onPressed: () => unawaited(_pickGalleryMedia(video: false)),
-                        ),
-                        const SizedBox(height: VoidSpacing.md),
-                        VoidButton(
-                          label: 'Choose video',
-                          icon: Icons.videocam_outlined,
-                          variant: VoidButtonVariant.secondary,
-                          onPressed: () => unawaited(_pickGalleryMedia(video: true)),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
+              child: switch (_selectedTab) {
+                0 => _buildInternalCategories(c),
+                1 => _buildVoidChatTab(c),
+                _ => _buildGalleryTab(c),
+              },
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _FileCategoryRow extends StatelessWidget {
+  const _FileCategoryRow({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VoidColors.of(context);
+    return Material(
+      color: c.surface1,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: c.border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: VoidSpacing.md,
+            vertical: 12,
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: c.surface2,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: c.border),
+                ),
+                alignment: Alignment.center,
+                child: Icon(icon, size: 20, color: c.inkPrimary),
+              ),
+              const SizedBox(width: VoidSpacing.md),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      title,
+                      style: VoidTypography.body.copyWith(
+                        color: c.inkPrimary,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
+                      ),
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: VoidTypography.micro.copyWith(
+                        color: c.inkMuted,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 18,
+                color: c.inkMuted,
+              ),
+            ],
+          ),
         ),
       ),
     );

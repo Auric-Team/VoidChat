@@ -160,10 +160,12 @@ class ChatRepository {
 
     final now = DateTime.now().millisecondsSinceEpoch;
     final convCompanions = <LocalConversationsCompanion>[];
+    final syncedIds = <String>{};
     final presenceIds = <String>{};
 
     for (final item in rawList.whereType<Map<String, dynamic>>()) {
       final convId = item['id'] as String;
+      if (!syncedIds.add(convId)) continue;
       final type = (item['type'] as String?) ?? 'dm';
       final rawMembers = item['members'];
       final memberList = rawMembers is List
@@ -265,6 +267,7 @@ class ChatRepository {
     if (convCompanions.isNotEmpty) {
       await db.upsertConversations(convCompanions);
     }
+    await db.pruneConversationsNotIn(syncedIds);
     if (presenceIds.isNotEmpty) {
       ws.subscribePresence(presenceIds.toList(growable: false));
     }

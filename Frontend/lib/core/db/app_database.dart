@@ -208,6 +208,15 @@ class AppDatabase extends _$AppDatabase {
     });
   }
 
+  /// Removes stale local conversation cache entries not present in [validIds].
+  Future<int> pruneConversationsNotIn(Set<String> validIds) {
+    if (validIds.isEmpty) {
+      return delete(localConversations).go();
+    }
+    return (delete(localConversations)..where((t) => t.id.isNotIn(validIds)))
+        .go();
+  }
+
   Future<void> updateConversationPreview({
     required String conversationId,
     required String messageId,

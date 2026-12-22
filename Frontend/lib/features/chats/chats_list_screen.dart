@@ -134,9 +134,25 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
                 onAction: _refresh,
               ),
               data: (conversations) {
+                // Deduplicate strictly by conversation ID.
+                final seenIds = <String>{};
+                final deduped = <LocalConversation>[];
+                for (final conv in conversations) {
+                  if (seenIds.add(conv.id)) deduped.add(conv);
+                }
+
+                // Track duplicate 1:1 display names so @handle disambiguates them.
+                final nameCounts = <String, int>{};
+                for (final conv in deduped) {
+                  if (conv.type != 'group') {
+                    final key = _displayName(conv).trim().toLowerCase();
+                    nameCounts[key] = (nameCounts[key] ?? 0) + 1;
+                  }
+                }
+
                 final filtered = _query.isEmpty
-                    ? conversations
-                    : conversations.where((conv) {
+                    ? deduped
+                    : deduped.where((conv) {
                         final name = _displayName(conv).toLowerCase();
                         final handle = (conv.peerUsername ?? '').toLowerCase();
                         final preview = (conv.lastMessagePreview ?? '').toLowerCase();
@@ -185,10 +201,14 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
                     itemBuilder: (context, index) {
                       final conv = filtered[index];
                       final isTyping = (typingMap[conv.id]?.isNotEmpty ?? false);
+                      final showHandle = conv.type != 'group' &&
+                          (nameCounts[_displayName(conv).trim().toLowerCase()] ?? 0) > 1 &&
+                          (conv.peerUsername?.isNotEmpty ?? false);
                       return _ConversationTile(
                         conversation: conv,
                         selfId: selfId,
                         isTyping: isTyping,
+                        showHandle: showHandle,
                         httpHeaders: authHeaders,
                         onTap: () => context.push('/chat/${conv.id}'),
                       );
@@ -199,11 +219,6 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
             ),
           ),
         ],
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () => context.push('/new-chat'),
-        tooltip: 'New chat',
-        child: const Icon(Icons.add_rounded, size: 24),
       ),
     );
   }
@@ -220,12 +235,14 @@ class _ConversationTile extends StatelessWidget {
     required this.selfId,
     required this.isTyping,
     required this.onTap,
+    this.showHandle = false,
     this.httpHeaders,
   });
 
   final LocalConversation conversation;
   final String? selfId;
   final bool isTyping;
+  final bool showHandle;
   final Map<String, String>? httpHeaders;
   final VoidCallback onTap;
 
@@ -282,15 +299,34 @@ class _ConversationTile extends StatelessWidget {
                   Row(
                     children: [
                       Expanded(
-                        child: Text(
-                          name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: VoidTypography.body.copyWith(
-                            color: c.inkPrimary,
-                            fontWeight:
-                                hasUnread ? FontWeight.w600 : FontWeight.w500,
-                          ),
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: VoidTypography.body.copyWith(
+                                  color: c.inkPrimary,
+                                  fontWeight: hasUnread
+                                      ? FontWeight.w600
+                                      : FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                            if (showHandle) ...[
+                              const SizedBox(width: 6),
+                              Text(
+                                '@${conversation.peerUsername!}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: VoidTypography.micro.copyWith(
+                                  color: c.inkMuted,
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
                       ),
                       const SizedBox(width: VoidSpacing.sm),

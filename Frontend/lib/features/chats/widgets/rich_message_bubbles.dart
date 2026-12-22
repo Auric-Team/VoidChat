@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
@@ -11,6 +12,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../../app/theme/void_colors.dart';
+import '../../../app/theme/void_components.dart';
 import '../../../app/theme/void_typography.dart';
 import '../../../core/db/app_database.dart';
 import '../chat_models.dart';
@@ -438,23 +440,94 @@ class _FullscreenVideoPlayerState extends State<_FullscreenVideoPlayer> {
   }
 }
 
-/// Architectural monochrome location card with coordinate crosshair grid.
+/// Web Mercator Slippy Map tile coordinates for OpenStreetMap mosaic previews.
+@immutable
+class OsmTilePoint {
+  const OsmTilePoint({
+    required this.zoom,
+    required this.tileX,
+    required this.tileY,
+    required this.fracX,
+    required this.fracY,
+  });
+
+  final int zoom;
+  final int tileX;
+  final int tileY;
+  final double fracX;
+  final double fracY;
+
+  String tileUrl(int dx, int dy) {
+    final maxTile = 1 << zoom;
+    final x = ((tileX + dx) % maxTile + maxTile) % maxTile;
+    final y = (tileY + dy).clamp(0, maxTile - 1);
+    return 'https://tile.openstreetmap.org/$zoom/$x/$y.png';
+  }
+}
+
+OsmTilePoint latLngToOsmTile(double lat, double lng, {int zoom = 15}) {
+  final clampedLat = lat.clamp(-85.05112878, 85.05112878);
+  final n = (1 << zoom).toDouble();
+  final latRad = clampedLat * math.pi / 180.0;
+  final xFloat = (lng + 180.0) / 360.0 * n;
+  final yFloat = (1.0 -
+          math.log(math.tan(latRad) + 1.0 / math.cos(latRad)) / math.pi) /
+      2.0 *
+      n;
+  final tx = xFloat.floor();
+  final ty = yFloat.floor();
+  return OsmTilePoint(
+    zoom: zoom,
+    tileX: tx,
+    tileY: ty,
+    fracX: xFloat - tx,
+    fracY: yFloat - ty,
+  );
+}
+
+/// Pure coordinate Google Maps URI (never appends noisy labels like "(Current location)").
+Uri buildMapsUri(double lat, double lng) {
+  return Uri.parse('https://www.google.com/maps/search/?api=1&query=$lat,$lng');
+}
+
+Uri buildGeoFallbackUri(double lat, double lng) {
+  return Uri.parse('geo:$lat,$lng?q=$lat,$lng');
+}
+
+/// Real 3×2 OpenStreetMap tile preview topped with the sender's circular
+/// profile avatar pin and pure-coordinate Maps launch link.
 class LocationMessageBubble extends StatelessWidget {
   const LocationMessageBubble({
     super.key,
     required this.message,
     required this.isOutgoing,
+    this.senderDisplayName = 'User',
+    this.senderAvatarUrl,
+    this.httpHeaders,
   });
 
   final LocalMessage message;
   final bool isOutgoing;
+  final String senderDisplayName;
+  final String? senderAvatarUrl;
+  final Map<String, String>? httpHeaders;
 
-  Future<void> _openInMaps(double lat, double lng, String? label) async {
-    final q = Uri.encodeComponent(label ?? '$lat,$lng');
-    final uri = Uri.parse(
-      'https://www.google.com/maps/search/?api=1&query=$lat,$lng($q)',
-    );
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
+  static const double _cardWidth = 236.0;
+  static const double _mapHeight = 140.0;
+  static const double _tileSize = 148.0;
+  static const Map<String, String> _osmHeaders = <String, String>{
+    'User-Agent': 'VoidChat/1.0',
+  };
+
+  Future<void> _openInMaps(double lat, double lng) async {
+    final uri = buildMapsUri(lat, lng);
+    final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (!launched) {
+      await launchUrl(
+        buildGeoFallbackUri(lat, lng),
+        mode: LaunchMode.externalApplication,
+      );
+    }
   }
 
   @override
@@ -463,68 +536,202 @@ class LocationMessageBubble extends StatelessWidget {
     final meta = RichPayloadMeta.tryParse(message.plaintext);
     final lat = meta?.lat ?? 0.0;
     final lng = meta?.lng ?? 0.0;
-    final label = meta?.label ?? 'Shared location';
     final fg = isOutgoing ? c.bubbleOutgoingInk : c.bubbleIncomingInk;
     final metaFg = isOutgoing ? c.bubbleOutgoingMeta : c.bubbleIncomingMeta;
+    final tile = latLngToOsmTile(lat, lng, zoom: 15);
+    final topDy = tile.fracY < 0.5 ? -1 : 0;
+    final pinInMosaicX = _tileSize + tile.fracX * _tileSize;
+    final pinInMosaicY = (topDy == -1 ? 1.0 : 0.0) * _tileSize + tile.fracY * _tileSize;
+    final offsetX = (_cardWidth / 2.0) - pinInMosaicX;
+    final offsetY = (_mapHeight / 2.0) - pinInMosaicY;
 
     return GestureDetector(
-      onTap: () => unawaited(_openInMaps(lat, lng, label)),
+      onTap: () => unawaited(_openInMaps(lat, lng)),
       child: SizedBox(
-        width: 224,
+        width: _cardWidth,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
             ClipRRect(
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(11),
               child: SizedBox(
-                height: 108,
-                width: double.infinity,
-                child: CustomPaint(
-                  painter: _CoordGridPainter(
-                    bgColor: fg.withValues(alpha: 0.07),
-                    lineColor: fg.withValues(alpha: 0.14),
-                  ),
-                  child: Center(
-                    child: Container(
-                      width: 34,
-                      height: 34,
-                      decoration: BoxDecoration(
-                        color: fg,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.location_on_rounded,
-                        size: 18,
-                        color: isOutgoing ? c.bubbleOutgoing : c.bubbleIncoming,
+                width: _cardWidth,
+                height: _mapHeight,
+                child: Stack(
+                  clipBehavior: Clip.hardEdge,
+                  children: [
+                    Positioned.fill(
+                      child: CustomPaint(
+                        painter: _CoordGridPainter(
+                          bgColor: fg.withValues(alpha: 0.07),
+                          lineColor: fg.withValues(alpha: 0.14),
+                        ),
                       ),
                     ),
-                  ),
+                    Positioned(
+                      left: offsetX,
+                      top: offsetY,
+                      width: _tileSize * 3,
+                      height: _tileSize * 2,
+                      child: Column(
+                        children: [
+                          for (var row = 0; row < 2; row++)
+                            Row(
+                              children: [
+                                for (var col = -1; col <= 1; col++)
+                                  SizedBox(
+                                    width: _tileSize,
+                                    height: _tileSize,
+                                    child: CachedNetworkImage(
+                                      imageUrl: tile.tileUrl(col, topDy + row),
+                                      httpHeaders: _osmHeaders,
+                                      fit: BoxFit.cover,
+                                      fadeInDuration:
+                                          const Duration(milliseconds: 120),
+                                      placeholder: (_, _) =>
+                                          const SizedBox.shrink(),
+                                      errorWidget: (_, _, _) =>
+                                          const SizedBox.shrink(),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                        ],
+                      ),
+                    ),
+                    // Center exact-coordinate avatar drop pin.
+                    Positioned(
+                      left: (_cardWidth / 2.0) - 21,
+                      top: (_mapHeight / 2.0) - 46,
+                      child: _AvatarLocationPin(
+                        displayName: senderDisplayName,
+                        avatarUrl: senderAvatarUrl,
+                        httpHeaders: httpHeaders,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
-            const SizedBox(height: 6),
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: VoidTypography.meta.copyWith(
-                color: fg,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            Text(
-              '${lat.toStringAsFixed(5)}, ${lng.toStringAsFixed(5)}',
-              style: VoidTypography.mono.copyWith(
-                color: metaFg,
-                fontSize: 10,
-              ),
+            const SizedBox(height: 7),
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '${lat.toStringAsFixed(5)}, ${lng.toStringAsFixed(5)}',
+                        style: VoidTypography.mono.copyWith(
+                          color: fg,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        'Open in Maps',
+                        style: VoidTypography.micro.copyWith(
+                          color: metaFg,
+                          fontSize: 10,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  Icons.open_in_new_rounded,
+                  size: 14,
+                  color: metaFg,
+                ),
+              ],
             ),
           ],
         ),
       ),
     );
   }
+}
+
+class _AvatarLocationPin extends StatelessWidget {
+  const _AvatarLocationPin({
+    required this.displayName,
+    this.avatarUrl,
+    this.httpHeaders,
+  });
+
+  final String displayName;
+  final String? avatarUrl;
+  final Map<String, String>? httpHeaders;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 42,
+      height: 50,
+      child: Stack(
+        alignment: Alignment.topCenter,
+        children: [
+          Positioned(
+            bottom: 0,
+            child: CustomPaint(
+              size: const Size(14, 10),
+              painter: _PinPointerPainter(color: const Color(0xFF0A0A0A)),
+            ),
+          ),
+          Container(
+            width: 42,
+            height: 42,
+            padding: const EdgeInsets.all(2.5),
+            decoration: BoxDecoration(
+              color: const Color(0xFF0A0A0A),
+              shape: BoxShape.circle,
+              border: Border.all(color: Colors.white, width: 2),
+            ),
+            child: VoidAvatar(
+              displayName: displayName,
+              imageUrl: avatarUrl,
+              httpHeaders: httpHeaders,
+              size: 33,
+              showOnlineIndicator: false,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PinPointerPainter extends CustomPainter {
+  const _PinPointerPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()
+      ..moveTo(0, 0)
+      ..lineTo(size.width / 2, size.height)
+      ..lineTo(size.width, 0)
+      ..close();
+    canvas.drawPath(path, Paint()..color = color);
+    final stroke = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.6;
+    canvas.drawLine(Offset(0, 0), Offset(size.width / 2, size.height), stroke);
+    canvas.drawLine(
+      Offset(size.width / 2, size.height),
+      Offset(size.width, 0),
+      stroke,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _PinPointerPainter oldDelegate) =>
+      oldDelegate.color != color;
 }
 
 class _CoordGridPainter extends CustomPainter {

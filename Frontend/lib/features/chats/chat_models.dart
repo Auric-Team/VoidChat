@@ -318,6 +318,32 @@ abstract final class ChatTimeFormat {
   }
 }
 
+/// Infers rich bubble kind when a message row arrives as `'text'` carrying a
+/// structured JSON payload (GIF, location, or file).
+String inferEffectiveMessageKind(String kind, String? plaintext) {
+  if (kind != 'text' || plaintext == null || !plaintext.startsWith('{')) {
+    return kind;
+  }
+  try {
+    final decoded = jsonDecode(plaintext);
+    if (decoded is! Map<String, dynamic>) return kind;
+    final gifUrl = decoded['gifUrl'];
+    final gifPreviewUrl = decoded['gifPreviewUrl'];
+    if ((gifUrl is String && gifUrl.isNotEmpty) ||
+        (gifPreviewUrl is String && gifPreviewUrl.isNotEmpty)) {
+      return 'gif';
+    }
+    if (decoded['lat'] is num && decoded['lng'] is num) {
+      return 'location';
+    }
+    if (decoded['fileName'] is String &&
+        (decoded['fileName'] as String).isNotEmpty) {
+      return 'file';
+    }
+  } catch (_) {}
+  return kind;
+}
+
 /// Preview string helper for conversation list rows.
 String formatMessagePreview({
   required String kind,
@@ -325,7 +351,8 @@ String formatMessagePreview({
   bool isDeleted = false,
 }) {
   if (isDeleted) return 'Message deleted';
-  return switch (kind) {
+  final effectiveKind = inferEffectiveMessageKind(kind, plaintext);
+  return switch (effectiveKind) {
     'file' => 'File',
     'video' => 'Video',
     'location' => 'Location',
