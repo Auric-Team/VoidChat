@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/calls/call_bridge.dart';
+import '../core/calls/group_call_service.dart';
 import '../core/calls/webrtc_call_service.dart';
 import '../core/crypto/e2ee_service.dart';
 import '../core/db/app_database.dart';
@@ -351,4 +352,9 @@ final callIceServersFetcherProvider = Provider<IceServersFetcher>((ref) {
 
 final callControllerProvider = NotifierProvider<CallController, CallState>(
   CallController.new,
+);
+
+final groupCallControllerProvider =
+    NotifierProvider<GroupCallController, GroupCallState>(
+  GroupCallController.new,
 );

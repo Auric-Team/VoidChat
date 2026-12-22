@@ -410,7 +410,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
-    expect(find.text('INCOMING VOICE CALL'), findsOneWidget);
+    expect(find.text('INCOMING VOICE'), findsOneWidget);
     expect(find.text('Maya Lin'), findsOneWidget);
     expect(find.text('Decline'), findsOneWidget);
     expect(find.text('Accept'), findsOneWidget);

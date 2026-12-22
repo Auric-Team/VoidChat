@@ -33,6 +33,13 @@ sealed class WsServerEvent {
         'call.offer' => WsCallOfferEvent.fromJson(decoded),
         'call.answer' => WsCallAnswerEvent.fromJson(decoded),
         'call.ice' => WsCallIceEvent.fromJson(decoded),
+        'group_call.ring' => WsGroupCallRingEvent.fromJson(decoded),
+        'group_call.participants' =>
+          WsGroupCallParticipantsEvent.fromJson(decoded),
+        'group_call.offer' => WsGroupCallOfferEvent.fromJson(decoded),
+        'group_call.answer' => WsGroupCallAnswerEvent.fromJson(decoded),
+        'group_call.ice' => WsGroupCallIceEvent.fromJson(decoded),
+        'group_call.ended' => WsGroupCallEndedEvent.fromJson(decoded),
         'error' => WsErrorEvent.fromJson(decoded),
         'pong' => WsPongEvent(ts: (decoded['ts'] as num?)?.toInt() ?? 0),
         _ => null,
@@ -212,17 +219,24 @@ class WsPresenceEvent extends WsServerEvent {
   const WsPresenceEvent({
     required this.userId,
     required this.online,
+    required this.status,
     this.lastSeenAt,
   });
 
   final String userId;
   final bool online;
+  final String status; // 'active' | 'offline'
   final int? lastSeenAt;
 
+  bool get isActive => status == 'active' && online;
+
   factory WsPresenceEvent.fromJson(Map<String, dynamic> json) {
+    final online = json['online'] as bool? ?? false;
+    final rawStatus = json['status'] as String?;
     return WsPresenceEvent(
       userId: json['userId'] as String,
-      online: json['online'] as bool? ?? false,
+      online: online,
+      status: rawStatus ?? (online ? 'active' : 'offline'),
       lastSeenAt: (json['lastSeenAt'] as num?)?.toInt(),
     );
   }
@@ -497,6 +511,181 @@ class WsCallIceEvent extends WsServerEvent {
   }
 }
 
+class WsGroupCallParticipant {
+  const WsGroupCallParticipant({
+    required this.userId,
+    required this.username,
+    required this.displayName,
+    this.avatarUrl,
+  });
+
+  final String userId;
+  final String username;
+  final String displayName;
+  final String? avatarUrl;
+
+  factory WsGroupCallParticipant.fromJson(Map<String, dynamic> json) {
+    return WsGroupCallParticipant(
+      userId: json['userId'] as String,
+      username: (json['username'] as String?) ?? '',
+      displayName: (json['displayName'] as String?) ?? '',
+      avatarUrl: json['avatarUrl'] as String?,
+    );
+  }
+}
+
+class WsGroupCallRingEvent extends WsServerEvent {
+  const WsGroupCallRingEvent({
+    required this.callId,
+    required this.conversationId,
+    required this.groupTitle,
+    required this.mediaType,
+    required this.startedBy,
+    required this.participants,
+  });
+
+  final String callId;
+  final String conversationId;
+  final String groupTitle;
+  final String mediaType;
+  final WsCallCaller startedBy;
+  final List<WsGroupCallParticipant> participants;
+
+  factory WsGroupCallRingEvent.fromJson(Map<String, dynamic> json) {
+    final rawList = (json['participants'] as List<dynamic>?) ?? const <dynamic>[];
+    return WsGroupCallRingEvent(
+      callId: json['callId'] as String,
+      conversationId: json['conversationId'] as String,
+      groupTitle: (json['groupTitle'] as String?) ?? 'Group call',
+      mediaType: (json['mediaType'] as String?) ?? 'audio',
+      startedBy: WsCallCaller.fromJson(json['startedBy'] as Map<String, dynamic>),
+      participants: rawList
+          .whereType<Map<String, dynamic>>()
+          .map(WsGroupCallParticipant.fromJson)
+          .toList(growable: false),
+    );
+  }
+}
+
+class WsGroupCallParticipantsEvent extends WsServerEvent {
+  const WsGroupCallParticipantsEvent({
+    required this.callId,
+    required this.conversationId,
+    required this.mediaType,
+    required this.participants,
+  });
+
+  final String callId;
+  final String conversationId;
+  final String mediaType;
+  final List<WsGroupCallParticipant> participants;
+
+  factory WsGroupCallParticipantsEvent.fromJson(Map<String, dynamic> json) {
+    final rawList = (json['participants'] as List<dynamic>?) ?? const <dynamic>[];
+    return WsGroupCallParticipantsEvent(
+      callId: json['callId'] as String,
+      conversationId: json['conversationId'] as String,
+      mediaType: (json['mediaType'] as String?) ?? 'audio',
+      participants: rawList
+          .whereType<Map<String, dynamic>>()
+          .map(WsGroupCallParticipant.fromJson)
+          .toList(growable: false),
+    );
+  }
+}
+
+class WsGroupCallOfferEvent extends WsServerEvent {
+  const WsGroupCallOfferEvent({
+    required this.callId,
+    required this.fromUserId,
+    required this.sdp,
+    required this.sdpType,
+  });
+
+  final String callId;
+  final String fromUserId;
+  final String sdp;
+  final String sdpType;
+
+  factory WsGroupCallOfferEvent.fromJson(Map<String, dynamic> json) {
+    return WsGroupCallOfferEvent(
+      callId: json['callId'] as String,
+      fromUserId: (json['fromUserId'] as String?) ?? '',
+      sdp: json['sdp'] as String,
+      sdpType: (json['sdpType'] as String?) ?? 'offer',
+    );
+  }
+}
+
+class WsGroupCallAnswerEvent extends WsServerEvent {
+  const WsGroupCallAnswerEvent({
+    required this.callId,
+    required this.fromUserId,
+    required this.sdp,
+    required this.sdpType,
+  });
+
+  final String callId;
+  final String fromUserId;
+  final String sdp;
+  final String sdpType;
+
+  factory WsGroupCallAnswerEvent.fromJson(Map<String, dynamic> json) {
+    return WsGroupCallAnswerEvent(
+      callId: json['callId'] as String,
+      fromUserId: (json['fromUserId'] as String?) ?? '',
+      sdp: json['sdp'] as String,
+      sdpType: (json['sdpType'] as String?) ?? 'answer',
+    );
+  }
+}
+
+class WsGroupCallIceEvent extends WsServerEvent {
+  const WsGroupCallIceEvent({
+    required this.callId,
+    required this.fromUserId,
+    required this.candidate,
+    this.sdpMid,
+    this.sdpMLineIndex,
+  });
+
+  final String callId;
+  final String fromUserId;
+  final String candidate;
+  final String? sdpMid;
+  final int? sdpMLineIndex;
+
+  factory WsGroupCallIceEvent.fromJson(Map<String, dynamic> json) {
+    return WsGroupCallIceEvent(
+      callId: json['callId'] as String,
+      fromUserId: (json['fromUserId'] as String?) ?? '',
+      candidate: json['candidate'] as String,
+      sdpMid: json['sdpMid'] as String?,
+      sdpMLineIndex: (json['sdpMLineIndex'] as num?)?.toInt(),
+    );
+  }
+}
+
+class WsGroupCallEndedEvent extends WsServerEvent {
+  const WsGroupCallEndedEvent({
+    required this.callId,
+    required this.conversationId,
+    required this.reason,
+  });
+
+  final String callId;
+  final String conversationId;
+  final String reason;
+
+  factory WsGroupCallEndedEvent.fromJson(Map<String, dynamic> json) {
+    return WsGroupCallEndedEvent(
+      callId: json['callId'] as String,
+      conversationId: json['conversationId'] as String,
+      reason: (json['reason'] as String?) ?? 'ended',
+    );
+  }
+}
+
 /// Real-time WebSocket client with 25s heartbeat and exponential backoff.
 class WsClient {
   WsClient({
@@ -565,7 +754,10 @@ class WsClient {
 
     try {
       final uri = Uri.parse(_wsUrl).replace(
-        queryParameters: <String, String>{'token': token},
+        queryParameters: <String, String>{
+          'token': token,
+          'mode': 'foreground',
+        },
       );
       final channel = WebSocketChannel.connect(uri);
       _channel = channel;
@@ -821,6 +1013,78 @@ class WsClient {
     return _sendJson(<String, dynamic>{
       'type': 'call.ice',
       'callId': callId,
+      'candidate': candidate,
+      'sdpMid': ?sdpMid,
+      'sdpMLineIndex': ?sdpMLineIndex,
+    });
+  }
+
+  bool sendGroupCallStart({
+    required String conversationId,
+    required String mediaType,
+  }) {
+    return _sendJson(<String, dynamic>{
+      'type': 'group_call.start',
+      'conversationId': conversationId,
+      'mediaType': mediaType,
+    });
+  }
+
+  bool sendGroupCallJoin({required String callId}) {
+    return _sendJson(<String, dynamic>{
+      'type': 'group_call.join',
+      'callId': callId,
+    });
+  }
+
+  bool sendGroupCallLeave({required String callId}) {
+    return _sendJson(<String, dynamic>{
+      'type': 'group_call.leave',
+      'callId': callId,
+    });
+  }
+
+  bool sendGroupCallOffer({
+    required String callId,
+    required String targetUserId,
+    required String sdp,
+    String sdpType = 'offer',
+  }) {
+    return _sendJson(<String, dynamic>{
+      'type': 'group_call.offer',
+      'callId': callId,
+      'targetUserId': targetUserId,
+      'sdp': sdp,
+      'sdpType': sdpType,
+    });
+  }
+
+  bool sendGroupCallAnswer({
+    required String callId,
+    required String targetUserId,
+    required String sdp,
+    String sdpType = 'answer',
+  }) {
+    return _sendJson(<String, dynamic>{
+      'type': 'group_call.answer',
+      'callId': callId,
+      'targetUserId': targetUserId,
+      'sdp': sdp,
+      'sdpType': sdpType,
+    });
+  }
+
+  bool sendGroupCallIce({
+    required String callId,
+    required String targetUserId,
+    required String candidate,
+    String? sdpMid,
+    int? sdpMLineIndex,
+  }) {
+    return _sendJson(<String, dynamic>{
+      'type': 'group_call.ice',
+      'callId': callId,
+      'targetUserId': targetUserId,
       'candidate': candidate,
       'sdpMid': ?sdpMid,
       'sdpMLineIndex': ?sdpMLineIndex,

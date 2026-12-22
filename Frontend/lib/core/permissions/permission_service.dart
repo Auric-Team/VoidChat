@@ -44,6 +44,17 @@ abstract final class VoidPermissionService {
     );
   }
 
+  static Future<bool> ensureLocation(BuildContext context) async {
+    return _ensureSingle(
+      context,
+      permission: Permission.locationWhenInUse,
+      title: 'Location access needed',
+      description:
+          'Allow location access to share your current coordinates inside an encrypted chat message.',
+      icon: Icons.location_on_outlined,
+    );
+  }
+
   static Future<bool> ensureGallery(BuildContext context) async {
     final photosStatus = await Permission.photos.status;
     if (_isUsable(photosStatus)) return true;

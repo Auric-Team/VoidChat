@@ -16,6 +16,7 @@ import '../../core/media/media_compressor.dart';
 import '../../core/network/api_client.dart';
 import '../../core/network/ws_client.dart';
 import 'chat_models.dart';
+import 'widgets/rich_message_bubbles.dart';
 
 const _uuid = Uuid();
 
@@ -357,7 +358,11 @@ class ChatRepository {
       String? mediaKey = deletedAt != null ? null : existing?.mediaKey;
       String? mediaNonce = deletedAt != null ? null : existing?.mediaNonce;
       if (deletedAt == null &&
-          (kind == 'media' || kind == 'voice' || kind == 'snap') &&
+          (kind == 'media' ||
+              kind == 'voice' ||
+              kind == 'snap' ||
+              kind == 'file' ||
+              kind == 'video') &&
           (mediaKey == null || mediaNonce == null)) {
         final meta = EncryptedMediaPayloadMeta.tryParse(plaintext);
         if (meta != null) {
@@ -744,34 +749,64 @@ class ChatRepository {
 
         try {
           String? mediaId = msg.mediaId;
-          if ((msg.kind == 'media' || msg.kind == 'voice') && mediaId == null) {
+          final needsBlobUpload = (msg.kind == 'media' ||
+                  msg.kind == 'voice' ||
+                  msg.kind == 'file' ||
+                  msg.kind == 'video') &&
+              mediaId == null;
+          if (needsBlobUpload) {
             final localPath = msg.mediaLocalPath;
             if (localPath == null || !File(localPath).existsSync()) continue;
             final rawBytes = await File(localPath).readAsBytes();
             final encryptedBlob = await e2ee.encryptMediaBlob(rawBytes);
-            final meta = EncryptedMediaPayloadMeta.tryParse(plaintext);
-            final ext = _extensionForMime(meta?.mimeType, msg.kind);
+
+            final richMeta = RichPayloadMeta.tryParse(plaintext);
+            final mediaMeta = EncryptedMediaPayloadMeta.tryParse(plaintext);
+            final fallbackMime = switch (msg.kind) {
+              'voice' => 'audio/ogg',
+              'video' => 'video/mp4',
+              'file' => 'application/octet-stream',
+              _ => 'image/webp',
+            };
+            final resolvedMime =
+                richMeta?.mimeType ?? mediaMeta?.mimeType ?? fallbackMime;
+            final ext = _extensionForMime(resolvedMime, msg.kind);
+            final uploadName = richMeta?.fileName != null
+                ? '${richMeta!.fileName}.enc'
+                : '${msg.kind}_${msg.createdAt}.$ext.enc';
+
             final uploadRes = await api.uploadMediaBytes(
               bytes: encryptedBlob.ciphertextBytes,
-              filename: '${msg.kind}_${msg.createdAt}.$ext.enc',
+              filename: uploadName,
               mimeType: 'application/octet-stream',
               isEncrypted: true,
-              width: meta?.width,
-              height: meta?.height,
-              durationMs: meta?.durationMs,
+              width: richMeta?.width ?? mediaMeta?.width,
+              height: richMeta?.height ?? mediaMeta?.height,
+              durationMs: richMeta?.durationMs ?? mediaMeta?.durationMs,
             );
             mediaId = (uploadRes['media'] as Map<String, dynamic>)['id'] as String;
 
-            final refreshedMeta = EncryptedMediaPayloadMeta(
-              mediaKey: encryptedBlob.keyBase64,
-              mediaNonce: encryptedBlob.nonceBase64,
-              mimeType: meta?.mimeType ??
-                  (msg.kind == 'voice' ? 'audio/ogg' : 'image/webp'),
-              caption: meta?.caption,
-              width: meta?.width,
-              height: meta?.height,
-              durationMs: meta?.durationMs,
-            ).toJsonString();
+            final refreshedMeta = (msg.kind == 'file' || msg.kind == 'video')
+                ? RichPayloadMeta(
+                    mediaKey: encryptedBlob.keyBase64,
+                    mediaNonce: encryptedBlob.nonceBase64,
+                    mimeType: resolvedMime,
+                    caption: richMeta?.caption ?? mediaMeta?.caption,
+                    fileName: richMeta?.fileName,
+                    sizeBytes: richMeta?.sizeBytes ?? rawBytes.length,
+                    durationMs: richMeta?.durationMs ?? mediaMeta?.durationMs,
+                    width: richMeta?.width ?? mediaMeta?.width,
+                    height: richMeta?.height ?? mediaMeta?.height,
+                  ).toJsonString()
+                : EncryptedMediaPayloadMeta(
+                    mediaKey: encryptedBlob.keyBase64,
+                    mediaNonce: encryptedBlob.nonceBase64,
+                    mimeType: resolvedMime,
+                    caption: mediaMeta?.caption,
+                    width: mediaMeta?.width,
+                    height: mediaMeta?.height,
+                    durationMs: mediaMeta?.durationMs,
+                  ).toJsonString();
 
             await _deliverQueuedMessage(
               tempId: tempId,
@@ -814,7 +849,219 @@ class ChatRepository {
     }
   }
 
-  /// Downloads, decrypts, and caches an encrypted media/voice blob locally.
+  /// Encrypts and sends any document/archive/audio/file up to 100 MB.
+  Future<void> sendFileMessage({
+    required String conversationId,
+    required String filePath,
+    required String fileName,
+    String? replyToId,
+  }) async {
+    final selfId = getSelfUserId();
+    if (selfId == null) return;
+
+    final file = File(filePath);
+    if (!await file.exists()) throw StateError('Selected file not found.');
+    final rawBytes = await file.readAsBytes();
+    if (rawBytes.isEmpty) throw StateError('Selected file is empty.');
+    if (rawBytes.length > 100 * 1024 * 1024) {
+      throw StateError('File exceeds 100 MB limit.');
+    }
+
+    final ext = p.extension(fileName).replaceFirst('.', '').toLowerCase();
+    final tempId = _uuid.v4();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final encryptedBlob = await e2ee.encryptMediaBlob(rawBytes);
+
+    final localPath = await _persistDecryptedMediaFile(
+      mediaId: 'pending_$tempId',
+      bytes: rawBytes,
+      extension: ext.isEmpty ? 'bin' : ext,
+    );
+
+    final metaJson = RichPayloadMeta(
+      mediaKey: encryptedBlob.keyBase64,
+      mediaNonce: encryptedBlob.nonceBase64,
+      mimeType: 'application/octet-stream',
+      fileName: fileName,
+      sizeBytes: rawBytes.length,
+    ).toJsonString();
+
+    await _queueLocalPendingMessage(
+      tempId: tempId,
+      conversationId: conversationId,
+      selfId: selfId,
+      kind: 'file',
+      localPlaintext: metaJson,
+      mediaLocalPath: localPath,
+      mediaKey: encryptedBlob.keyBase64,
+      mediaNonce: encryptedBlob.nonceBase64,
+      replyToId: replyToId,
+      createdAt: now,
+    );
+
+    try {
+      final uploadRes = await api.uploadMediaBytes(
+        bytes: encryptedBlob.ciphertextBytes,
+        filename: '$fileName.enc',
+        mimeType: 'application/octet-stream',
+        isEncrypted: true,
+      );
+      final mediaId = (uploadRes['media'] as Map<String, dynamic>)['id'] as String;
+      await _deliverQueuedMessage(
+        tempId: tempId,
+        conversationId: conversationId,
+        kind: 'file',
+        encryptedBody: metaJson,
+        localPlaintext: metaJson,
+        mediaId: mediaId,
+        mediaLocalPath: localPath,
+        mediaKey: encryptedBlob.keyBase64,
+        mediaNonce: encryptedBlob.nonceBase64,
+        replyToId: replyToId,
+        createdAt: now,
+      );
+    } catch (err) {
+      if (!_isOfflineError(err)) {
+        await db.updateMessageStatus(messageId: 'temp:$tempId', status: 'failed');
+        rethrow;
+      }
+    }
+  }
+
+  /// Encrypts and sends a video message (`kind: 'video'`).
+  Future<void> sendVideoMessage({
+    required String conversationId,
+    required String videoFilePath,
+    String? fileName,
+    int? durationMs,
+    String? replyToId,
+  }) async {
+    final selfId = getSelfUserId();
+    if (selfId == null) return;
+
+    final file = File(videoFilePath);
+    if (!await file.exists()) throw StateError('Video file not found.');
+    final rawBytes = await file.readAsBytes();
+    if (rawBytes.isEmpty) throw StateError('Video file is empty.');
+    if (rawBytes.length > 100 * 1024 * 1024) {
+      throw StateError('Video exceeds 100 MB limit.');
+    }
+
+    final resolvedName = fileName ?? p.basename(videoFilePath);
+    final ext = p.extension(resolvedName).replaceFirst('.', '').toLowerCase();
+    final tempId = _uuid.v4();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final encryptedBlob = await e2ee.encryptMediaBlob(rawBytes);
+
+    final localPath = await _persistDecryptedMediaFile(
+      mediaId: 'pending_$tempId',
+      bytes: rawBytes,
+      extension: ext.isEmpty ? 'mp4' : ext,
+    );
+
+    final metaJson = RichPayloadMeta(
+      mediaKey: encryptedBlob.keyBase64,
+      mediaNonce: encryptedBlob.nonceBase64,
+      mimeType: ext == 'mov'
+          ? 'video/quicktime'
+          : (ext == 'webm' ? 'video/webm' : 'video/mp4'),
+      fileName: resolvedName,
+      sizeBytes: rawBytes.length,
+      durationMs: durationMs,
+    ).toJsonString();
+
+    await _queueLocalPendingMessage(
+      tempId: tempId,
+      conversationId: conversationId,
+      selfId: selfId,
+      kind: 'video',
+      localPlaintext: metaJson,
+      mediaLocalPath: localPath,
+      mediaKey: encryptedBlob.keyBase64,
+      mediaNonce: encryptedBlob.nonceBase64,
+      replyToId: replyToId,
+      createdAt: now,
+    );
+
+    try {
+      final uploadRes = await api.uploadMediaBytes(
+        bytes: encryptedBlob.ciphertextBytes,
+        filename: 'vid_$now.${ext.isEmpty ? 'mp4' : ext}.enc',
+        mimeType: 'application/octet-stream',
+        isEncrypted: true,
+        durationMs: durationMs,
+      );
+      final mediaId = (uploadRes['media'] as Map<String, dynamic>)['id'] as String;
+      await _deliverQueuedMessage(
+        tempId: tempId,
+        conversationId: conversationId,
+        kind: 'video',
+        encryptedBody: metaJson,
+        localPlaintext: metaJson,
+        mediaId: mediaId,
+        mediaLocalPath: localPath,
+        mediaKey: encryptedBlob.keyBase64,
+        mediaNonce: encryptedBlob.nonceBase64,
+        replyToId: replyToId,
+        createdAt: now,
+      );
+    } catch (err) {
+      if (!_isOfflineError(err)) {
+        await db.updateMessageStatus(messageId: 'temp:$tempId', status: 'failed');
+        rethrow;
+      }
+    }
+  }
+
+  /// Sends an E2EE GPS location message (`kind: 'location'`).
+  Future<void> sendLocationMessage({
+    required String conversationId,
+    required double lat,
+    required double lng,
+    String? label,
+    String? replyToId,
+  }) async {
+    final json = RichPayloadMeta(
+      lat: lat,
+      lng: lng,
+      label: label ?? 'Current location',
+    ).toJsonString();
+    await _sendEncryptedMessage(
+      conversationId: conversationId,
+      kind: 'location',
+      encryptedBody: json,
+      localPlaintext: json,
+      replyToId: replyToId,
+    );
+  }
+
+  /// Sends an E2EE GIF message (`kind: 'gif'`).
+  Future<void> sendGifMessage({
+    required String conversationId,
+    required String gifUrl,
+    required String previewUrl,
+    String? title,
+    int? width,
+    int? height,
+    String? replyToId,
+  }) async {
+    final json = RichPayloadMeta(
+      gifUrl: gifUrl,
+      gifPreviewUrl: previewUrl,
+      gifTitle: title,
+      width: width,
+      height: height,
+    ).toJsonString();
+    await _sendEncryptedMessage(
+      conversationId: conversationId,
+      kind: 'gif',
+      encryptedBody: json,
+      localPlaintext: json,
+      replyToId: replyToId,
+    );
+  }
+
+  /// Downloads, decrypts, and caches an encrypted media/voice/file/video blob locally.
   Future<String> ensureLocalDecryptedMedia(LocalMessage message) async {
     if (message.mediaLocalPath != null) {
       final f = File(message.mediaLocalPath!);
@@ -827,8 +1074,9 @@ class ChatRepository {
     }
 
     final meta = EncryptedMediaPayloadMeta.tryParse(message.plaintext);
-    final keyB64 = message.mediaKey ?? meta?.mediaKey;
-    final nonceB64 = message.mediaNonce ?? meta?.mediaNonce;
+    final rich = RichPayloadMeta.tryParse(message.plaintext);
+    final keyB64 = message.mediaKey ?? meta?.mediaKey ?? rich?.mediaKey;
+    final nonceB64 = message.mediaNonce ?? meta?.mediaNonce ?? rich?.mediaNonce;
     if (keyB64 == null || nonceB64 == null) {
       throw StateError('Missing media decryption key.');
     }
@@ -840,7 +1088,12 @@ class ChatRepository {
       nonceBase64: nonceB64,
     );
 
-    final ext = _extensionForMime(meta?.mimeType, message.kind);
+    final fileExt = rich?.fileName != null
+        ? p.extension(rich!.fileName!).replaceFirst('.', '').toLowerCase()
+        : '';
+    final ext = fileExt.isNotEmpty
+        ? fileExt
+        : _extensionForMime(meta?.mimeType ?? rich?.mimeType, message.kind);
     final localPath = await _persistDecryptedMediaFile(
       mediaId: mediaId,
       bytes: clearBytes,
@@ -1067,10 +1320,10 @@ class ChatRepository {
         if (userId == selfId) return;
         onTyping(conversationId, userId, isTyping);
 
-      case WsPresenceEvent(:final userId, :final online, :final lastSeenAt):
+      case WsPresenceEvent(:final userId, :final isActive, :final lastSeenAt):
         await db.setUserPresence(
           userId: userId,
-          isOnline: online,
+          isOnline: isActive,
           lastSeenAt: lastSeenAt,
         );
 
@@ -1105,6 +1358,15 @@ class ChatRepository {
       case WsCallAnswerEvent():
       case WsCallIceEvent():
         // Handled by CallController.
+        break;
+
+      case WsGroupCallRingEvent():
+      case WsGroupCallParticipantsEvent():
+      case WsGroupCallOfferEvent():
+      case WsGroupCallAnswerEvent():
+      case WsGroupCallIceEvent():
+      case WsGroupCallEndedEvent():
+        // Handled by GroupCallController.
         break;
 
       case WsErrorEvent(:final ref):
@@ -1503,13 +1765,20 @@ class ChatRepository {
       'image/webp' => 'webp',
       'image/jpeg' => 'jpg',
       'image/png' => 'png',
+      'image/gif' => 'gif',
       'audio/webm' => 'webm',
       'audio/ogg' => 'ogg',
       'audio/mp4' || 'audio/m4a' || 'audio/x-m4a' => 'm4a',
       'audio/aac' => 'aac',
       'audio/mpeg' => 'mp3',
       'video/mp4' => 'mp4',
-      _ => kind == 'voice' ? 'ogg' : 'bin',
+      'video/quicktime' => 'mov',
+      'video/webm' => 'webm',
+      'video/x-matroska' => 'mkv',
+      'application/pdf' => 'pdf',
+      'application/zip' || 'application/x-zip-compressed' => 'zip',
+      'text/plain' => 'txt',
+      _ => kind == 'voice' ? 'ogg' : (kind == 'video' ? 'mp4' : 'bin'),
     };
   }
 }

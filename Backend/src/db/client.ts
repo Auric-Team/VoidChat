@@ -108,7 +108,7 @@ CREATE TABLE IF NOT EXISTS messages (
   conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
   sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   client_temp_id TEXT,
-  kind TEXT NOT NULL CHECK (kind IN ('text', 'media', 'voice', 'snap', 'system')),
+  kind TEXT NOT NULL CHECK (kind IN ('text', 'media', 'voice', 'snap', 'system', 'file', 'video', 'location', 'gif')),
   ciphertext TEXT NOT NULL,
   nonce TEXT NOT NULL,
   ephemeral_pub_key TEXT,
@@ -218,6 +218,14 @@ CREATE TABLE IF NOT EXISTS post_saves (
   PRIMARY KEY (post_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS post_saves_user_idx ON post_saves (user_id);
+
+CREATE TABLE IF NOT EXISTS user_filters (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  filter_id TEXT NOT NULL,
+  installed_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, filter_id)
+);
+CREATE INDEX IF NOT EXISTS user_filters_user_idx ON user_filters (user_id);
 `;
 
 ensureParentDir(env.DB_PATH);
@@ -250,11 +258,60 @@ function ensureUsersPhase3Columns(targetSqlite: Database): void {
   }
 }
 
+function ensureMessagesKindConstraint(targetSqlite: Database): void {
+  const row = targetSqlite
+    .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages'")
+    .get() as { sql?: string } | null;
+  if (!row?.sql || row.sql.includes("'location'")) return;
+
+  targetSqlite.exec("PRAGMA foreign_keys = OFF;");
+  try {
+    targetSqlite.transaction(() => {
+      targetSqlite.exec(`
+        CREATE TABLE messages_phase5_new (
+          id TEXT PRIMARY KEY NOT NULL,
+          conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+          sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          client_temp_id TEXT,
+          kind TEXT NOT NULL CHECK (kind IN ('text', 'media', 'voice', 'snap', 'system', 'file', 'video', 'location', 'gif')),
+          ciphertext TEXT NOT NULL,
+          nonce TEXT NOT NULL,
+          ephemeral_pub_key TEXT,
+          media_id TEXT REFERENCES media_objects(id) ON DELETE SET NULL,
+          reply_to_id TEXT,
+          edited_at INTEGER,
+          deleted_at INTEGER,
+          expires_at INTEGER,
+          created_at INTEGER NOT NULL
+        );
+        INSERT INTO messages_phase5_new (
+          id, conversation_id, sender_id, client_temp_id, kind, ciphertext, nonce,
+          ephemeral_pub_key, media_id, reply_to_id, edited_at, deleted_at, expires_at, created_at
+        )
+        SELECT
+          id, conversation_id, sender_id, client_temp_id, kind, ciphertext, nonce,
+          ephemeral_pub_key, media_id, reply_to_id, edited_at, deleted_at, expires_at, created_at
+        FROM messages;
+        DROP TABLE messages;
+        ALTER TABLE messages_phase5_new RENAME TO messages;
+        CREATE INDEX IF NOT EXISTS messages_conv_id_idx ON messages (conversation_id, id);
+        CREATE INDEX IF NOT EXISTS messages_conv_created_idx ON messages (conversation_id, created_at);
+        CREATE INDEX IF NOT EXISTS messages_expires_idx ON messages (expires_at);
+        CREATE INDEX IF NOT EXISTS messages_sender_idx ON messages (sender_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS messages_client_temp_idx ON messages (conversation_id, sender_id, client_temp_id);
+      `);
+    })();
+  } finally {
+    targetSqlite.exec("PRAGMA foreign_keys = ON;");
+  }
+}
+
 export function initDb(targetSqlite: Database = sqlite): void {
   applyPragmas(targetSqlite);
   targetSqlite.exec(INIT_SCHEMA_SQL);
   ensureMessagesPhase2Columns(targetSqlite);
   ensureUsersPhase3Columns(targetSqlite);
+  ensureMessagesKindConstraint(targetSqlite);
 }
 
 initDb(sqlite);

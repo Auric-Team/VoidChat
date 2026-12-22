@@ -10,11 +10,13 @@ import '../../app/providers.dart';
 import '../../app/theme/void_colors.dart';
 import '../../app/theme/void_components.dart';
 import '../../app/theme/void_typography.dart';
+import '../../core/calls/webrtc_call_service.dart';
 import '../../core/network/api_client.dart';
 import '../../core/permissions/permission_service.dart';
 import '../stories_feed/stories_feed_repository.dart';
 import 'chat_models.dart';
 import 'chat_repository.dart';
+import 'widgets/void_active_badge.dart';
 
 @immutable
 class GroupMemberInfo {
@@ -50,6 +52,28 @@ class GroupMemberInfo {
 }
 
 @immutable
+class GroupActiveCallInfo {
+  const GroupActiveCallInfo({
+    required this.callId,
+    required this.mediaType,
+    required this.participantCount,
+  });
+
+  final String callId;
+  final CallMediaType mediaType;
+  final int participantCount;
+
+  factory GroupActiveCallInfo.fromJson(Map<String, dynamic> json) {
+    final rawMedia = (json['mediaType'] as String?) ?? 'audio';
+    return GroupActiveCallInfo(
+      callId: json['callId'] as String,
+      mediaType: rawMedia == 'video' ? CallMediaType.video : CallMediaType.audio,
+      participantCount: (json['participantCount'] as num?)?.toInt() ?? 1,
+    );
+  }
+}
+
+@immutable
 class GroupDetailsData {
   const GroupDetailsData({
     required this.id,
@@ -57,6 +81,7 @@ class GroupDetailsData {
     required this.myRole,
     required this.members,
     this.avatarUrl,
+    this.activeCall,
   });
 
   final String id;
@@ -64,12 +89,14 @@ class GroupDetailsData {
   final String? avatarUrl;
   final String myRole; // 'owner' | 'admin' | 'member'
   final List<GroupMemberInfo> members;
+  final GroupActiveCallInfo? activeCall;
 
   bool get canManage => myRole == 'owner' || myRole == 'admin';
 
   factory GroupDetailsData.fromJson(Map<String, dynamic> json) {
     final conv = json['conversation'] as Map<String, dynamic>;
     final rawMembers = json['members'] as List<dynamic>? ?? const <dynamic>[];
+    final rawActiveCall = json['activeCall'];
     return GroupDetailsData(
       id: conv['id'] as String,
       title: (conv['title'] as String?) ?? 'Group',
@@ -79,6 +106,9 @@ class GroupDetailsData {
           .whereType<Map<String, dynamic>>()
           .map(GroupMemberInfo.fromJson)
           .toList(growable: false),
+      activeCall: rawActiveCall is Map<String, dynamic>
+          ? GroupActiveCallInfo.fromJson(rawActiveCall)
+          : null,
     );
   }
 }
@@ -740,21 +770,191 @@ class _GroupInfoScreenState extends ConsumerState<GroupInfoScreen> {
                                 color: c.inkSecondary,
                               ),
                             ),
-                            if (_details!.canManage) ...[
-                              const SizedBox(height: VoidSpacing.lg),
-                              VoidButton(
-                                label: 'Add members',
-                                variant: VoidButtonVariant.secondary,
-                                icon: Icons.person_add_alt_1_outlined,
-                                compact: true,
-                                expanded: false,
-                                onPressed: _busy
-                                    ? null
-                                    : () => unawaited(
-                                          _openAddMembersSheet(_details!),
+                            const SizedBox(height: VoidSpacing.lg),
+                            Builder(
+                              builder: (context) {
+                                final groupCallState =
+                                    ref.watch(groupCallControllerProvider);
+                                final liveBanner = groupCallState
+                                        .activeCallsByConversation[
+                                    widget.conversationId];
+                                final detailsCall = _details!.activeCall;
+                                final activeCallId =
+                                    liveBanner?.callId ?? detailsCall?.callId;
+                                final activeMedia = liveBanner?.mediaType ??
+                                    detailsCall?.mediaType ??
+                                    CallMediaType.audio;
+                                final activeCount =
+                                    liveBanner?.participantCount ??
+                                        detailsCall?.participantCount ??
+                                        0;
+
+                                return Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (activeCallId != null &&
+                                        !groupCallState.isActive) ...[
+                                      Container(
+                                        margin: const EdgeInsets.only(
+                                          bottom: VoidSpacing.md,
                                         ),
-                              ),
-                            ],
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: VoidSpacing.md,
+                                          vertical: VoidSpacing.sm,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: c.surface1,
+                                          borderRadius: VoidRadii.mdAll,
+                                          border: Border.all(
+                                            color: c.borderStrong,
+                                          ),
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            const VoidActiveBadge(size: 11),
+                                            const SizedBox(
+                                              width: VoidSpacing.sm,
+                                            ),
+                                            Expanded(
+                                              child: Text(
+                                                '${activeMedia == CallMediaType.video ? 'Video' : 'Voice'} call active · $activeCount joined',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: VoidTypography.micro
+                                                    .copyWith(
+                                                  color: c.inkPrimary,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(
+                                              width: VoidSpacing.sm,
+                                            ),
+                                            VoidButton(
+                                              label: 'Join',
+                                              compact: true,
+                                              expanded: false,
+                                              onPressed: () async {
+                                                final bool ok;
+                                                if (activeMedia ==
+                                                    CallMediaType.video) {
+                                                  ok = await VoidPermissionService
+                                                      .ensureCameraAndMic(
+                                                    context,
+                                                  );
+                                                } else {
+                                                  ok = await VoidPermissionService
+                                                      .ensureMicrophone(
+                                                    context,
+                                                  );
+                                                }
+                                                if (!ok || !mounted) return;
+                                                await ref
+                                                    .read(
+                                                      groupCallControllerProvider
+                                                          .notifier,
+                                                    )
+                                                    .joinGroupCall(
+                                                      callId: activeCallId,
+                                                      conversationId: widget
+                                                          .conversationId,
+                                                      groupTitle:
+                                                          _details!.title,
+                                                      mediaType: activeMedia,
+                                                    );
+                                              },
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                    Wrap(
+                                      spacing: VoidSpacing.sm,
+                                      runSpacing: VoidSpacing.sm,
+                                      alignment: WrapAlignment.center,
+                                      children: [
+                                        VoidButton(
+                                          label: 'Voice',
+                                          variant: VoidButtonVariant.secondary,
+                                          icon: Icons.call_outlined,
+                                          compact: true,
+                                          expanded: false,
+                                          onPressed: _busy
+                                              ? null
+                                              : () async {
+                                                  final ok =
+                                                      await VoidPermissionService
+                                                          .ensureMicrophone(
+                                                    context,
+                                                  );
+                                                  if (!ok || !mounted) return;
+                                                  await ref
+                                                      .read(
+                                                        groupCallControllerProvider
+                                                            .notifier,
+                                                      )
+                                                      .startGroupCall(
+                                                        conversationId: widget
+                                                            .conversationId,
+                                                        groupTitle:
+                                                            _details!.title,
+                                                        mediaType:
+                                                            CallMediaType.audio,
+                                                      );
+                                                },
+                                        ),
+                                        VoidButton(
+                                          label: 'Video',
+                                          variant: VoidButtonVariant.secondary,
+                                          icon: Icons.videocam_outlined,
+                                          compact: true,
+                                          expanded: false,
+                                          onPressed: _busy
+                                              ? null
+                                              : () async {
+                                                  final ok =
+                                                      await VoidPermissionService
+                                                          .ensureCameraAndMic(
+                                                    context,
+                                                  );
+                                                  if (!ok || !mounted) return;
+                                                  await ref
+                                                      .read(
+                                                        groupCallControllerProvider
+                                                            .notifier,
+                                                      )
+                                                      .startGroupCall(
+                                                        conversationId: widget
+                                                            .conversationId,
+                                                        groupTitle:
+                                                            _details!.title,
+                                                        mediaType:
+                                                            CallMediaType.video,
+                                                      );
+                                                },
+                                        ),
+                                        if (_details!.canManage)
+                                          VoidButton(
+                                            label: 'Add members',
+                                            variant:
+                                                VoidButtonVariant.secondary,
+                                            icon: Icons.person_add_alt_1_outlined,
+                                            compact: true,
+                                            expanded: false,
+                                            onPressed: _busy
+                                                ? null
+                                                : () => unawaited(
+                                                      _openAddMembersSheet(
+                                                        _details!,
+                                                      ),
+                                                    ),
+                                          ),
+                                      ],
+                                    ),
+                                  ],
+                                );
+                              },
+                            ),
                           ],
                         ),
                       ),
@@ -846,13 +1046,13 @@ class _MemberRow extends StatelessWidget {
         ),
         child: Row(
           children: [
-            VoidAvatar(
+            VoidAvatarWithPresence(
               displayName: member.displayName,
               imageUrl: member.avatarUrl,
               httpHeaders: httpHeaders,
               size: 42,
-              isOnline: member.online,
-              showOnlineIndicator: true,
+              isActive: member.online,
+              showPresence: true,
             ),
             const SizedBox(width: VoidSpacing.md),
             Expanded(

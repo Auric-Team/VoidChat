@@ -1,8 +1,11 @@
 import type { ServerWebSocket } from "bun";
 
+export type WsConnectionMode = "foreground" | "background";
+
 export interface WsData {
   userId: string;
   deviceId: string;
+  mode: WsConnectionMode;
   connectedAt: number;
   lastPongAt: number;
   subscriptions: Set<string>;
@@ -12,6 +15,7 @@ export interface WsHeartbeatOptions {
   intervalMs?: number;
   staleTimeoutMs?: number;
   onUserOffline?: (userId: string) => void;
+  onUserDisconnected?: (userId: string) => void;
 }
 
 export class WsHub {
@@ -19,49 +23,68 @@ export class WsHub {
   private readonly presenceSubscribers = new Map<string, Set<string>>();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
+  private countForegroundSockets(sockets: Set<ServerWebSocket<WsData>> | undefined): number {
+    if (!sockets) return 0;
+    let count = 0;
+    for (const ws of sockets) {
+      if (ws.data.mode !== "background") {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   /**
-   * Registers an upgraded socket. Returns true when the user transitions offline -> online.
+   * Registers an upgraded socket.
+   * Returns true ONLY when a foreground socket transitions foreground count 0 -> 1.
    */
   register(ws: ServerWebSocket<WsData>): boolean {
     const { userId } = ws.data;
     const now = Date.now();
     ws.data.connectedAt = now;
     ws.data.lastPongAt = now;
+    if (!ws.data.mode) {
+      ws.data.mode = "foreground";
+    }
 
     let sockets = this.connections.get(userId);
-    const wasOffline = !sockets || sockets.size === 0;
+    const hadForeground = this.countForegroundSockets(sockets) > 0;
     if (!sockets) {
       sockets = new Set();
       this.connections.set(userId, sockets);
     }
     sockets.add(ws);
-    return wasOffline;
+    return ws.data.mode !== "background" && !hadForeground;
   }
 
   /**
-   * Unregisters a closed socket. Returns true when the user transitions online -> offline.
+   * Unregisters a closed socket.
+   * Returns true ONLY when a foreground socket transitions foreground count 1 -> 0.
    */
   unregister(ws: ServerWebSocket<WsData>): boolean {
     const { userId, subscriptions } = ws.data;
     const sockets = this.connections.get(userId);
     if (!sockets) return false;
 
+    const wasForeground = ws.data.mode !== "background";
+    const fgBefore = this.countForegroundSockets(sockets);
     sockets.delete(ws);
-    if (sockets.size > 0) {
-      return false;
-    }
 
-    this.connections.delete(userId);
-    for (const targetId of subscriptions) {
-      const subs = this.presenceSubscribers.get(targetId);
-      if (!subs) continue;
-      subs.delete(userId);
-      if (subs.size === 0) {
-        this.presenceSubscribers.delete(targetId);
+    if (sockets.size === 0) {
+      this.connections.delete(userId);
+      for (const targetId of subscriptions) {
+        const subs = this.presenceSubscribers.get(targetId);
+        if (!subs) continue;
+        subs.delete(userId);
+        if (subs.size === 0) {
+          this.presenceSubscribers.delete(targetId);
+        }
       }
     }
     subscriptions.clear();
-    return true;
+
+    const fgAfter = this.countForegroundSockets(this.connections.get(userId));
+    return wasForeground && fgBefore === 1 && fgAfter === 0;
   }
 
   /**
@@ -91,13 +114,29 @@ export class WsHub {
     ws.data.lastPongAt = Date.now();
   }
 
+  /**
+   * True ONLY when user has at least one active foreground socket.
+   */
   isOnline(userId: string): boolean {
+    return this.countForegroundSockets(this.connections.get(userId)) > 0;
+  }
+
+  /**
+   * True when user has any socket (foreground or background call-service).
+   */
+  hasAnyConnection(userId: string): boolean {
     const sockets = this.connections.get(userId);
     return sockets !== undefined && sockets.size > 0;
   }
 
   getOnlineUserIds(): string[] {
-    return Array.from(this.connections.keys());
+    const online: string[] = [];
+    for (const [userId, sockets] of this.connections) {
+      if (this.countForegroundSockets(sockets) > 0) {
+        online.push(userId);
+      }
+    }
+    return online;
   }
 
   getConnectionCount(userId?: string): number {
@@ -195,6 +234,7 @@ export class WsHub {
       for (const ws of staleSockets) {
         const userId = ws.data.userId;
         const wentOffline = this.unregister(ws);
+        const lostAllConnections = !this.hasAnyConnection(userId);
         try {
           ws.close(1001, "heartbeat timeout");
         } catch {
@@ -202,6 +242,9 @@ export class WsHub {
         }
         if (wentOffline && options.onUserOffline) {
           options.onUserOffline(userId);
+        }
+        if (lostAllConnections && options.onUserDisconnected) {
+          options.onUserDisconnected(userId);
         }
       }
     }, intervalMs);

@@ -1,7 +1,9 @@
+import 'dart:isolate';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter_image_compress/flutter_image_compress.dart';
+import 'package:image/image.dart' as img;
 
 /// Result of aggressive client-side image compression.
 class CompressedImageResult {
@@ -113,5 +115,47 @@ class MediaCompressor {
     } catch (_) {
       return (0, 0);
     }
+  }
+
+  /// Bakes a row-major 4x5 RGBA ColorFilter matrix (20 elements) into [imageBytes]
+  /// on a background isolate and encodes the result as JPEG.
+  static Future<Uint8List> applyColorMatrixToImage(
+    Uint8List imageBytes,
+    List<double> matrix20, {
+    int quality = 88,
+  }) {
+    if (matrix20.length != 20) {
+      return Future<Uint8List>.value(imageBytes);
+    }
+    final matrixCopy = List<double>.from(matrix20, growable: false);
+    return Isolate.run<Uint8List>(() {
+      final decoded = img.decodeImage(imageBytes);
+      if (decoded == null) return imageBytes;
+
+      final m0 = matrixCopy[0], m1 = matrixCopy[1], m2 = matrixCopy[2], m3 = matrixCopy[3], m4 = matrixCopy[4];
+      final m5 = matrixCopy[5], m6 = matrixCopy[6], m7 = matrixCopy[7], m8 = matrixCopy[8], m9 = matrixCopy[9];
+      final m10 = matrixCopy[10], m11 = matrixCopy[11], m12 = matrixCopy[12], m13 = matrixCopy[13], m14 = matrixCopy[14];
+      final m15 = matrixCopy[15], m16 = matrixCopy[16], m17 = matrixCopy[17], m18 = matrixCopy[18], m19 = matrixCopy[19];
+
+      for (final pixel in decoded) {
+        final r = pixel.r.toDouble();
+        final g = pixel.g.toDouble();
+        final b = pixel.b.toDouble();
+        final a = pixel.a.toDouble();
+
+        final nr = (m0 * r + m1 * g + m2 * b + m3 * a + m4).clamp(0.0, 255.0);
+        final ng = (m5 * r + m6 * g + m7 * b + m8 * a + m9).clamp(0.0, 255.0);
+        final nb = (m10 * r + m11 * g + m12 * b + m13 * a + m14).clamp(0.0, 255.0);
+        final na = (m15 * r + m16 * g + m17 * b + m18 * a + m19).clamp(0.0, 255.0);
+
+        pixel
+          ..r = nr
+          ..g = ng
+          ..b = nb
+          ..a = na;
+      }
+
+      return Uint8List.fromList(img.encodeJpg(decoded, quality: quality));
+    });
   }
 }

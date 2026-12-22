@@ -15,6 +15,7 @@ import { type AppVariables, authMiddleware } from "../../middleware/auth";
 import { type WsHub, wsHub } from "../../ws/hub";
 import { messageKindSchema } from "../../ws/protocol";
 import {
+  type ActiveCallInfo,
   ChatServiceError,
   addGroupMembers,
   deleteMessage,
@@ -92,7 +93,10 @@ const updateRoleSchema = z.object({
   role: z.enum(["admin", "member"]),
 });
 
-export function createChatRoutes(hub: WsHub = wsHub) {
+export function createChatRoutes(
+  hub: WsHub = wsHub,
+  getActiveGroupCall?: (conversationId: string) => ActiveCallInfo | null,
+) {
   const router = new Hono<{ Variables: AppVariables }>();
   router.use("*", authMiddleware);
 
@@ -589,7 +593,7 @@ export function createChatRoutes(hub: WsHub = wsHub) {
     const auth = c.get("auth");
     const conversationId = c.req.param("id");
     try {
-      const result = getConversationDetails(auth.userId, conversationId, hub);
+      const result = getConversationDetails(auth.userId, conversationId, hub, getActiveGroupCall);
       return c.json(result);
     } catch (err) {
       if (err instanceof ChatServiceError) {

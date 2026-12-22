@@ -171,6 +171,30 @@ class _VoidShellScaffold extends ConsumerWidget {
         ref.read(activeTabIndexProvider.notifier).setIndex(currentIdx);
       }
     });
+
+    const items = <({IconData icon, IconData activeIcon, String label})>[
+      (
+        icon: Icons.chat_bubble_outline_rounded,
+        activeIcon: Icons.chat_bubble_rounded,
+        label: 'Chats',
+      ),
+      (
+        icon: Icons.grid_view_outlined,
+        activeIcon: Icons.grid_view_rounded,
+        label: 'Feed',
+      ),
+      (
+        icon: Icons.camera_outlined,
+        activeIcon: Icons.camera_rounded,
+        label: 'Camera',
+      ),
+      (
+        icon: Icons.person_outline_rounded,
+        activeIcon: Icons.person_rounded,
+        label: 'Profile',
+      ),
+    ];
+
     return Scaffold(
       body: navigationShell,
       bottomNavigationBar: Container(
@@ -178,37 +202,63 @@ class _VoidShellScaffold extends ConsumerWidget {
           color: c.canvas,
           border: Border(top: BorderSide(color: c.border, width: 1)),
         ),
-        child: NavigationBar(
-          selectedIndex: currentIdx,
-          onDestinationSelected: (index) {
-            ref.read(activeTabIndexProvider.notifier).setIndex(index);
-            navigationShell.goBranch(
-              index,
-              initialLocation: index == currentIdx,
-            );
-          },
-          destinations: const [
-            NavigationDestination(
-              icon: Icon(Icons.chat_bubble_outline_rounded),
-              selectedIcon: Icon(Icons.chat_bubble_rounded),
-              label: 'Chats',
+        child: SafeArea(
+          top: false,
+          child: SizedBox(
+            height: 60,
+            child: Row(
+              children: List<Widget>.generate(items.length, (index) {
+                final item = items[index];
+                final selected = index == currentIdx;
+                return Expanded(
+                  child: InkWell(
+                    onTap: () {
+                      ref.read(activeTabIndexProvider.notifier).setIndex(index);
+                      navigationShell.goBranch(
+                        index,
+                        initialLocation: index == currentIdx,
+                      );
+                    },
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        AnimatedContainer(
+                          duration: const Duration(milliseconds: 160),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: selected ? c.surface2 : Colors.transparent,
+                            borderRadius: BorderRadius.circular(999),
+                            border: selected
+                                ? Border.all(color: c.borderStrong, width: 1)
+                                : null,
+                          ),
+                          child: Icon(
+                            selected ? item.activeIcon : item.icon,
+                            size: 20,
+                            color: selected ? c.inkPrimary : c.inkMuted,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          item.label,
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight:
+                                selected ? FontWeight.w600 : FontWeight.w500,
+                            letterSpacing: 0.1,
+                            color: selected ? c.inkPrimary : c.inkMuted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              }),
             ),
-            NavigationDestination(
-              icon: Icon(Icons.dynamic_feed_outlined),
-              selectedIcon: Icon(Icons.dynamic_feed_rounded),
-              label: 'Feed',
-            ),
-            NavigationDestination(
-              icon: Icon(Icons.camera_alt_outlined),
-              selectedIcon: Icon(Icons.camera_alt_rounded),
-              label: 'Camera',
-            ),
-            NavigationDestination(
-              icon: Icon(Icons.person_outline_rounded),
-              selectedIcon: Icon(Icons.person_rounded),
-              label: 'Profile',
-            ),
-          ],
+          ),
         ),
       ),
     );

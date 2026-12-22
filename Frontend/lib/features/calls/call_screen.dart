@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,7 +14,13 @@ import '../../core/calls/webrtc_call_service.dart';
 import '../../core/permissions/permission_service.dart';
 import '../chats/chat_models.dart';
 
-/// Full-screen OLED monochrome Ultra-HD Voice & Video Call overlay.
+/// Pure OLED architectural monochrome Ultra-HD 1:1 Voice & Video Call UI.
+///
+/// Features:
+/// - Proper lateral mirroring (`mirror: state.isFrontCamera` for local only;
+///   remote stream is always `mirror: false`).
+/// - Tap the floating PiP video tile to swap self & peer full-screen views.
+/// - Minimal 5-bar kinetic acoustic waveform replacing generic pulsing circles.
 class CallScreen extends ConsumerStatefulWidget {
   const CallScreen({super.key});
 
@@ -23,19 +30,26 @@ class CallScreen extends ConsumerStatefulWidget {
 
 class _CallScreenState extends ConsumerState<CallScreen>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _pulseController = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 2200),
-  )..repeat();
+  late final AnimationController _waveController;
 
   bool _chromeVisible = true;
+  bool _swapLocalRemote = false;
   Offset _pipOffset = const Offset(16, 16);
   Timer? _hideChromeTimer;
 
   @override
+  void initState() {
+    super.initState();
+    _waveController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1400),
+    )..repeat();
+  }
+
+  @override
   void dispose() {
     _hideChromeTimer?.cancel();
-    _pulseController.dispose();
+    _waveController.dispose();
     super.dispose();
   }
 
@@ -87,12 +101,12 @@ class _CallScreenState extends ConsumerState<CallScreen>
     final isIncoming = state.phase == CallPhase.incomingRinging;
     final statusLabel = switch (state.phase) {
       CallPhase.incomingRinging =>
-        state.isVideo ? 'INCOMING VIDEO CALL' : 'INCOMING VOICE CALL',
+        state.isVideo ? 'INCOMING VIDEO' : 'INCOMING VOICE',
       CallPhase.outgoingRinging =>
         state.calleeOnline ? 'RINGING' : 'CALLING',
       CallPhase.connecting => 'CONNECTING',
       CallPhase.connected => ChatTimeFormat.formatDuration(state.elapsed),
-      CallPhase.ended => (state.endReason ?? 'CALL ENDED').toUpperCase(),
+      CallPhase.ended => (state.endReason ?? 'ENDED').toUpperCase(),
       CallPhase.idle => '',
     };
 
@@ -106,82 +120,52 @@ class _CallScreenState extends ConsumerState<CallScreen>
           ),
           child: Column(
             children: [
-              Text(
-                statusLabel,
-                style: VoidTypography.micro.copyWith(
-                  color: const Color(0xFF9E9E9E),
-                  letterSpacing: 1.8,
-                  fontWeight: FontWeight.w600,
-                  fontFeatures: const <FontFeature>[
-                    FontFeature.tabularFigures(),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 5,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0E0E0E),
+                  borderRadius: VoidRadii.pillAll,
+                  border: Border.all(color: const Color(0xFF242424)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.lock_outline_rounded,
+                      size: 11,
+                      color: const Color(0xFF9E9E9E),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      state.phase == CallPhase.connected
+                          ? state.connectionRoute
+                          : 'E2EE · DTLS-SRTP',
+                      style: VoidTypography.micro.copyWith(
+                        color: const Color(0xFFC7C7C7),
+                        fontSize: 10,
+                        letterSpacing: 0.9,
+                      ),
+                    ),
                   ],
                 ),
               ),
-              const SizedBox(height: VoidSpacing.sm),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 4,
-                ),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF101010),
-                  borderRadius: VoidRadii.pillAll,
-                  border: Border.all(color: const Color(0xFF262626)),
-                ),
-                child: Text(
-                  state.phase == CallPhase.connected
-                      ? state.connectionRoute
-                      : 'E2EE · DTLS-SRTP',
-                  style: VoidTypography.micro.copyWith(
-                    color: const Color(0xFFC7C7C7),
-                    fontSize: 10,
-                    letterSpacing: 0.9,
-                  ),
-                ),
-              ),
               const Spacer(),
-              SizedBox(
-                width: 220,
-                height: 220,
-                child: AnimatedBuilder(
-                  animation: _pulseController,
-                  builder: (_, _) {
-                    final t = _pulseController.value;
-                    final pulseActive = state.phase != CallPhase.ended;
-                    return Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        if (pulseActive) ...[
-                          _AcousticRing(
-                            size: 136 + (t * 72),
-                            opacity: (1.0 - t) * 0.28,
-                          ),
-                          _AcousticRing(
-                            size: 136 + (((t + 0.5) % 1.0) * 72),
-                            opacity: (1.0 - ((t + 0.5) % 1.0)) * 0.22,
-                          ),
-                        ],
-                        Container(
-                          width: 126,
-                          height: 126,
-                          padding: const EdgeInsets.all(3),
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: const Color(0xFF333333),
-                              width: 1,
-                            ),
-                          ),
-                          child: VoidAvatar(
-                            displayName: peer.displayName,
-                            imageUrl: peer.avatarUrl,
-                            httpHeaders: authHeaders,
-                            size: 118,
-                          ),
-                        ),
-                      ],
-                    );
-                  },
+              Container(
+                width: 128,
+                height: 128,
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(color: const Color(0xFF2A2A2A), width: 1),
+                ),
+                child: VoidAvatar(
+                  displayName: peer.displayName,
+                  imageUrl: peer.avatarUrl,
+                  httpHeaders: authHeaders,
+                  size: 118,
                 ),
               ),
               const SizedBox(height: VoidSpacing.xl),
@@ -189,7 +173,8 @@ class _CallScreenState extends ConsumerState<CallScreen>
                 peer.displayName,
                 style: VoidTypography.display.copyWith(
                   color: const Color(0xFFF5F5F5),
-                  fontSize: 28,
+                  fontSize: 30,
+                  letterSpacing: -0.9,
                 ),
                 textAlign: TextAlign.center,
               ),
@@ -197,9 +182,31 @@ class _CallScreenState extends ConsumerState<CallScreen>
               Text(
                 '@${peer.username}',
                 style: VoidTypography.meta.copyWith(
-                  color: const Color(0xFF8E8E93),
+                  color: const Color(0xFF7D7D82),
                 ),
               ),
+              const SizedBox(height: VoidSpacing.xl),
+              Text(
+                statusLabel,
+                style: VoidTypography.micro.copyWith(
+                  color: const Color(0xFFCFCFCF),
+                  fontSize: 13,
+                  letterSpacing: state.phase == CallPhase.connected ? 0.6 : 2.2,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const <FontFeature>[
+                    FontFeature.tabularFigures(),
+                  ],
+                ),
+              ),
+              const SizedBox(height: VoidSpacing.md),
+              if (state.phase != CallPhase.ended)
+                AnimatedBuilder(
+                  animation: _waveController,
+                  builder: (_, _) => _AcousticBars(
+                    progress: _waveController.value,
+                    active: !state.isMuted,
+                  ),
+                ),
               const Spacer(),
               if (isIncoming)
                 Row(
@@ -210,7 +217,7 @@ class _CallScreenState extends ConsumerState<CallScreen>
                       label: 'Decline',
                       backgroundColor: VoidColors.dark.destructive,
                       iconColor: Colors.white,
-                      size: 68,
+                      size: 66,
                       onTap: () => unawaited(
                         ref.read(callControllerProvider.notifier).declineCall(),
                       ),
@@ -222,7 +229,7 @@ class _CallScreenState extends ConsumerState<CallScreen>
                       label: 'Accept',
                       backgroundColor: const Color(0xFFF5F5F5),
                       iconColor: const Color(0xFF0A0A0A),
-                      size: 68,
+                      size: 66,
                       onTap: () => unawaited(_accept(state)),
                     ),
                   ],
@@ -234,8 +241,8 @@ class _CallScreenState extends ConsumerState<CallScreen>
                     vertical: VoidSpacing.md,
                   ),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF0F0F0F),
-                    borderRadius: BorderRadius.circular(28),
+                    color: const Color(0xFF0E0E0E),
+                    borderRadius: BorderRadius.circular(32),
                     border: Border.all(color: const Color(0xFF222222)),
                   ),
                   child: Row(
@@ -248,7 +255,7 @@ class _CallScreenState extends ConsumerState<CallScreen>
                         label: 'Speaker',
                         backgroundColor: state.isSpeakerOn
                             ? const Color(0xFFF5F5F5)
-                            : const Color(0xFF1D1D1D),
+                            : const Color(0xFF1B1B1B),
                         iconColor: state.isSpeakerOn
                             ? const Color(0xFF0A0A0A)
                             : Colors.white,
@@ -267,7 +274,7 @@ class _CallScreenState extends ConsumerState<CallScreen>
                         label: 'Mute',
                         backgroundColor: state.isMuted
                             ? const Color(0xFFF5F5F5)
-                            : const Color(0xFF1D1D1D),
+                            : const Color(0xFF1B1B1B),
                         iconColor: state.isMuted
                             ? const Color(0xFF0A0A0A)
                             : Colors.white,
@@ -308,6 +315,17 @@ class _CallScreenState extends ConsumerState<CallScreen>
     final remoteRenderer = notifier.remoteRenderer;
     final localRenderer = notifier.localRenderer;
 
+    final showingLocalFull = _swapLocalRemote;
+    final mainRenderer = showingLocalFull ? localRenderer : remoteRenderer;
+    final mainHasVideo =
+        showingLocalFull ? state.hasLocalVideo : state.hasRemoteVideo;
+    final mainMirror = showingLocalFull ? state.isFrontCamera : false;
+
+    final pipRenderer = showingLocalFull ? remoteRenderer : localRenderer;
+    final pipHasVideo =
+        showingLocalFull ? state.hasRemoteVideo : state.hasLocalVideo;
+    final pipMirror = showingLocalFull ? false : state.isFrontCamera;
+
     return Material(
       color: Colors.black,
       child: GestureDetector(
@@ -315,9 +333,10 @@ class _CallScreenState extends ConsumerState<CallScreen>
         child: Stack(
           fit: StackFit.expand,
           children: [
-            if (remoteRenderer != null && state.hasRemoteVideo)
+            if (mainRenderer != null && mainHasVideo)
               RTCVideoView(
-                remoteRenderer,
+                mainRenderer,
+                mirror: mainMirror,
                 objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
               )
             else
@@ -333,15 +352,17 @@ class _CallScreenState extends ConsumerState<CallScreen>
                       httpHeaders: authHeaders,
                       size: 96,
                     ),
+                    if (!_chromeVisible) ...[
+                      const SizedBox(height: VoidSpacing.md),
+                      Text(
+                        peer.displayName,
+                        style: VoidTypography.title.copyWith(color: Colors.white),
+                      ),
+                    ],
                     const SizedBox(height: VoidSpacing.md),
                     Text(
-                      peer.displayName,
-                      style: VoidTypography.title.copyWith(color: Colors.white),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
                       state.phase == CallPhase.outgoingRinging
-                          ? 'Calling...'
+                          ? (state.calleeOnline ? 'Ringing...' : 'Calling...')
                           : 'Connecting video...',
                       style: VoidTypography.meta.copyWith(
                         color: const Color(0xFF8E8E93),
@@ -350,11 +371,15 @@ class _CallScreenState extends ConsumerState<CallScreen>
                   ],
                 ),
               ),
-            if (localRenderer != null && state.hasLocalVideo)
+            if (pipRenderer != null && pipHasVideo)
               Positioned(
                 right: _pipOffset.dx,
                 top: _pipOffset.dy + MediaQuery.of(context).padding.top + 60,
                 child: GestureDetector(
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _swapLocalRemote = !_swapLocalRemote);
+                  },
                   onPanUpdate: (details) {
                     setState(() {
                       _pipOffset = Offset(
@@ -375,11 +400,32 @@ class _CallScreenState extends ConsumerState<CallScreen>
                       ),
                     ),
                     clipBehavior: Clip.antiAlias,
-                    child: RTCVideoView(
-                      localRenderer,
-                      mirror: state.isFrontCamera,
-                      objectFit:
-                          RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        RTCVideoView(
+                          pipRenderer,
+                          mirror: pipMirror,
+                          objectFit:
+                              RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                        ),
+                        Positioned(
+                          right: 6,
+                          bottom: 6,
+                          child: Container(
+                            padding: const EdgeInsets.all(3),
+                            decoration: const BoxDecoration(
+                              color: Color(0x99000000),
+                              shape: BoxShape.circle,
+                            ),
+                            child: const Icon(
+                              Icons.swap_horiz_rounded,
+                              size: 12,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -387,31 +433,35 @@ class _CallScreenState extends ConsumerState<CallScreen>
             AnimatedOpacity(
               opacity: _chromeVisible ? 1.0 : 0.0,
               duration: const Duration(milliseconds: 220),
-              child: SafeArea(
-                child: Column(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: VoidSpacing.lg,
-                        vertical: VoidSpacing.md,
-                      ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  peer.displayName,
-                                  style: VoidTypography.title.copyWith(
-                                    color: Colors.white,
+              child: IgnorePointer(
+                ignoring: !_chromeVisible,
+                child: SafeArea(
+                  child: Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: VoidSpacing.lg,
+                          vertical: VoidSpacing.md,
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    showingLocalFull ? 'You' : peer.displayName,
+                                    style: VoidTypography.title.copyWith(
+                                      color: Colors.white,
+                                    ),
                                   ),
-                                ),
                                 Text(
                                   state.phase == CallPhase.connected
                                       ? '${ChatTimeFormat.formatDuration(state.elapsed)} · ${state.connectionRoute}'
                                       : state.phase == CallPhase.outgoingRinging
-                                          ? 'RINGING'
+                                          ? (state.calleeOnline
+                                              ? 'RINGING'
+                                              : 'CALLING')
                                           : 'CONNECTING',
                                   style: VoidTypography.micro.copyWith(
                                     color: const Color(0xFFC7C7C7),
@@ -502,6 +552,7 @@ class _CallScreenState extends ConsumerState<CallScreen>
                     ),
                   ],
                 ),
+                ),
               ),
             ),
           ],
@@ -511,23 +562,37 @@ class _CallScreenState extends ConsumerState<CallScreen>
   }
 }
 
-class _AcousticRing extends StatelessWidget {
-  const _AcousticRing({required this.size, required this.opacity});
+/// Minimalist 5-bar kinetic acoustic signal (replaces generic pulsing rings).
+class _AcousticBars extends StatelessWidget {
+  const _AcousticBars({
+    required this.progress,
+    required this.active,
+  });
 
-  final double size;
-  final double opacity;
+  final double progress;
+  final bool active;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        border: Border.all(
-          color: Colors.white.withValues(alpha: opacity.clamp(0.0, 1.0)),
-          width: 1,
-        ),
+    const phases = <double>[0.0, 0.7, 1.4, 2.1, 2.8];
+    return SizedBox(
+      height: 22,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: phases.map((phase) {
+          final wave = active
+              ? 0.25 + 0.75 * (0.5 + 0.5 * math.sin((progress * 2 * math.pi) + phase))
+              : 0.20;
+          return Container(
+            width: 3,
+            height: 20 * wave,
+            margin: const EdgeInsets.symmetric(horizontal: 3),
+            decoration: BoxDecoration(
+              color: active ? const Color(0xFFE5E5E5) : const Color(0xFF4A4A4A),
+              borderRadius: VoidRadii.pillAll,
+            ),
+          );
+        }).toList(growable: false),
       ),
     );
   }

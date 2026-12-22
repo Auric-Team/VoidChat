@@ -7,10 +7,12 @@ import 'app/providers.dart';
 import 'app/router.dart';
 import 'app/theme/void_theme.dart';
 import 'core/calls/call_bridge.dart';
+import 'core/calls/group_call_service.dart';
 import 'core/calls/webrtc_call_service.dart';
 import 'core/network/api_config.dart';
 import 'core/permissions/permission_service.dart';
 import 'features/calls/call_screen.dart';
+import 'features/calls/group_call_screen.dart';
 import 'features/chats/chat_repository.dart';
 
 void main() {
@@ -32,11 +34,16 @@ class VoidChatApp extends ConsumerStatefulWidget {
 class _VoidChatAppState extends ConsumerState<VoidChatApp>
     with WidgetsBindingObserver {
   bool _notificationsRequested = false;
+  StreamSubscription<PendingNativeCall>? _pendingCallSub;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _pendingCallSub = ref
+        .read(callNativeBridgeProvider)
+        .pendingCalls
+        .listen((pending) => unawaited(_handlePendingNativeCall(pending)));
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       unawaited(ref.read(autoUpdateServiceProvider).onAppStart());
@@ -46,8 +53,53 @@ class _VoidChatAppState extends ConsumerState<VoidChatApp>
 
   @override
   void dispose() {
+    _pendingCallSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  Future<void> _handlePendingNativeCall(PendingNativeCall pending) async {
+    if (!mounted) return;
+    var allowAccept = pending.action == 'accept';
+    if (allowAccept) {
+      final navContext =
+          ref.read(routerProvider).routerDelegate.navigatorKey.currentContext;
+      if (navContext != null && navContext.mounted) {
+        if (pending.isVideo) {
+          allowAccept =
+              await VoidPermissionService.ensureCameraAndMic(navContext);
+        } else {
+          allowAccept =
+              await VoidPermissionService.ensureMicrophone(navContext);
+        }
+      }
+    }
+    if (!mounted) return;
+
+    if (pending.isGroup) {
+      final ring = pending.groupRing!;
+      final mediaType =
+          ring.mediaType == 'video' ? CallMediaType.video : CallMediaType.audio;
+      final groupCtrl = ref.read(groupCallControllerProvider.notifier);
+      if (allowAccept) {
+        await groupCtrl.joinGroupCall(
+          callId: ring.callId,
+          conversationId: ring.conversationId,
+          groupTitle: ring.groupTitle,
+          mediaType: mediaType,
+        );
+      } else {
+        groupCtrl.showIncomingGroupRing(ring);
+      }
+      return;
+    }
+
+    final effective = allowAccept
+        ? pending
+        : PendingNativeCall(incoming: pending.incoming, action: 'view');
+    await ref
+        .read(callControllerProvider.notifier)
+        .handlePendingNativeCall(effective);
   }
 
   Future<void> _syncNativeCallBridgeOnResume() async {
@@ -69,6 +121,7 @@ class _VoidChatAppState extends ConsumerState<VoidChatApp>
 
     final auth = ref.read(authStateProvider);
     if (auth.isAuthenticated) {
+      unawaited(ref.read(wsClientProvider).connect());
       final access = await tokenStore.getAccessToken();
       final refresh = await tokenStore.getRefreshToken();
       if (access != null &&
@@ -85,31 +138,7 @@ class _VoidChatAppState extends ConsumerState<VoidChatApp>
 
     final pending = await bridge.consumePendingCall();
     if (pending != null && mounted) {
-      if (pending.action == 'accept') {
-        final navContext =
-            ref.read(routerProvider).routerDelegate.navigatorKey.currentContext;
-        if (navContext != null && navContext.mounted) {
-          final isVideo = pending.incoming.mediaType == 'video';
-          final bool granted;
-          if (isVideo) {
-            granted = await VoidPermissionService.ensureCameraAndMic(navContext);
-          } else {
-            granted = await VoidPermissionService.ensureMicrophone(navContext);
-          }
-          if (!granted) {
-            // Still surface the incoming call screen so the user can retry or decline.
-            await ref.read(callControllerProvider.notifier).handlePendingNativeCall(
-                  PendingNativeCall(incoming: pending.incoming, action: 'view'),
-                );
-            return;
-          }
-        }
-      }
-      if (mounted) {
-        await ref
-            .read(callControllerProvider.notifier)
-            .handlePendingNativeCall(pending);
-      }
+      await _handlePendingNativeCall(pending);
     }
   }
 
@@ -118,12 +147,19 @@ class _VoidChatAppState extends ConsumerState<VoidChatApp>
     final updater = ref.read(autoUpdateServiceProvider);
     final bridge = ref.read(callNativeBridgeProvider);
     switch (state) {
-      case AppLifecycleState.paused:
       case AppLifecycleState.inactive:
+        // System overlays / notification shade should not drop foreground presence.
+        unawaited(updater.pause());
+      case AppLifecycleState.paused:
       case AppLifecycleState.detached:
       case AppLifecycleState.hidden:
         unawaited(bridge.setUiForeground(false));
         unawaited(updater.pause());
+        final inCall = ref.read(callControllerProvider).isActive ||
+            ref.read(groupCallControllerProvider).isActive;
+        if (!inCall) {
+          unawaited(ref.read(wsClientProvider).disconnect());
+        }
       case AppLifecycleState.resumed:
         unawaited(_syncNativeCallBridgeOnResume());
         unawaited(updater.resume());
@@ -169,6 +205,10 @@ class _VoidChatAppState extends ConsumerState<VoidChatApp>
     final themeMode = ref.watch(themeModeProvider);
     final router = ref.watch(routerProvider);
     final callState = ref.watch(callControllerProvider);
+    final groupCallState = ref.watch(groupCallControllerProvider);
+    final showCallOverlay = callState.phase != CallPhase.idle;
+    final showGroupOverlay =
+        !showCallOverlay && groupCallState.phase != GroupCallPhase.idle;
 
     return MaterialApp.router(
       title: 'VoidChat',
@@ -182,13 +222,15 @@ class _VoidChatAppState extends ConsumerState<VoidChatApp>
           fit: StackFit.expand,
           children: [
             ?child,
-            if (callState.phase != CallPhase.idle)
+            if (showCallOverlay || showGroupOverlay)
               Navigator(
                 onGenerateRoute: (_) => PageRouteBuilder<void>(
                   opaque: false,
                   transitionDuration: Duration.zero,
                   reverseTransitionDuration: Duration.zero,
-                  pageBuilder: (_, _, _) => const CallScreen(),
+                  pageBuilder: (_, _, _) => showCallOverlay
+                      ? const CallScreen()
+                      : const GroupCallScreen(),
                 ),
               ),
           ],

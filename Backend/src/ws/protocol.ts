@@ -6,6 +6,10 @@ export const messageKindSchema = z.enum([
   "voice",
   "snap",
   "system",
+  "file",
+  "video",
+  "location",
+  "gif",
 ]);
 
 export const receiptStatusSchema = z.enum([
@@ -106,6 +110,47 @@ export const callIceFrameSchema = z.object({
   sdpMLineIndex: z.number().int().min(0).max(100).nullable().optional(),
 });
 
+export const groupCallStartFrameSchema = z.object({
+  type: z.literal("group_call.start"),
+  conversationId: z.string().min(1).max(128),
+  mediaType: callMediaTypeSchema,
+});
+
+export const groupCallJoinFrameSchema = z.object({
+  type: z.literal("group_call.join"),
+  callId: z.string().min(1).max(128),
+});
+
+export const groupCallLeaveFrameSchema = z.object({
+  type: z.literal("group_call.leave"),
+  callId: z.string().min(1).max(128),
+});
+
+export const groupCallOfferFrameSchema = z.object({
+  type: z.literal("group_call.offer"),
+  callId: z.string().min(1).max(128),
+  targetUserId: z.string().min(1).max(128),
+  sdp: z.string().min(1).max(65_536),
+  sdpType: z.string().min(1).max(32),
+});
+
+export const groupCallAnswerFrameSchema = z.object({
+  type: z.literal("group_call.answer"),
+  callId: z.string().min(1).max(128),
+  targetUserId: z.string().min(1).max(128),
+  sdp: z.string().min(1).max(65_536),
+  sdpType: z.string().min(1).max(32),
+});
+
+export const groupCallIceFrameSchema = z.object({
+  type: z.literal("group_call.ice"),
+  callId: z.string().min(1).max(128),
+  targetUserId: z.string().min(1).max(128),
+  candidate: z.string().min(1).max(4096),
+  sdpMid: z.string().max(128).nullable().optional(),
+  sdpMLineIndex: z.number().int().min(0).max(100).nullable().optional(),
+});
+
 export const clientFrameSchema = z.discriminatedUnion("type", [
   msgSendFrameSchema,
   msgAckFrameSchema,
@@ -120,6 +165,12 @@ export const clientFrameSchema = z.discriminatedUnion("type", [
   callOfferFrameSchema,
   callAnswerFrameSchema,
   callIceFrameSchema,
+  groupCallStartFrameSchema,
+  groupCallJoinFrameSchema,
+  groupCallLeaveFrameSchema,
+  groupCallOfferFrameSchema,
+  groupCallAnswerFrameSchema,
+  groupCallIceFrameSchema,
 ]);
 
 export type ClientFrame = z.infer<typeof clientFrameSchema>;
@@ -172,6 +223,7 @@ export const presenceServerFrameSchema = z.object({
   type: z.literal("presence"),
   userId: z.string(),
   online: z.boolean(),
+  status: z.enum(["active", "offline"]),
   lastSeenAt: z.number().int().nullable(),
 });
 
@@ -286,6 +338,68 @@ export const callIceServerFrameSchema = z.object({
   sdpMLineIndex: z.number().int().nullable(),
 });
 
+export const groupCallParticipantSchema = z.object({
+  userId: z.string(),
+  username: z.string(),
+  displayName: z.string(),
+  avatarUrl: z.string().nullable(),
+});
+
+export const groupCallRingServerFrameSchema = z.object({
+  type: z.literal("group_call.ring"),
+  callId: z.string(),
+  conversationId: z.string(),
+  groupTitle: z.string(),
+  mediaType: callMediaTypeSchema,
+  startedBy: z.object({
+    id: z.string(),
+    username: z.string(),
+    displayName: z.string(),
+    avatarUrl: z.string().nullable(),
+  }),
+  participants: z.array(groupCallParticipantSchema),
+});
+
+export const groupCallParticipantsServerFrameSchema = z.object({
+  type: z.literal("group_call.participants"),
+  callId: z.string(),
+  conversationId: z.string(),
+  mediaType: callMediaTypeSchema,
+  participants: z.array(groupCallParticipantSchema),
+});
+
+export const groupCallOfferServerFrameSchema = z.object({
+  type: z.literal("group_call.offer"),
+  callId: z.string(),
+  fromUserId: z.string(),
+  sdp: z.string(),
+  sdpType: z.string(),
+});
+
+export const groupCallAnswerServerFrameSchema = z.object({
+  type: z.literal("group_call.answer"),
+  callId: z.string(),
+  fromUserId: z.string(),
+  sdp: z.string(),
+  sdpType: z.string(),
+});
+
+export const groupCallIceServerFrameSchema = z.object({
+  type: z.literal("group_call.ice"),
+  callId: z.string(),
+  fromUserId: z.string(),
+  candidate: z.string(),
+  sdpMid: z.string().nullable(),
+  sdpMLineIndex: z.number().int().nullable(),
+});
+
+export const groupCallEndedServerFrameSchema = z.object({
+  type: z.literal("group_call.ended"),
+  callId: z.string(),
+  conversationId: z.string(),
+  reason: z.string(),
+});
+
 export const serverFrameSchema = z.discriminatedUnion("type", [
   msgNewServerFrameSchema,
   msgAckServerFrameSchema,
@@ -303,6 +417,12 @@ export const serverFrameSchema = z.discriminatedUnion("type", [
   callOfferServerFrameSchema,
   callAnswerServerFrameSchema,
   callIceServerFrameSchema,
+  groupCallRingServerFrameSchema,
+  groupCallParticipantsServerFrameSchema,
+  groupCallOfferServerFrameSchema,
+  groupCallAnswerServerFrameSchema,
+  groupCallIceServerFrameSchema,
+  groupCallEndedServerFrameSchema,
   errorServerFrameSchema,
   pongServerFrameSchema,
 ]);

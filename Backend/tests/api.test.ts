@@ -154,6 +154,25 @@ class WsTestClient {
 
 beforeAll(() => {
   mediaStorage = new LocalDiskMediaStorage(testMediaDir);
+  const mockGifFetch: typeof fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        results: [
+          {
+            id: "gif-1",
+            title: "Void Pulse",
+            media: [
+              {
+                tinygif: { url: "https://media.example.com/tiny1.gif", dims: [220, 180] },
+                gif: { url: "https://media.example.com/full1.gif", dims: [480, 360] },
+              },
+            ],
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )) as unknown as typeof fetch;
+
   const running = startServer(0, {
     hub: new WsHub(),
     mediaStorage,
@@ -162,6 +181,10 @@ beforeAll(() => {
     updates: {
       updateDir: testUpdateDir,
       cacheDir: testUpdateCacheDir,
+    },
+    gifs: {
+      fetchFn: mockGifFetch,
+      klipyApiKey: "",
     },
   });
   baseUrl = `http://127.0.0.1:${running.server.port}`;
@@ -724,6 +747,7 @@ describe("VoidChat Backend Phase 1", () => {
       data: {
         userId: "stale-user",
         deviceId: "dev-1",
+        mode: "foreground",
         connectedAt: Date.now() - 10_000,
         lastPongAt: Date.now() - 10_000,
         subscriptions: new Set<string>(),
@@ -1614,6 +1638,279 @@ describe("VoidChat Backend Phase 1", () => {
       } finally {
         bobReconnected.close();
       }
+    } finally {
+      aliceWs.close();
+      bobWs.close();
+      charlieWs.close();
+    }
+  });
+
+  test("presence ignores background sockets while background still receives call.incoming", async () => {
+    const aliceFg = await WsTestClient.connect(
+      `${wsBaseUrl}/ws?token=${alice.accessToken}&mode=foreground`,
+    );
+    const bobBg = await WsTestClient.connect(
+      `${wsBaseUrl}/ws?token=${bob.accessToken}&mode=background`,
+    );
+
+    try {
+      await Bun.sleep(30);
+      aliceFg.send({ type: "presence.subscribe", userIds: [bob.user.id] });
+      const bgPresence = await aliceFg.waitFor(
+        (f) => f.type === "presence" && f.userId === bob.user.id,
+      );
+      expect(bgPresence.online).toBe(false);
+      expect(bgPresence.status).toBe("offline");
+
+      // Background socket still receives incoming calls!
+      aliceFg.send({
+        type: "call.invite",
+        callId: "bg-ring-1",
+        targetUserId: bob.user.id,
+        mediaType: "audio",
+      });
+      const bgIncoming = await bobBg.waitFor(
+        (f) => f.type === "call.incoming" && f.callId === "bg-ring-1",
+      );
+      expect((bgIncoming.caller as { id: string }).id).toBe(alice.user.id);
+      bobBg.send({ type: "call.decline", callId: "bg-ring-1", reason: "declined" });
+      await aliceFg.waitFor((f) => f.type === "call.declined" && f.callId === "bg-ring-1");
+
+      // Connecting foreground socket flips Bob to active/online.
+      const bobFg = await WsTestClient.connect(
+        `${wsBaseUrl}/ws?token=${bob.accessToken}&mode=foreground`,
+      );
+      try {
+        const activeEvt = await aliceFg.waitFor(
+          (f) => f.type === "presence" && f.userId === bob.user.id && f.status === "active",
+        );
+        expect(activeEvt.online).toBe(true);
+      } finally {
+        bobFg.close();
+      }
+
+      // Closing foreground socket while background stays connected flips Bob back to offline.
+      const offlineEvt = await aliceFg.waitFor(
+        (f) => f.type === "presence" && f.userId === bob.user.id && f.status === "offline",
+      );
+      expect(offlineEvt.online).toBe(false);
+    } finally {
+      aliceFg.close();
+      bobBg.close();
+    }
+  });
+
+  test("document/video media upload and file/video/location/gif message kinds", async () => {
+    const pdfForm = new FormData();
+    pdfForm.append(
+      "file",
+      new File([new TextEncoder().encode("%PDF-1.7 mock")], "report.pdf", {
+        type: "application/pdf",
+      }),
+    );
+    const pdfRes = await api("/api/media/upload", { method: "POST", body: pdfForm }, alice.accessToken);
+    expect(pdfRes.status).toBe(201);
+    const pdfId = ((await pdfRes.json()) as { media: { id: string } }).media.id;
+
+    const vidForm = new FormData();
+    vidForm.append(
+      "file",
+      new File([new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112])], "clip.mp4", {
+        type: "video/mp4",
+      }),
+    );
+    const vidRes = await api("/api/media/upload", { method: "POST", body: vidForm }, alice.accessToken);
+    expect(vidRes.status).toBe(201);
+    const vidId = ((await vidRes.json()) as { media: { id: string } }).media.id;
+
+    for (const payload of [
+      { kind: "file", ciphertext: "enc-file", nonce: "n1", mediaId: pdfId },
+      { kind: "video", ciphertext: "enc-vid", nonce: "n2", mediaId: vidId },
+      { kind: "location", ciphertext: "enc-loc", nonce: "n3" },
+      { kind: "gif", ciphertext: "enc-gif", nonce: "n4" },
+    ]) {
+      const msgRes = await api(
+        `/api/chat/conversations/${dmId}/messages`,
+        { method: "POST", body: JSON.stringify(payload) },
+        alice.accessToken,
+      );
+      expect(msgRes.status).toBe(201);
+      const data = (await msgRes.json()) as { message: { kind: string } };
+      expect(data.message.kind).toBe(payload.kind);
+    }
+  });
+
+  test("server filter catalog, install/uninstall persistence, and default uninstall guard", async () => {
+    const list1Res = await api("/api/filters", {}, alice.accessToken);
+    expect(list1Res.status).toBe(200);
+    const list1 = (await list1Res.json()) as {
+      filters: Array<{ id: string; isDefault: boolean; installed: boolean; matrix: number[] }>;
+    };
+    expect(list1.filters.length).toBe(12);
+    expect(list1.filters.filter((f) => f.isDefault).length).toBe(3);
+    expect(list1.filters.every((f) => f.matrix.length === 20)).toBe(true);
+    expect(list1.filters.find((f) => f.id === "cinestill_tungsten")?.installed).toBe(false);
+
+    // Install server filter.
+    const instRes = await api(
+      "/api/filters/cinestill_tungsten/install",
+      { method: "POST" },
+      alice.accessToken,
+    );
+    expect(instRes.status).toBe(200);
+    expect(((await instRes.json()) as { installed: boolean }).installed).toBe(true);
+
+    // Persisted on subsequent GET.
+    const list2 = (await (await api("/api/filters", {}, alice.accessToken)).json()) as typeof list1;
+    expect(list2.filters.find((f) => f.id === "cinestill_tungsten")?.installed).toBe(true);
+
+    // Default filter cannot be uninstalled.
+    const defaultDel = await api(
+      "/api/filters/noir_mono/uninstall",
+      { method: "DELETE" },
+      alice.accessToken,
+    );
+    expect(defaultDel.status).toBe(400);
+
+    // Installed non-default filter uninstalls cleanly.
+    const uninstRes = await api(
+      "/api/filters/cinestill_tungsten/uninstall",
+      { method: "DELETE" },
+      alice.accessToken,
+    );
+    expect(uninstRes.status).toBe(200);
+    expect(((await uninstRes.json()) as { installed: boolean }).installed).toBe(false);
+  });
+
+  test("GIF trending and search normalize upstream payload", async () => {
+    const trRes = await api("/api/gifs/trending?limit=12", {}, alice.accessToken);
+    expect(trRes.status).toBe(200);
+    const tr = (await trRes.json()) as {
+      provider: string;
+      gifs: Array<{ id: string; title: string; previewUrl: string; url: string; width: number; height: number }>;
+    };
+    expect(tr.gifs.length).toBe(1);
+    expect(tr.gifs[0]?.title).toBe("Void Pulse");
+    expect(tr.gifs[0]?.width).toBe(480);
+
+    const srRes = await api("/api/gifs/search?q=void&limit=12", {}, alice.accessToken);
+    expect(srRes.status).toBe(200);
+    const sr = (await srRes.json()) as typeof tr;
+    expect(sr.gifs[0]?.id).toBe("gif-1");
+  });
+
+  test("group call mesh lifecycle: start, ring, activeCall detail, join, SDP/ICE relay, authz, leave, ended", async () => {
+    const grpRes = await api(
+      "/api/chat/conversations/group",
+      {
+        method: "POST",
+        body: JSON.stringify({ title: "Mesh Room", memberIds: [bob.user.id, charlie.user.id] }),
+      },
+      alice.accessToken,
+    );
+    expect(grpRes.status).toBe(201);
+    const groupId = ((await grpRes.json()) as { conversation: { id: string } }).conversation.id;
+
+    const aliceWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${alice.accessToken}`);
+    const bobWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${bob.accessToken}`);
+    const charlieWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${charlie.accessToken}`);
+
+    try {
+      aliceWs.send({ type: "group_call.start", conversationId: groupId, mediaType: "video" });
+      const aliceParts1 = await aliceWs.waitFor(
+        (f) => f.type === "group_call.participants" && f.conversationId === groupId,
+      );
+      const callId = aliceParts1.callId as string;
+      expect((aliceParts1.participants as unknown[]).length).toBe(1);
+
+      const bobRing = await bobWs.waitFor((f) => f.type === "group_call.ring" && f.callId === callId);
+      expect(bobRing.groupTitle).toBe("Mesh Room");
+      expect(bobRing.mediaType).toBe("video");
+      await charlieWs.waitFor((f) => f.type === "group_call.ring" && f.callId === callId);
+
+      // Conversation details expose activeCall.
+      const det1 = (await (
+        await api(`/api/chat/conversations/${groupId}/details`, {}, bob.accessToken)
+      ).json()) as {
+        activeCall: { callId: string; mediaType: string; participantCount: number } | null;
+      };
+      expect(det1.activeCall).toEqual({
+        callId,
+        mediaType: "video",
+        participantCount: 1,
+      });
+
+      // Bob joins -> participants count becomes 2.
+      bobWs.send({ type: "group_call.join", callId });
+      const parts2 = await aliceWs.waitFor(
+        (f) =>
+          f.type === "group_call.participants" &&
+          f.callId === callId &&
+          (f.participants as unknown[]).length === 2,
+      );
+      expect((parts2.participants as unknown[]).length).toBe(2);
+
+      // Offer / Answer / ICE relay strictly between joined participants.
+      aliceWs.send({
+        type: "group_call.offer",
+        callId,
+        targetUserId: bob.user.id,
+        sdp: "mesh-offer",
+        sdpType: "offer",
+      });
+      const offer = await bobWs.waitFor((f) => f.type === "group_call.offer" && f.callId === callId);
+      expect(offer.fromUserId).toBe(alice.user.id);
+      expect(offer.sdp).toBe("mesh-offer");
+
+      bobWs.send({
+        type: "group_call.answer",
+        callId,
+        targetUserId: alice.user.id,
+        sdp: "mesh-answer",
+        sdpType: "answer",
+      });
+      const answer = await aliceWs.waitFor((f) => f.type === "group_call.answer" && f.callId === callId);
+      expect(answer.fromUserId).toBe(bob.user.id);
+
+      aliceWs.send({
+        type: "group_call.ice",
+        callId,
+        targetUserId: bob.user.id,
+        candidate: "candidate:mesh",
+        sdpMid: "0",
+        sdpMLineIndex: 0,
+      });
+      const ice = await bobWs.waitFor((f) => f.type === "group_call.ice" && f.callId === callId);
+      expect(ice.candidate).toBe("candidate:mesh");
+
+      // Charlie hasn't joined yet -> cannot inject SDP into mesh room.
+      charlieWs.send({
+        type: "group_call.offer",
+        callId,
+        targetUserId: bob.user.id,
+        sdp: "spoof",
+        sdpType: "offer",
+      });
+      const err = await charlieWs.waitFor((f) => f.type === "error" && f.ref === callId);
+      expect(err.code).toBe("FORBIDDEN");
+
+      // Alice leaves -> count drops to 1; Bob leaves -> group_call.ended broadcast & activeCall null.
+      aliceWs.send({ type: "group_call.leave", callId });
+      await bobWs.waitFor(
+        (f) =>
+          f.type === "group_call.participants" &&
+          f.callId === callId &&
+          (f.participants as unknown[]).length === 1,
+      );
+
+      bobWs.send({ type: "group_call.leave", callId });
+      const ended = await bobWs.waitFor((f) => f.type === "group_call.ended" && f.callId === callId);
+      expect(ended.reason).toBe("empty");
+
+      const det2 = (await (
+        await api(`/api/chat/conversations/${groupId}/details`, {}, alice.accessToken)
+      ).json()) as { activeCall: null };
+      expect(det2.activeCall).toBeNull();
     } finally {
       aliceWs.close();
       bobWs.close();

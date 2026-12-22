@@ -37,6 +37,8 @@ export interface EnvConfig {
   TURN_PORT: number;
   TURN_SECRET: string;
   TURN_TTL_SECONDS: number;
+  KLIPY_API_KEY: string;
+  TENOR_API_KEY: string;
 }
 
 export const env: EnvConfig = {
@@ -55,12 +57,14 @@ export const env: EnvConfig = {
     "REFRESH_TOKEN_TTL_SECONDS",
   ),
   MEDIA_DIR: resolve(process.env.MEDIA_DIR?.trim() || "./data/media"),
-  MAX_MEDIA_MB: parsePositiveInt(process.env.MAX_MEDIA_MB, 25, "MAX_MEDIA_MB"),
-  MAX_MEDIA_BYTES: parsePositiveInt(process.env.MAX_MEDIA_MB, 25, "MAX_MEDIA_MB") * 1024 * 1024,
+  MAX_MEDIA_MB: parsePositiveInt(process.env.MAX_MEDIA_MB, 100, "MAX_MEDIA_MB"),
+  MAX_MEDIA_BYTES: parsePositiveInt(process.env.MAX_MEDIA_MB, 100, "MAX_MEDIA_MB") * 1024 * 1024,
   CORS_ORIGIN: process.env.CORS_ORIGIN?.trim() || "*",
   NODE_ENV: process.env.NODE_ENV?.trim() || "development",
   TURN_HOST: process.env.TURN_HOST?.trim() || "82.41.67.10",
   TURN_PORT: parsePositiveInt(process.env.TURN_PORT, 3478, "TURN_PORT"),
   TURN_SECRET: process.env.TURN_SECRET?.trim() || "voidchat-dev-turn-secret-change-in-prod",
   TURN_TTL_SECONDS: parsePositiveInt(process.env.TURN_TTL_SECONDS, 43200, "TURN_TTL_SECONDS"),
+  KLIPY_API_KEY: process.env.KLIPY_API_KEY?.trim() || "",
+  TENOR_API_KEY: process.env.TENOR_API_KEY?.trim() || "",
 };

@@ -38,6 +38,7 @@ export function createWsHandlers(
       type: "presence",
       userId,
       online,
+      status: online ? "active" : "offline",
       lastSeenAt,
     });
   }
@@ -47,10 +48,10 @@ export function createWsHandlers(
     broadcastPresence,
 
     open(ws: ServerWebSocket<WsData>): void {
-      const wasOffline = hub.register(ws);
+      const becameOnline = hub.register(ws);
       const now = Date.now();
       updateDeviceLastSeen(ws.data.deviceId, now);
-      if (wasOffline) {
+      if (becameOnline) {
         broadcastPresence(ws.data.userId, true, now);
       }
       // Replay any pending ringing call immediately on connect / reconnect.
@@ -112,10 +113,12 @@ export function createWsHandlers(
             hub.subscribePresence(ws, allowed);
 
             for (const targetId of allowed) {
+              const online = hub.isOnline(targetId);
               hub.sendFrame(ws, {
                 type: "presence",
                 userId: targetId,
-                online: hub.isOnline(targetId),
+                online,
+                status: online ? "active" : "offline",
                 lastSeenAt: null,
               });
             }
@@ -226,6 +229,55 @@ export function createWsHandlers(
             });
             break;
           }
+
+          case "group_call.start": {
+            callManager.handleGroupCallStart(ws, {
+              conversationId: frame.conversationId,
+              mediaType: frame.mediaType,
+            });
+            break;
+          }
+
+          case "group_call.join": {
+            callManager.handleGroupCallJoin(ws, frame.callId);
+            break;
+          }
+
+          case "group_call.leave": {
+            callManager.handleGroupCallLeave(ws, frame.callId);
+            break;
+          }
+
+          case "group_call.offer": {
+            callManager.handleGroupCallOffer(ws, {
+              callId: frame.callId,
+              targetUserId: frame.targetUserId,
+              sdp: frame.sdp,
+              sdpType: frame.sdpType,
+            });
+            break;
+          }
+
+          case "group_call.answer": {
+            callManager.handleGroupCallAnswer(ws, {
+              callId: frame.callId,
+              targetUserId: frame.targetUserId,
+              sdp: frame.sdp,
+              sdpType: frame.sdpType,
+            });
+            break;
+          }
+
+          case "group_call.ice": {
+            callManager.handleGroupCallIce(ws, {
+              callId: frame.callId,
+              targetUserId: frame.targetUserId,
+              candidate: frame.candidate,
+              sdpMid: frame.sdpMid,
+              sdpMLineIndex: frame.sdpMLineIndex,
+            });
+            break;
+          }
         }
       } catch (err) {
         if (err instanceof ChatServiceError) {
@@ -252,11 +304,14 @@ export function createWsHandlers(
 
     close(ws: ServerWebSocket<WsData>): void {
       const wentOffline = hub.unregister(ws);
+      const lostAllConnections = !hub.hasAnyConnection(ws.data.userId);
       const now = Date.now();
       updateDeviceLastSeen(ws.data.deviceId, now);
       if (wentOffline) {
-        callManager.handleUserOffline(ws.data.userId);
         broadcastPresence(ws.data.userId, false, now);
+      }
+      if (lostAllConnections) {
+        callManager.handleUserOffline(ws.data.userId);
       }
     },
   };

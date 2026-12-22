@@ -9,12 +9,15 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -34,13 +37,14 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
 /**
- * Self-hosted closed-app incoming call engine backed by an OkHttp WebSocket.
+ * Self-hosted closed-app incoming call & ongoing call persistence service.
  *
- * When the Flutter UI is foregrounded (`uiForeground == true`), the background
- * socket stays closed so there is never duplicate signaling traffic. The moment
- * the app moves to background or is swiped away, this foreground service connects
- * directly to VoidChat's `/ws` endpoint, handles silent JWT refresh on 401, and
- * surfaces native CallStyle + full-screen OLED incoming call UI with ringtone.
+ * - Connects with `&mode=background` so a closed app NEVER marks the user active.
+ * - Uses direct `PendingIntent.getActivity` -> `MainActivity` on Accept so
+ *   Android 14–16 Background Activity Launch (BAL) restrictions never block it.
+ * - Elevates to `MICROPHONE | PHONE_CALL` foreground mode with `PARTIAL_WAKE_LOCK`
+ *   during active calls so minimizing the app never drops voice/video.
+ * - Plays telecom-grade pulsing ringback via `ToneGenerator` on outgoing calls.
  */
 class VoidCallService : Service() {
     companion object {
@@ -49,17 +53,33 @@ class VoidCallService : Service() {
         const val ACTION_ACCEPT = "com.example.voidchat.action.ACCEPT"
         const val ACTION_DECLINE = "com.example.voidchat.action.DECLINE"
         const val ACTION_DISMISS = "com.example.voidchat.action.DISMISS"
+        const val ACTION_STOP_RINGING = "com.example.voidchat.action.STOP_RINGING"
+        const val ACTION_ENTER_ACTIVE_CALL = "com.example.voidchat.action.ENTER_ACTIVE_CALL"
+        const val ACTION_EXIT_ACTIVE_CALL = "com.example.voidchat.action.EXIT_ACTIVE_CALL"
+        const val ACTION_END_ACTIVE_CALL = "com.example.voidchat.action.END_ACTIVE_CALL"
+        const val ACTION_START_RINGBACK = "com.example.voidchat.action.START_RINGBACK"
+        const val ACTION_STOP_RINGBACK = "com.example.voidchat.action.STOP_RINGBACK"
+
         const val ACTION_DISMISS_INCOMING_UI = "com.example.voidchat.action.DISMISS_INCOMING_UI"
+        const val ACTION_END_ACTIVE_CALL_UI = "com.example.voidchat.action.END_ACTIVE_CALL_UI"
 
         const val EXTRA_CALL_JSON = "extra_call_json"
         const val EXTRA_CALL_ID = "extra_call_id"
+        const val EXTRA_CALL_ACTION = "extra_call_action"
+        const val EXTRA_PEER_NAME = "extra_peer_name"
+        const val EXTRA_MEDIA_TYPE = "extra_media_type"
 
         private const val CHANNEL_BACKGROUND = "voidchat_bg_conn"
         private const val CHANNEL_CALLS = "voidchat_incoming_calls"
+        private const val CHANNEL_ACTIVE_CALL = "voidchat_active_call"
         private const val NOTIF_ID_BG = 4100
         private const val NOTIF_ID_CALL = 4101
+        private const val NOTIF_ID_ACTIVE_CALL = 4102
         private const val HEARTBEAT_INTERVAL_MS = 25_000L
         private const val MAX_RECONNECT_MS = 30_000L
+        private const val RINGBACK_ON_MS = 2_000
+        private const val RINGBACK_CYCLE_MS = 6_000L
+        private const val ACTIVE_CALL_WAKELOCK_MS = 4 * 60 * 60 * 1000L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -82,8 +102,12 @@ class VoidCallService : Service() {
     private var reconnectAttempts = 0
     private var activeIncomingCallId: String? = null
     private var activeIncomingCallJson: String? = null
+    private var inActiveCall = false
     private var ringtone: Ringtone? = null
     private var vibrator: Vibrator? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var toneGenerator: ToneGenerator? = null
+    private var ringbackActive = false
 
     private val reconnectRunnable = Runnable { connectIfNeeded() }
     private val heartbeatRunnable = object : Runnable {
@@ -96,6 +120,18 @@ class VoidCallService : Service() {
                 ws.send(frame.toString())
                 mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
             }
+        }
+    }
+
+    private val ringbackRunnable = object : Runnable {
+        override fun run() {
+            if (!ringbackActive) return
+            try {
+                toneGenerator?.startTone(ToneGenerator.TONE_SUP_RINGTONE, RINGBACK_ON_MS)
+            } catch (_: Exception) {
+                // Ignore audio routing races.
+            }
+            mainHandler.postDelayed(this, RINGBACK_CYCLE_MS)
         }
     }
 
@@ -112,11 +148,20 @@ class VoidCallService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopped = true
+                inActiveCall = false
+                stopRingback()
+                releaseWakeLock()
                 closeSocket()
                 stopRingingAndCancelCallNotification()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
+            }
+
+            ACTION_STOP_RINGING -> {
+                stopRingback()
+                stopRingingAndCancelCallNotification()
+                return START_STICKY
             }
 
             ACTION_ACCEPT -> {
@@ -140,6 +185,37 @@ class VoidCallService : Service() {
                 return START_STICKY
             }
 
+            ACTION_ENTER_ACTIVE_CALL -> {
+                val peerName = intent.getStringExtra(EXTRA_PEER_NAME) ?: "VoidChat call"
+                val mediaType = intent.getStringExtra(EXTRA_MEDIA_TYPE) ?: "audio"
+                enterActiveCallMode(peerName, mediaType)
+                return START_STICKY
+            }
+
+            ACTION_EXIT_ACTIVE_CALL -> {
+                exitActiveCallMode()
+                return START_STICKY
+            }
+
+            ACTION_END_ACTIVE_CALL -> {
+                exitActiveCallMode()
+                val endBroadcast = Intent(ACTION_END_ACTIVE_CALL_UI).apply {
+                    setPackage(packageName)
+                }
+                sendBroadcast(endBroadcast)
+                return START_STICKY
+            }
+
+            ACTION_START_RINGBACK -> {
+                startRingback()
+                return START_STICKY
+            }
+
+            ACTION_STOP_RINGBACK -> {
+                stopRingback()
+                return START_STICKY
+            }
+
             else -> {
                 syncConnectionState()
                 return START_STICKY
@@ -151,6 +227,8 @@ class VoidCallService : Service() {
         stopped = true
         mainHandler.removeCallbacks(reconnectRunnable)
         mainHandler.removeCallbacks(heartbeatRunnable)
+        stopRingback()
+        releaseWakeLock()
         closeSocket()
         stopRingingAndCancelCallNotification()
         worker.shutdownNow()
@@ -159,10 +237,12 @@ class VoidCallService : Service() {
 
     private fun syncConnectionState() {
         if (!VoidCallPrefs.hasCredentials(this)) {
-            closeSocket()
-            stopRingingAndCancelCallNotification()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            if (!inActiveCall) {
+                closeSocket()
+                stopRingingAndCancelCallNotification()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
             return
         }
 
@@ -303,11 +383,19 @@ class VoidCallService : Service() {
                 val callId = json.optString("callId", "")
                 if (callId.isBlank()) return
                 mainHandler.post {
-                    presentIncomingCall(callId, json)
+                    presentIncomingCall(callId, json, isGroup = false)
                 }
             }
 
-            "call.ended", "call.declined", "call.accepted" -> {
+            "group_call.ring" -> {
+                val callId = json.optString("callId", "")
+                if (callId.isBlank()) return
+                mainHandler.post {
+                    presentIncomingCall(callId, json, isGroup = true)
+                }
+            }
+
+            "call.ended", "call.declined", "call.accepted", "group_call.ended" -> {
                 val callId = json.optString("callId", "")
                 mainHandler.post {
                     if (callId.isNotBlank() && callId == activeIncomingCallId) {
@@ -318,15 +406,25 @@ class VoidCallService : Service() {
         }
     }
 
-    private fun presentIncomingCall(callId: String, json: JSONObject) {
-        if (VoidCallPrefs.isUiForeground(this)) return
+    private fun presentIncomingCall(callId: String, json: JSONObject, isGroup: Boolean) {
+        if (VoidCallPrefs.isUiForeground(this) || inActiveCall) return
         activeIncomingCallId = callId
         activeIncomingCallJson = json.toString()
 
-        val callerObj = json.optJSONObject("caller")
-        val displayName = callerObj?.optString("displayName")?.takeIf { it.isNotBlank() }
-            ?: callerObj?.optString("username")?.takeIf { it.isNotBlank() }
-            ?: "Incoming call"
+        val callerObj = if (isGroup) {
+            json.optJSONObject("startedBy")
+        } else {
+            json.optJSONObject("caller")
+        }
+        val displayName = if (isGroup) {
+            json.optString("groupTitle").takeIf { it.isNotBlank() }
+                ?: callerObj?.optString("displayName")?.takeIf { it.isNotBlank() }
+                ?: "Group call"
+        } else {
+            callerObj?.optString("displayName")?.takeIf { it.isNotBlank() }
+                ?: callerObj?.optString("username")?.takeIf { it.isNotBlank() }
+                ?: "Incoming call"
+        }
         val isVideo = json.optString("mediaType", "audio") == "video"
 
         val fullScreenIntent = Intent(this, IncomingCallActivity::class.java).apply {
@@ -341,15 +439,20 @@ class VoidCallService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val acceptIntent = Intent(this, CallActionReceiver::class.java).apply {
-            action = ACTION_ACCEPT
+        // Direct Activity PendingIntent bypasses Android 14–16 BAL restrictions
+        // that block startActivity() from BroadcastReceivers when tapping Accept.
+        val acceptActivityIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_CALL_ACTION, "accept")
             putExtra(EXTRA_CALL_JSON, activeIncomingCallJson)
             putExtra(EXTRA_CALL_ID, callId)
         }
-        val acceptPending = PendingIntent.getBroadcast(
+        val acceptPending = PendingIntent.getActivity(
             this,
             101,
-            acceptIntent,
+            acceptActivityIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
@@ -369,17 +472,24 @@ class VoidCallService : Service() {
             .setImportant(true)
             .build()
 
+        val subtitle = when {
+            isGroup && isVideo -> "Incoming group video call"
+            isGroup -> "Incoming group voice call"
+            isVideo -> "Incoming video call"
+            else -> "Incoming voice call"
+        }
+
         val callNotification = NotificationCompat.Builder(this, CHANNEL_CALLS)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(displayName)
-            .setContentText(if (isVideo) "Incoming video call" else "Incoming voice call")
+            .setContentText(subtitle)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setAutoCancel(false)
             .setFullScreenIntent(fullScreenPending, true)
-            .setContentIntent(fullScreenPending)
+            .setContentIntent(acceptPending)
             .setStyle(
                 NotificationCompat.CallStyle.forIncomingCall(
                     callerPerson,
@@ -414,6 +524,147 @@ class VoidCallService : Service() {
         }
     }
 
+    private fun enterActiveCallMode(peerName: String, mediaType: String) {
+        inActiveCall = true
+        stopRingback()
+        stopRingingOnly()
+        acquireWakeLock()
+
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val contentPending = PendingIntent.getActivity(
+            this,
+            110,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val endIntent = Intent(this, CallActionReceiver::class.java).apply {
+            action = ACTION_END_ACTIVE_CALL
+        }
+        val endPending = PendingIntent.getBroadcast(
+            this,
+            111,
+            endIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val label = if (mediaType == "video") "Active video call" else "Active voice call"
+        val activeNotification = NotificationCompat.Builder(this, CHANNEL_ACTIVE_CALL)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("VoidChat · $peerName")
+            .setContentText(label)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setSilent(true)
+            .setUsesChronometer(true)
+            .setContentIntent(contentPending)
+            .addAction(0, "End Call", endPending)
+            .build()
+
+        var promoted = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                startForeground(
+                    NOTIF_ID_ACTIVE_CALL,
+                    activeNotification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL,
+                )
+                promoted = true
+            } catch (_: Exception) {
+            }
+            if (!promoted) {
+                try {
+                    startForeground(
+                        NOTIF_ID_ACTIVE_CALL,
+                        activeNotification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                    )
+                    promoted = true
+                } catch (_: Exception) {
+                }
+            }
+        }
+        if (!promoted) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIF_ID_ACTIVE_CALL,
+                        activeNotification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                    )
+                } else {
+                    startForeground(NOTIF_ID_ACTIVE_CALL, activeNotification)
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // Cancel incoming call notification AFTER startForeground switches ownership.
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(NOTIF_ID_CALL)
+    }
+
+    private fun exitActiveCallMode() {
+        inActiveCall = false
+        stopRingback()
+        releaseWakeLock()
+        startQuietForeground()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(NOTIF_ID_ACTIVE_CALL)
+        syncConnectionState()
+    }
+
+    private fun startRingback() {
+        stopRingback()
+        ringbackActive = true
+        try {
+            toneGenerator = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 72)
+            mainHandler.post(ringbackRunnable)
+        } catch (_: Exception) {
+            ringbackActive = false
+        }
+    }
+
+    private fun stopRingback() {
+        ringbackActive = false
+        mainHandler.removeCallbacks(ringbackRunnable)
+        val gen = toneGenerator
+        toneGenerator = null
+        try {
+            gen?.stopTone()
+            gen?.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "voidchat:active_call",
+            ).apply {
+                setReferenceCounted(false)
+                acquire(ACTIVE_CALL_WAKELOCK_MS)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+
     private fun handleAcceptAction(callId: String?, rawJson: String?) {
         stopRingingAndCancelCallNotification()
         if (!rawJson.isNullOrBlank()) {
@@ -428,6 +679,8 @@ class VoidCallService : Service() {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_CALL_ACTION, "accept")
+            if (!rawJson.isNullOrBlank()) putExtra(EXTRA_CALL_JSON, rawJson)
             putExtra(EXTRA_CALL_ID, callId)
         }
         startActivity(launchIntent)
@@ -519,9 +772,11 @@ class VoidCallService : Service() {
         activeIncomingCallJson = null
         stopRingingOnly()
 
-        // Switch foreground ownership back to the quiet background notification
-        // BEFORE cancelling NOTIF_ID_CALL, otherwise Android ignores the cancel.
-        startQuietForeground()
+        if (!inActiveCall) {
+            // Switch foreground ownership back to the quiet background notification
+            // BEFORE cancelling NOTIF_ID_CALL, otherwise Android ignores the cancel.
+            startQuietForeground()
+        }
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIF_ID_CALL)
@@ -594,11 +849,22 @@ class VoidCallService : Service() {
             setShowBadge(true)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             enableVibration(true)
-            setSound(null, null) // Ringtone is managed explicitly for clean instant stop.
+            setSound(null, null)
+        }
+
+        val active = NotificationChannel(
+            CHANNEL_ACTIVE_CALL,
+            "Active Calls",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            setShowBadge(false)
+            setSound(null, null)
+            enableVibration(false)
         }
 
         nm.createNotificationChannel(bg)
         nm.createNotificationChannel(calls)
+        nm.createNotificationChannel(active)
     }
 
     private fun toWsUrl(baseUrl: String, token: String): String {
@@ -609,6 +875,6 @@ class VoidCallService : Service() {
             else -> "ws://$clean"
         }
         val encoded = URLEncoder.encode(token, "UTF-8")
-        return "$wsBase/ws?token=$encoded"
+        return "$wsBase/ws?token=$encoded&mode=background"
     }
 }

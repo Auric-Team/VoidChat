@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
@@ -14,6 +15,7 @@ import '../../app/providers.dart';
 import '../../app/theme/void_colors.dart';
 import '../../app/theme/void_components.dart';
 import '../../app/theme/void_typography.dart';
+import '../../core/calls/group_call_service.dart';
 import '../../core/calls/webrtc_call_service.dart';
 import '../../core/db/app_database.dart';
 import '../../core/network/api_client.dart';
@@ -21,7 +23,10 @@ import '../../core/network/ws_client.dart';
 import '../../core/permissions/permission_service.dart';
 import 'chat_models.dart';
 import 'chat_repository.dart';
+import 'widgets/attachment_sheets.dart';
 import 'widgets/encrypted_image_bubble.dart';
+import 'widgets/rich_message_bubbles.dart';
+import 'widgets/void_active_badge.dart';
 import 'widgets/void_typing_indicator.dart';
 import 'widgets/voice_note_bubble.dart';
 
@@ -66,6 +71,10 @@ class VoidComposerContextCapsule extends StatelessWidget {
 
     final IconData? kindIcon = switch (kind) {
       'media' => Icons.photo_outlined,
+      'video' => Icons.videocam_outlined,
+      'file' => Icons.insert_drive_file_outlined,
+      'location' => Icons.location_on_outlined,
+      'gif' => Icons.gif_box_outlined,
       'voice' => Icons.mic_none_rounded,
       _ => null,
     };
@@ -205,6 +214,7 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
   LocalMessage? _replyTarget;
   LocalMessage? _editingTarget;
   LocalConversation? _conversation;
+  GroupCallBannerInfo? _fetchedActiveCall;
   String? _lastMarkedReadId;
   String? _highlightedMessageId;
 
@@ -261,6 +271,39 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
       final refreshedConv = await db.getConversationById(widget.conversationId);
       setState(() => _conversation = refreshedConv);
       await repo.markConversationRead(widget.conversationId);
+
+      if (refreshedConv?.type == 'group') {
+        unawaited(_fetchActiveGroupCall(refreshedConv?.title ?? 'Group'));
+      }
+    }
+  }
+
+  Future<void> _fetchActiveGroupCall(String groupTitle) async {
+    try {
+      final res = await ref.read(apiClientProvider).get<Map<String, dynamic>>(
+            '/api/chat/conversations/${widget.conversationId}/details',
+          );
+      final rawActive = res.data?['activeCall'];
+      if (!mounted) return;
+      if (rawActive is Map<String, dynamic> && rawActive['callId'] is String) {
+        final mediaRaw = (rawActive['mediaType'] as String?) ?? 'audio';
+        setState(() {
+          _fetchedActiveCall = GroupCallBannerInfo(
+            callId: rawActive['callId'] as String,
+            conversationId: widget.conversationId,
+            groupTitle: groupTitle,
+            mediaType: mediaRaw == 'video'
+                ? CallMediaType.video
+                : CallMediaType.audio,
+            participantCount:
+                (rawActive['participantCount'] as num?)?.toInt() ?? 1,
+          );
+        });
+      } else {
+        setState(() => _fetchedActiveCall = null);
+      }
+    } catch (_) {
+      // Best-effort offline-first lookup; live WS ring/participants still update.
     }
   }
 
@@ -546,25 +589,199 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
     }
   }
 
-  Future<void> _pickAndSendImage() async {
+  Future<void> _runAttachmentSend(
+    Future<void> Function(String? replyId) action, {
+    required String fallbackError,
+  }) async {
     if (_uploadingMedia) return;
-    final allowed = await VoidPermissionService.ensureGallery(context);
-    if (!allowed || !mounted) return;
-
-    final picked = await _picker.pickImage(source: ImageSource.gallery);
-    if (picked == null || !mounted) return;
-
     final replyId = _replyTarget?.id;
     setState(() {
       _uploadingMedia = true;
       _replyTarget = null;
       _editingTarget = null;
     });
-
     try {
-      await ref.read(chatRepositoryProvider).sendImageMessage(
+      await action(replyId);
+    } catch (err) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              ApiClient.extractErrorMessage(err, fallback: fallbackError),
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _uploadingMedia = false);
+    }
+  }
+
+  Future<void> _openAttachmentSheet() async {
+    if (_uploadingMedia) return;
+    final kind = await showVoidAttachmentSheet(context);
+    if (kind == null || !mounted) return;
+
+    switch (kind) {
+      case VoidAttachmentKind.camera:
+        final allowed = await VoidPermissionService.ensureCamera(context);
+        if (!allowed || !mounted) return;
+        final picked = await _picker.pickImage(source: ImageSource.camera);
+        if (picked == null || !mounted) return;
+        await _runAttachmentSend(
+          (replyId) => ref.read(chatRepositoryProvider).sendImageMessage(
+                conversationId: widget.conversationId,
+                sourceFilePath: picked.path,
+                replyToId: replyId,
+              ),
+          fallbackError: 'Image upload failed.',
+        );
+      case VoidAttachmentKind.gallery:
+        await _pickGalleryChoiceAndSend();
+      case VoidAttachmentKind.files:
+        final picked = await showVoidFilesPickerSheet(context);
+        if (picked == null || !mounted) return;
+        if (picked.isImage) {
+          await _runAttachmentSend(
+            (replyId) => ref.read(chatRepositoryProvider).sendImageMessage(
+                  conversationId: widget.conversationId,
+                  sourceFilePath: picked.path,
+                  replyToId: replyId,
+                ),
+            fallbackError: 'Image upload failed.',
+          );
+        } else if (picked.isVideo) {
+          await _runAttachmentSend(
+            (replyId) => ref.read(chatRepositoryProvider).sendVideoMessage(
+                  conversationId: widget.conversationId,
+                  videoFilePath: picked.path,
+                  fileName: picked.fileName,
+                  replyToId: replyId,
+                ),
+            fallbackError: 'Video upload failed.',
+          );
+        } else {
+          await _runAttachmentSend(
+            (replyId) => ref.read(chatRepositoryProvider).sendFileMessage(
+                  conversationId: widget.conversationId,
+                  filePath: picked.path,
+                  fileName: picked.fileName,
+                  replyToId: replyId,
+                ),
+            fallbackError: 'File upload failed.',
+          );
+        }
+      case VoidAttachmentKind.location:
+        await _pickAndSendLocation();
+    }
+  }
+
+  Future<void> _pickGalleryChoiceAndSend() async {
+    final allowed = await VoidPermissionService.ensureGallery(context);
+    if (!allowed || !mounted) return;
+
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const VoidSheetHeader(title: 'Send from gallery'),
+            _ActionRow(
+              icon: Icons.photo_outlined,
+              label: 'Photo',
+              onTap: () => Navigator.of(ctx).pop('photo'),
+            ),
+            _ActionRow(
+              icon: Icons.videocam_outlined,
+              label: 'Video',
+              onTap: () => Navigator.of(ctx).pop('video'),
+            ),
+            const SizedBox(height: VoidSpacing.xs),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+
+    if (choice == 'video') {
+      final picked = await _picker.pickVideo(source: ImageSource.gallery);
+      if (picked == null || !mounted) return;
+      await _runAttachmentSend(
+        (replyId) => ref.read(chatRepositoryProvider).sendVideoMessage(
+              conversationId: widget.conversationId,
+              videoFilePath: picked.path,
+              fileName: picked.name,
+              replyToId: replyId,
+            ),
+        fallbackError: 'Video upload failed.',
+      );
+    } else {
+      final picked = await _picker.pickImage(source: ImageSource.gallery);
+      if (picked == null || !mounted) return;
+      await _runAttachmentSend(
+        (replyId) => ref.read(chatRepositoryProvider).sendImageMessage(
+              conversationId: widget.conversationId,
+              sourceFilePath: picked.path,
+              replyToId: replyId,
+            ),
+        fallbackError: 'Image upload failed.',
+      );
+    }
+  }
+
+  Future<void> _pickAndSendLocation() async {
+    final allowed = await VoidPermissionService.ensureLocation(context);
+    if (!allowed || !mounted) return;
+
+    final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (!serviceEnabled) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Enable device location services first.')),
+        );
+      }
+      return;
+    }
+
+    await _runAttachmentSend(
+      (replyId) async {
+        final pos = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.high,
+            timeLimit: Duration(seconds: 12),
+          ),
+        );
+        await ref.read(chatRepositoryProvider).sendLocationMessage(
+              conversationId: widget.conversationId,
+              lat: pos.latitude,
+              lng: pos.longitude,
+              label: 'Current location',
+              replyToId: replyId,
+            );
+      },
+      fallbackError: 'Could not read current location.',
+    );
+  }
+
+  Future<void> _openGifSheet() async {
+    if (_uploadingMedia) return;
+    final gif = await showVoidGifSheet(context);
+    if (gif == null || !mounted) return;
+    final replyId = _replyTarget?.id;
+    setState(() {
+      _replyTarget = null;
+      _editingTarget = null;
+    });
+    try {
+      await ref.read(chatRepositoryProvider).sendGifMessage(
             conversationId: widget.conversationId,
-            sourceFilePath: picked.path,
+            gifUrl: gif.url.isNotEmpty ? gif.url : gif.previewUrl,
+            previewUrl: gif.previewUrl.isNotEmpty ? gif.previewUrl : gif.url,
+            title: gif.title,
+            width: gif.width,
+            height: gif.height,
             replyToId: replyId,
           );
     } catch (err) {
@@ -572,13 +789,11 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              ApiClient.extractErrorMessage(err, fallback: 'Image upload failed.'),
+              ApiClient.extractErrorMessage(err, fallback: 'GIF send failed.'),
             ),
           ),
         );
       }
-    } finally {
-      if (mounted) setState(() => _uploadingMedia = false);
     }
   }
 
@@ -1021,6 +1236,24 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
           }
           return 'Voice message';
         }(),
+      'file' => () {
+          final meta = RichPayloadMeta.tryParse(msg.plaintext);
+          final name = meta?.fileName?.trim();
+          return (name != null && name.isNotEmpty) ? name : 'File';
+        }(),
+      'video' => () {
+          final meta = RichPayloadMeta.tryParse(msg.plaintext);
+          if (meta?.durationMs != null && meta!.durationMs! > 0) {
+            return 'Video · ${ChatTimeFormat.formatDuration(Duration(milliseconds: meta.durationMs!))}';
+          }
+          return 'Video';
+        }(),
+      'location' => () {
+          final meta = RichPayloadMeta.tryParse(msg.plaintext);
+          final label = meta?.label?.trim();
+          return (label != null && label.isNotEmpty) ? label : 'Location';
+        }(),
+      'gif' => 'GIF',
       'snap' => 'Snap',
       _ => (msg.plaintext != null && msg.plaintext!.isNotEmpty)
           ? msg.plaintext!
@@ -1062,6 +1295,11 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
         : (conv?.peerDisplayName ?? conv?.peerUsername ?? 'Chat');
     final avatarUrl = isGroup ? conv?.avatarUrl : conv?.peerAvatarUrl;
     final isTyping = typingUsers.isNotEmpty;
+    final groupCallState = ref.watch(groupCallControllerProvider);
+    final activeGroupCall = isGroup
+        ? (groupCallState.activeCallsByConversation[widget.conversationId] ??
+            _fetchedActiveCall)
+        : null;
 
     final String subtitle;
     if (isTyping) {
@@ -1069,7 +1307,7 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
     } else if (isGroup) {
       subtitle = 'End-to-end encrypted group';
     } else if (conv?.isOnline == true) {
-      subtitle = 'Online · Encrypted';
+      subtitle = 'Active · Encrypted';
     } else {
       subtitle = 'End-to-end encrypted';
     }
@@ -1131,13 +1369,13 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                   },
                   child: Row(
                     children: [
-                      VoidAvatar(
+                      VoidAvatarWithPresence(
                         displayName: title,
                         imageUrl: avatarUrl,
                         httpHeaders: authHeaders,
                         size: 36,
-                        isOnline: !isGroup && (conv?.isOnline ?? false),
-                        showOnlineIndicator: !isGroup,
+                        isActive: !isGroup && (conv?.isOnline ?? false),
+                        showPresence: !isGroup,
                         isGroup: isGroup,
                       ),
                       const SizedBox(width: VoidSpacing.md),
@@ -1174,6 +1412,44 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                   ),
                 ),
                 actions: [
+                  if (isGroup) ...[
+                    VoidIconButton(
+                      icon: Icons.call_outlined,
+                      tooltip: 'Group voice call',
+                      size: 36,
+                      iconSize: 19,
+                      onPressed: () async {
+                        final ok =
+                            await VoidPermissionService.ensureMicrophone(context);
+                        if (!ok || !mounted) return;
+                        await ref
+                            .read(groupCallControllerProvider.notifier)
+                            .startGroupCall(
+                              conversationId: widget.conversationId,
+                              groupTitle: title,
+                              mediaType: CallMediaType.audio,
+                            );
+                      },
+                    ),
+                    VoidIconButton(
+                      icon: Icons.videocam_outlined,
+                      tooltip: 'Group video call',
+                      size: 36,
+                      iconSize: 20,
+                      onPressed: () async {
+                        final ok =
+                            await VoidPermissionService.ensureCameraAndMic(context);
+                        if (!ok || !mounted) return;
+                        await ref
+                            .read(groupCallControllerProvider.notifier)
+                            .startGroupCall(
+                              conversationId: widget.conversationId,
+                              groupTitle: title,
+                              mediaType: CallMediaType.video,
+                            );
+                      },
+                    ),
+                  ],
                   if (!isGroup && conv?.peerUserId != null) ...[
                     VoidIconButton(
                       icon: Icons.call_outlined,
@@ -1237,6 +1513,63 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
               ),
         body: Column(
           children: [
+            if (activeGroupCall != null && !groupCallState.isActive)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: VoidSpacing.lg,
+                  vertical: VoidSpacing.sm,
+                ),
+                decoration: BoxDecoration(
+                  color: c.surface1,
+                  border: Border(bottom: BorderSide(color: c.border)),
+                ),
+                child: Row(
+                  children: [
+                    const VoidActiveBadge(size: 11),
+                    const SizedBox(width: VoidSpacing.sm),
+                    Expanded(
+                      child: Text(
+                        '${activeGroupCall.mediaType == CallMediaType.video ? 'Video' : 'Voice'} call active · ${activeGroupCall.participantCount} joined',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: VoidTypography.micro.copyWith(
+                          color: c.inkPrimary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: VoidSpacing.sm),
+                    VoidButton(
+                      label: 'Join',
+                      compact: true,
+                      expanded: false,
+                      onPressed: () async {
+                        final bool ok;
+                        if (activeGroupCall.mediaType == CallMediaType.video) {
+                          ok = await VoidPermissionService.ensureCameraAndMic(
+                            context,
+                          );
+                        } else {
+                          ok = await VoidPermissionService.ensureMicrophone(
+                            context,
+                          );
+                        }
+                        if (!ok || !mounted) return;
+                        setState(() => _fetchedActiveCall = null);
+                        await ref
+                            .read(groupCallControllerProvider.notifier)
+                            .joinGroupCall(
+                              callId: activeGroupCall.callId,
+                              conversationId: activeGroupCall.conversationId,
+                              groupTitle: title,
+                              mediaType: activeGroupCall.mediaType,
+                            );
+                      },
+                    ),
+                  ],
+                ),
+              ),
             Expanded(
               child: messagesAsync.when(
                 loading: () => Center(
@@ -1602,9 +1935,9 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                       children: [
                         if (!isEditing) ...[
                           VoidIconButton(
-                            icon: Icons.add_photo_alternate_outlined,
-                            tooltip: 'Send photo',
-                            onPressed: _uploadingMedia ? null : _pickAndSendImage,
+                            icon: Icons.add_rounded,
+                            tooltip: 'Attach',
+                            onPressed: _uploadingMedia ? null : _openAttachmentSheet,
                           ),
                           const SizedBox(width: 2),
                         ],
@@ -1626,6 +1959,43 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                               contentPadding: const EdgeInsets.symmetric(
                                 horizontal: VoidSpacing.lg,
                                 vertical: 11,
+                              ),
+                              suffixIcon: isEditing
+                                  ? null
+                                  : Padding(
+                                      padding: const EdgeInsets.only(right: 6),
+                                      child: GestureDetector(
+                                        onTap: _uploadingMedia
+                                            ? null
+                                            : () => unawaited(_openGifSheet()),
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 7,
+                                            vertical: 3,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: c.surface1,
+                                            borderRadius:
+                                                BorderRadius.circular(6),
+                                            border: Border.all(
+                                              color: c.borderStrong,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            'GIF',
+                                            style: VoidTypography.micro.copyWith(
+                                              color: c.inkPrimary,
+                                              fontSize: 9,
+                                              fontWeight: FontWeight.w700,
+                                              letterSpacing: 0.5,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                              suffixIconConstraints: const BoxConstraints(
+                                minWidth: 0,
+                                minHeight: 0,
                               ),
                               border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(22),
@@ -1915,7 +2285,15 @@ class _MessageBubble extends StatelessWidget {
 
     final isMedia = !isDeleted && message.kind == 'media';
     final isVoice = !isDeleted && message.kind == 'voice';
-    final padH = isMedia ? 6.0 : 12.0;
+    final isFile = !isDeleted && message.kind == 'file';
+    final isVideo = !isDeleted && message.kind == 'video';
+    final isLocation = !isDeleted && message.kind == 'location';
+    final isGif = !isDeleted && message.kind == 'gif';
+    final isVisual = isMedia || isVideo || isGif;
+    final isRichBlock = isVisual || isVoice || isFile || isLocation;
+    final padH = isVisual ? 6.0 : (isLocation ? 8.0 : (isFile ? 10.0 : 12.0));
+    final padTop = isVisual ? 6.0 : 8.0;
+    final padBottom = isVisual ? 6.0 : 7.0;
 
     return Align(
       alignment: isOutgoing ? Alignment.centerRight : Alignment.centerLeft,
@@ -1932,12 +2310,7 @@ class _MessageBubble extends StatelessWidget {
               onTap: onTap,
               onLongPress: onLongPress,
               child: Container(
-                padding: EdgeInsets.fromLTRB(
-                  padH,
-                  isMedia ? 6 : 8,
-                  padH,
-                  isMedia ? 6 : 7,
-                ),
+                padding: EdgeInsets.fromLTRB(padH, padTop, padH, padBottom),
                 decoration: BoxDecoration(
                   color: bg,
                   borderRadius: radius,
@@ -2018,6 +2391,23 @@ class _MessageBubble extends StatelessWidget {
                                 message: message,
                                 isOutgoing: isOutgoing,
                               )
+                            else if (isFile)
+                              FileMessageBubble(
+                                message: message,
+                                isOutgoing: isOutgoing,
+                              )
+                            else if (isVideo)
+                              VideoMessageBubble(
+                                message: message,
+                                isOutgoing: isOutgoing,
+                              )
+                            else if (isLocation)
+                              LocationMessageBubble(
+                                message: message,
+                                isOutgoing: isOutgoing,
+                              )
+                            else if (isGif)
+                              GifMessageBubble(message: message)
                             else
                               Align(
                                 alignment: Alignment.centerLeft,
@@ -2079,6 +2469,23 @@ class _MessageBubble extends StatelessWidget {
                               message: message,
                               isOutgoing: isOutgoing,
                             )
+                          else if (isFile)
+                            FileMessageBubble(
+                              message: message,
+                              isOutgoing: isOutgoing,
+                            )
+                          else if (isVideo)
+                            VideoMessageBubble(
+                              message: message,
+                              isOutgoing: isOutgoing,
+                            )
+                          else if (isLocation)
+                            LocationMessageBubble(
+                              message: message,
+                              isOutgoing: isOutgoing,
+                            )
+                          else if (isGif)
+                            GifMessageBubble(message: message)
                           else
                             Align(
                               alignment: Alignment.centerLeft,
@@ -2109,7 +2516,7 @@ class _MessageBubble extends StatelessWidget {
                                 ],
                               ),
                             ),
-                          if (isDeleted || isMedia || isVoice) ...[
+                          if (isDeleted || isRichBlock) ...[
                             const SizedBox(height: 3),
                             Align(
                               alignment: Alignment.centerRight,

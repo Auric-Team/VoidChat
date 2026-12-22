@@ -7,6 +7,8 @@ import { authRoutes } from "./modules/auth/routes";
 import { callsRoutes } from "./modules/calls/routes";
 import { createChatRoutes } from "./modules/chat/routes";
 import { createFeedRoutes } from "./modules/feed/routes";
+import { filtersRoutes } from "./modules/filters/routes";
+import { createGifsRoutes, type GifsRouteOptions } from "./modules/gifs/routes";
 import { createMediaRoutes } from "./modules/media/routes";
 import { LocalDiskMediaStorage, type MediaStorage } from "./modules/media/storage";
 import { createStoriesRoutes } from "./modules/stories/routes";
@@ -15,7 +17,7 @@ import { usersRoutes } from "./modules/users/routes";
 import { startExpiryWorker } from "./workers/expiry";
 import type { CallManagerOptions } from "./ws/call_manager";
 import { createWsHandlers } from "./ws/handlers";
-import { type WsData, type WsHub, wsHub } from "./ws/hub";
+import { type WsConnectionMode, type WsData, type WsHub, wsHub } from "./ws/hub";
 
 export interface AppOptions {
   hub?: WsHub;
@@ -24,6 +26,8 @@ export interface AppOptions {
   enableLogger?: boolean;
   updates?: UpdatesRouteOptions;
   calls?: CallManagerOptions;
+  gifs?: GifsRouteOptions;
+  wsHandlers?: ReturnType<typeof createWsHandlers>;
 }
 
 export function createApp(options: AppOptions = {}) {
@@ -31,6 +35,7 @@ export function createApp(options: AppOptions = {}) {
   const mediaStorage = options.mediaStorage ?? new LocalDiskMediaStorage(env.MEDIA_DIR);
   const maxMediaBytes = options.maxMediaBytes ?? env.MAX_MEDIA_BYTES;
   const enableLogger = options.enableLogger ?? env.NODE_ENV !== "test";
+  const wsHandlers = options.wsHandlers;
 
   const app = new Hono<{ Variables: AppVariables }>();
 
@@ -81,12 +86,20 @@ export function createApp(options: AppOptions = {}) {
 
   app.route("/api/auth", authRoutes);
   app.route("/api/users", usersRoutes);
-  app.route("/api/chat", createChatRoutes(hub));
+  app.route(
+    "/api/chat",
+    createChatRoutes(
+      hub,
+      wsHandlers ? (convId) => wsHandlers.callManager.getActiveGroupCall(convId) : undefined,
+    ),
+  );
   app.route("/api/media", createMediaRoutes(mediaStorage, maxMediaBytes));
   app.route("/api/stories", createStoriesRoutes());
   app.route("/api/feed", createFeedRoutes());
   app.route("/api/updates", createUpdatesRoutes(options.updates));
   app.route("/api/calls", callsRoutes);
+  app.route("/api/filters", filtersRoutes);
+  app.route("/api/gifs", createGifsRoutes(options.gifs));
 
   return app;
 }
@@ -102,15 +115,17 @@ export function startServer(port: number = env.PORT, options: AppOptions = {}): 
   initDb(sqlite);
   const hub = options.hub ?? wsHub;
   const mediaStorage = options.mediaStorage ?? new LocalDiskMediaStorage(env.MEDIA_DIR);
-  const app = createApp({ ...options, hub, mediaStorage });
-  const wsHandlers = createWsHandlers(hub, options.calls);
+  const wsHandlers = options.wsHandlers ?? createWsHandlers(hub, options.calls);
+  const app = createApp({ ...options, hub, mediaStorage, wsHandlers });
 
   hub.startHeartbeat({
     intervalMs: 30_000,
     staleTimeoutMs: 90_000,
     onUserOffline: (userId) => {
-      wsHandlers.callManager.handleUserOffline(userId);
       wsHandlers.broadcastPresence(userId, false, Date.now());
+    },
+    onUserDisconnected: (userId) => {
+      wsHandlers.callManager.handleUserOffline(userId);
     },
   });
   const expiryWorker = startExpiryWorker(mediaStorage, 60_000);
@@ -141,10 +156,14 @@ export function startServer(port: number = env.PORT, options: AppOptions = {}): 
           });
         }
 
+        const rawMode = url.searchParams.get("mode")?.trim().toLowerCase();
+        const mode: WsConnectionMode = rawMode === "background" ? "background" : "foreground";
+
         const upgraded = srv.upgrade(req, {
           data: {
             userId: auth.userId,
             deviceId: auth.deviceId,
+            mode,
             connectedAt: Date.now(),
             lastPongAt: Date.now(),
             subscriptions: new Set<string>(),

@@ -10,6 +10,7 @@ import '../../core/db/app_database.dart';
 import '../../core/network/ws_client.dart';
 import 'chat_models.dart';
 import 'chat_repository.dart';
+import 'widgets/void_active_badge.dart';
 
 class ChatsListScreen extends ConsumerStatefulWidget {
   const ChatsListScreen({super.key});
@@ -264,13 +265,13 @@ class _ConversationTile extends StatelessWidget {
         ),
         child: Row(
           children: [
-            VoidAvatar(
+            VoidAvatarWithPresence(
               displayName: name,
               imageUrl: avatarUrl,
               httpHeaders: httpHeaders,
               size: 48,
-              isOnline: !isGroup && conversation.isOnline,
-              showOnlineIndicator: !isGroup,
+              isActive: !isGroup && conversation.isOnline,
+              showPresence: !isGroup,
               isGroup: isGroup,
             ),
             const SizedBox(width: VoidSpacing.md),

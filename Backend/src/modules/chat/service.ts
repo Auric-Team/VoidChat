@@ -730,10 +730,17 @@ export function deleteMessage(
   };
 }
 
+export interface ActiveCallInfo {
+  callId: string;
+  mediaType: "audio" | "video";
+  participantCount: number;
+}
+
 export function getConversationDetails(
   userId: string,
   conversationId: string,
   hub: WsHub = wsHub,
+  getActiveGroupCall?: (conversationId: string) => ActiveCallInfo | null,
 ) {
   const conv = db
     .select({
@@ -771,9 +778,13 @@ export function getConversationDetails(
     throw new ChatServiceError(403, "FORBIDDEN", "Not a member of this conversation");
   }
 
+  const activeCall =
+    conv.type === "group" && getActiveGroupCall ? getActiveGroupCall(conversationId) : null;
+
   return {
     conversation: conv,
     myRole: myMembership.role,
+    activeCall,
     members: rows.map((r) => ({
       userId: r.userId,
       username: r.username,

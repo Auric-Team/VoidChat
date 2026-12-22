@@ -311,7 +311,16 @@ class IncomingCallActivity : Activity() {
                 Color.parseColor("#0A0A0A"),
             ),
         ) {
-            dispatchServiceAction(VoidCallService.ACTION_ACCEPT)
+            dispatchServiceAction(VoidCallService.ACTION_STOP_RINGING)
+            val mainIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(VoidCallService.EXTRA_CALL_ACTION, "accept")
+                putExtra(VoidCallService.EXTRA_CALL_JSON, currentCallJson)
+                putExtra(VoidCallService.EXTRA_CALL_ID, currentCallId)
+            }
+            startActivity(mainIntent)
             finishAndRemoveTask()
         }
 

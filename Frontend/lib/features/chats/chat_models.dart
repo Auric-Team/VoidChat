@@ -326,6 +326,10 @@ String formatMessagePreview({
 }) {
   if (isDeleted) return 'Message deleted';
   return switch (kind) {
+    'file' => 'File',
+    'video' => 'Video',
+    'location' => 'Location',
+    'gif' => 'GIF',
     'media' => () {
         final meta = EncryptedMediaPayloadMeta.tryParse(plaintext);
         final caption = meta?.caption?.trim();

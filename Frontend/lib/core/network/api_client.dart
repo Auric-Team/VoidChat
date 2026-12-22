@@ -275,7 +275,11 @@ class ApiClient {
     final response = await _dio.post<Map<String, dynamic>>(
       '/api/media/upload',
       data: formData,
-      options: Options(contentType: 'multipart/form-data'),
+      options: Options(
+        contentType: 'multipart/form-data',
+        sendTimeout: const Duration(minutes: 5),
+        receiveTimeout: const Duration(minutes: 5),
+      ),
     );
     return response.data ?? <String, dynamic>{};
   }
@@ -284,7 +288,10 @@ class ApiClient {
   Future<Uint8List> downloadMediaBytes(String mediaId) async {
     final response = await _dio.get<List<int>>(
       '/api/media/$mediaId',
-      options: Options(responseType: ResponseType.bytes),
+      options: Options(
+        responseType: ResponseType.bytes,
+        receiveTimeout: const Duration(minutes: 5),
+      ),
     );
     return Uint8List.fromList(response.data ?? const <int>[]);
   }

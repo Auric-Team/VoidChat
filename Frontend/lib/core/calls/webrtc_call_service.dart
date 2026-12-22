@@ -181,6 +181,7 @@ typedef IceServersFetcher = Future<List<Map<String, dynamic>>> Function();
 class DefaultWebRtcCallDriver implements WebRtcCallDriver {
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
+  bool _ownsLocalStream = true;
   RTCVideoRenderer? _localRenderer;
   RTCVideoRenderer? _remoteRenderer;
   bool _isFrontCamera = true;
@@ -190,6 +191,73 @@ class DefaultWebRtcCallDriver implements WebRtcCallDriver {
 
   @override
   RTCVideoRenderer? get remoteRenderer => _remoteRenderer;
+
+  /// Opens a single local audio/video [MediaStream] with VoidChat's ultra-HD
+  /// Opus 48 kHz and 1080p30->720p30 constraints.
+  static Future<MediaStream> openLocalMediaStream(CallMediaType mediaType) =>
+      _openLocalMedia(mediaType);
+
+  /// Initializes this peer connection using a pre-opened shared local stream
+  /// (used by mesh group calls so Android Camera2/mic are opened only once).
+  Future<void> initializeWithSharedStream({
+    required List<Map<String, dynamic>> iceServers,
+    required MediaStream sharedLocalStream,
+    required void Function(CallIceCandidateData candidate) onLocalIceCandidate,
+    required void Function(bool hasVideo) onRemoteStream,
+    required void Function(bool connected) onConnectionState,
+  }) async {
+    await dispose();
+
+    _remoteRenderer = RTCVideoRenderer();
+    await _remoteRenderer!.initialize();
+
+    final config = <String, dynamic>{
+      'iceServers': iceServers,
+      'sdpSemantics': 'unified-plan',
+      'iceCandidatePoolSize': 4,
+    };
+
+    final pc = await createPeerConnection(config);
+    _pc = pc;
+    _ownsLocalStream = false;
+    _localStream = sharedLocalStream;
+
+    pc.onIceCandidate = (RTCIceCandidate candidate) {
+      final raw = candidate.candidate;
+      if (raw == null || raw.isEmpty) return;
+      onLocalIceCandidate(
+        CallIceCandidateData(
+          candidate: raw,
+          sdpMid: candidate.sdpMid,
+          sdpMLineIndex: candidate.sdpMLineIndex,
+        ),
+      );
+    };
+
+    pc.onTrack = (RTCTrackEvent event) {
+      if (event.streams.isNotEmpty) {
+        final stream = event.streams.first;
+        _remoteRenderer?.srcObject = stream;
+        onRemoteStream(stream.getVideoTracks().isNotEmpty);
+      } else if (event.track.kind == 'video') {
+        onRemoteStream(true);
+      }
+    };
+
+    pc.onConnectionState = (RTCPeerConnectionState state) {
+      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+        onConnectionState(true);
+      } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
+          state == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected ||
+          state == RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
+        onConnectionState(false);
+      }
+    };
+
+    for (final track in sharedLocalStream.getTracks()) {
+      await pc.addTrack(track, sharedLocalStream);
+    }
+  }
 
   @override
   Future<void> initialize({
@@ -214,6 +282,7 @@ class DefaultWebRtcCallDriver implements WebRtcCallDriver {
 
     final pc = await createPeerConnection(config);
     _pc = pc;
+    _ownsLocalStream = true;
 
     pc.onIceCandidate = (RTCIceCandidate candidate) {
       final raw = candidate.candidate;
@@ -259,7 +328,7 @@ class DefaultWebRtcCallDriver implements WebRtcCallDriver {
     await Helper.setSpeakerphoneOn(mediaType == CallMediaType.video);
   }
 
-  Future<MediaStream> _openLocalMedia(CallMediaType mediaType) async {
+  static Future<MediaStream> _openLocalMedia(CallMediaType mediaType) async {
     const audioConstraints = <String, dynamic>{
       'echoCancellation': true,
       'noiseSuppression': true,
@@ -422,8 +491,10 @@ class DefaultWebRtcCallDriver implements WebRtcCallDriver {
   @override
   Future<void> dispose() async {
     final stream = _localStream;
+    final ownsStream = _ownsLocalStream;
     _localStream = null;
-    if (stream != null) {
+    _ownsLocalStream = true;
+    if (stream != null && ownsStream) {
       for (final track in stream.getTracks()) {
         try {
           await track.stop();
@@ -496,7 +567,7 @@ class CallController extends Notifier<CallState> {
   static const Duration _endedDismissDelay = Duration(milliseconds: 1400);
 
   StreamSubscription<WsServerEvent>? _wsSub;
-  StreamSubscription<PendingNativeCall>? _pendingSub;
+  StreamSubscription<void>? _endActiveSub;
   Timer? _elapsedTimer;
   Timer? _endedTimer;
   Timer? _ringTimeoutTimer;
@@ -518,15 +589,21 @@ class CallController extends Notifier<CallState> {
     _wsSub?.cancel();
     _wsSub = ws.events.listen(_onWsEvent);
 
-    _pendingSub?.cancel();
-    _pendingSub = bridge.pendingCalls.listen(handlePendingNativeCall);
+    _endActiveSub?.cancel();
+    _endActiveSub = bridge.endActiveCallRequests.listen((_) {
+      if (state.isActive) {
+        unawaited(endCall(reason: 'ended'));
+      }
+    });
 
     ref.onDispose(() {
       _wsSub?.cancel();
-      _pendingSub?.cancel();
+      _endActiveSub?.cancel();
       _elapsedTimer?.cancel();
       _endedTimer?.cancel();
       _ringTimeoutTimer?.cancel();
+      unawaited(bridge.stopRingback());
+      unawaited(bridge.exitActiveCallMode());
       unawaited(_driver?.dispose());
       _driver = null;
     });
@@ -570,11 +647,13 @@ class CallController extends Notifier<CallState> {
       conversationId: conversationId,
     );
 
+    unawaited(ref.read(callNativeBridgeProvider).startRingback());
     _startRingTimeout(callId);
   }
 
   Future<void> handlePendingNativeCall(PendingNativeCall pending) async {
     final event = pending.incoming;
+    if (event == null) return;
     if (_activeCallId == event.callId && state.isActive) {
       if (pending.action == 'accept' &&
           state.phase == CallPhase.incomingRinging) {
@@ -604,7 +683,15 @@ class CallController extends Notifier<CallState> {
     if (callId == null || state.phase != CallPhase.incomingRinging) return;
 
     _ringTimeoutTimer?.cancel();
-    unawaited(ref.read(callNativeBridgeProvider).dismissIncomingCall(callId: callId));
+    final bridge = ref.read(callNativeBridgeProvider);
+    unawaited(bridge.stopRingback());
+    unawaited(bridge.dismissIncomingCall(callId: callId));
+    unawaited(
+      bridge.enterActiveCallMode(
+        peerName: state.peer?.displayName ?? 'VoidChat call',
+        mediaType: state.isVideo ? 'video' : 'audio',
+      ),
+    );
 
     state = state.copyWith(
       phase: CallPhase.connecting,
@@ -758,6 +845,14 @@ class CallController extends Notifier<CallState> {
 
   Future<void> _handleRemoteAccepted(String callId) async {
     _ringTimeoutTimer?.cancel();
+    final bridge = ref.read(callNativeBridgeProvider);
+    unawaited(bridge.stopRingback());
+    unawaited(
+      bridge.enterActiveCallMode(
+        peerName: state.peer?.displayName ?? 'VoidChat call',
+        mediaType: state.isVideo ? 'video' : 'audio',
+      ),
+    );
     state = state.copyWith(phase: CallPhase.connecting);
 
     await _prepareDriver(callId: callId, mediaType: state.mediaType);
@@ -938,6 +1033,10 @@ class CallController extends Notifier<CallState> {
     final driver = _driver;
     _driver = null;
     await driver?.dispose();
+
+    final bridge = ref.read(callNativeBridgeProvider);
+    unawaited(bridge.stopRingback());
+    unawaited(bridge.exitActiveCallMode());
 
     if (!ref.mounted) return;
     state = state.copyWith(

@@ -36,6 +36,8 @@ android/.gradle/
 android/build/
 *.apk
 *.aab
+*.jks
+key.properties
 
 # Symbolication related
 app.*.symbols

@@ -144,7 +144,9 @@ export const messages = sqliteTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     clientTempId: text("client_temp_id"),
-    kind: text("kind", { enum: ["text", "media", "voice", "snap", "system"] }).notNull(),
+    kind: text("kind", {
+      enum: ["text", "media", "voice", "snap", "system", "file", "video", "location", "gif"],
+    }).notNull(),
     ciphertext: text("ciphertext").notNull(),
     nonce: text("nonce").notNull(),
     ephemeralPubKey: text("ephemeral_pub_key"),
@@ -336,5 +338,20 @@ export const postSaves = sqliteTable(
   (table) => [
     primaryKey({ columns: [table.postId, table.userId] }),
     index("post_saves_user_idx").on(table.userId),
+  ],
+);
+
+export const userFilters = sqliteTable(
+  "user_filters",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    filterId: text("filter_id").notNull(),
+    installedAt: integer("installed_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.filterId] }),
+    index("user_filters_user_idx").on(table.userId),
   ],
 );
