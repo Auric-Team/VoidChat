@@ -24,6 +24,7 @@ import '../../core/permissions/permission_service.dart';
 import 'chat_models.dart';
 import 'chat_repository.dart';
 import 'widgets/attachment_sheets.dart';
+import 'widgets/call_event_bubble.dart';
 import 'widgets/encrypted_image_bubble.dart';
 import 'widgets/rich_message_bubbles.dart';
 import 'widgets/void_active_badge.dart';
@@ -972,9 +973,11 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
   void _showMessageActions(LocalMessage msg, String? selfId) {
     final c = VoidColors.of(context);
     final isDeleted = msg.deletedAt != null;
+    final effectiveKind = inferEffectiveMessageKind(msg.kind, msg.plaintext);
+    final isCall = !isDeleted && effectiveKind == 'call';
     final isOwn = selfId != null && msg.senderId == selfId;
     final isText = !isDeleted &&
-        inferEffectiveMessageKind(msg.kind, msg.plaintext) == 'text' &&
+        effectiveKind == 'text' &&
         (msg.plaintext?.isNotEmpty ?? false);
 
     HapticFeedback.mediumImpact();
@@ -995,7 +998,7 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                 borderRadius: VoidRadii.pillAll,
               ),
             ),
-            if (!isDeleted && !msg.id.startsWith('temp:')) ...[
+            if (!isDeleted && !isCall && !msg.id.startsWith('temp:')) ...[
               Padding(
                 padding: const EdgeInsets.fromLTRB(
                   VoidSpacing.md,
@@ -1068,7 +1071,7 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
               const VoidDivider(),
             ] else
               const SizedBox(height: VoidSpacing.sm),
-            if (!isDeleted)
+            if (!isDeleted && !isCall)
               _ActionRow(
                 icon: Icons.reply_rounded,
                 label: 'Reply',
@@ -1189,6 +1192,10 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
           return (label != null && label.isNotEmpty) ? label : 'Location';
         }(),
       'gif' => 'GIF',
+      'call' => CallEventMeta.tryParse(msg.plaintext)?.titleFor(
+            ref.read(authStateProvider).session?.userId,
+          ) ??
+          'Call',
       'snap' => 'Snap',
       _ => (msg.plaintext != null && msg.plaintext!.isNotEmpty)
           ? msg.plaintext!
@@ -1633,6 +1640,13 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                       final replyMsg =
                           msg.replyToId != null ? byId[msg.replyToId!] : null;
 
+                      final isCallMsg = msg.deletedAt == null &&
+                          inferEffectiveMessageKind(msg.kind, msg.plaintext) ==
+                              'call';
+                      final callMeta = isCallMsg
+                          ? CallEventMeta.tryParse(msg.plaintext)
+                          : null;
+
                       return Column(
                         key: msgKey,
                         mainAxisSize: MainAxisSize.min,
@@ -1680,8 +1694,103 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                                       : Colors.transparent),
                               borderRadius: BorderRadius.circular(14),
                             ),
-                            child: _SwipeToReplyBubble(
-                              enabled: !_isSelecting && msg.deletedAt == null,
+                            child: callMeta != null
+                                ? InkWell(
+                                    borderRadius: BorderRadius.circular(16),
+                                    onTap: _isSelecting
+                                        ? () => _toggleSelection(msg.id)
+                                        : null,
+                                    child: Row(
+                                      children: [
+                                        if (_isSelecting)
+                                          Padding(
+                                            padding:
+                                                const EdgeInsets.only(right: 8),
+                                            child: Icon(
+                                              isSelected
+                                                  ? Icons.check_circle_rounded
+                                                  : Icons
+                                                      .radio_button_unchecked_rounded,
+                                              size: 20,
+                                              color: isSelected
+                                                  ? c.inkPrimary
+                                                  : c.inkMuted,
+                                            ),
+                                          ),
+                                        Expanded(
+                                          child: CallEventBubble(
+                                            meta: callMeta,
+                                            selfId: selfId,
+                                            createdAtMs: msg.createdAt,
+                                            onLongPress: _isSelecting
+                                                ? () => _toggleSelection(msg.id)
+                                                : () => _showMessageActions(
+                                                      msg,
+                                                      selfId,
+                                                    ),
+                                            onCallback: (!isGroup &&
+                                                    conv?.peerUserId != null)
+                                                ? () async {
+                                                    final bool ok;
+                                                    if (callMeta.isVideo) {
+                                                      ok =
+                                                          await VoidPermissionService
+                                                              .ensureCameraAndMic(
+                                                        context,
+                                                      );
+                                                    } else {
+                                                      ok =
+                                                          await VoidPermissionService
+                                                              .ensureMicrophone(
+                                                        context,
+                                                      );
+                                                    }
+                                                    if (!ok ||
+                                                        !mounted ||
+                                                        conv?.peerUserId ==
+                                                            null) {
+                                                      return;
+                                                    }
+                                                    await ref
+                                                        .read(
+                                                          callControllerProvider
+                                                              .notifier,
+                                                        )
+                                                        .startCall(
+                                                          peer: CallPeer(
+                                                            id: conv!
+                                                                .peerUserId!,
+                                                            username: conv
+                                                                    .peerUsername ??
+                                                                '',
+                                                            displayName: conv
+                                                                    .peerDisplayName ??
+                                                                conv
+                                                                    .peerUsername ??
+                                                                '',
+                                                            avatarUrl: conv
+                                                                .peerAvatarUrl,
+                                                          ),
+                                                          mediaType:
+                                                              callMeta.isVideo
+                                                                  ? CallMediaType
+                                                                      .video
+                                                                  : CallMediaType
+                                                                      .audio,
+                                                          conversationId: widget
+                                                              .conversationId,
+                                                        );
+                                                  }
+                                                : null,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  )
+                                : _SwipeToReplyBubble(
+                              enabled: !_isSelecting &&
+                                  msg.deletedAt == null &&
+                                  !isCallMsg,
                               onReply: () => _beginReply(msg),
                               child: InkWell(
                                 borderRadius: BorderRadius.circular(14),

@@ -29,6 +29,7 @@ const { LocalDiskMediaStorage } = await import("../src/modules/media/storage");
 const { crc32 } = await import("../src/modules/updates/zip_builder");
 const { runExpiryPass } = await import("../src/workers/expiry");
 const { startServer } = await import("../src/index");
+const { CallManager } = await import("../src/ws/call_manager");
 const { WsHub } = await import("../src/ws/hub");
 
 type UserSession = {
@@ -2151,6 +2152,180 @@ describe("VoidChat Backend Phase 1", () => {
       bobWs.close();
       charlieWs.close();
       outsiderWs.close();
+    }
+  });
+
+  test("Phase 8: call logs + in-chat call event cards (completed/missed/declined/cancelled/busy) + history/delete", async () => {
+    const aliceWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${alice.accessToken}`);
+    const bobWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${bob.accessToken}`);
+
+    try {
+      // 1. Completed call -> durationSeconds >= 1 + msg.new(kind: "call") broadcast to both.
+      aliceWs.send({
+        type: "call.invite",
+        callId: "p8-completed",
+        targetUserId: bob.user.id,
+        conversationId: dmId,
+        mediaType: "audio",
+      });
+      await bobWs.waitFor((f) => f.type === "call.incoming" && f.callId === "p8-completed");
+      bobWs.send({ type: "call.accept", callId: "p8-completed" });
+      await aliceWs.waitFor((f) => f.type === "call.accepted" && f.callId === "p8-completed");
+      await Bun.sleep(40);
+      aliceWs.send({ type: "call.end", callId: "p8-completed", reason: "hangup" });
+
+      const compCardAlice = await aliceWs.waitFor(
+        (f) =>
+          f.type === "msg.new" &&
+          (f.message as { kind: string; ciphertext: string }).kind === "call" &&
+          (f.message as { ciphertext: string }).ciphertext.includes("p8-completed"),
+      );
+      const compMeta = JSON.parse(
+        (compCardAlice.message as { ciphertext: string }).ciphertext,
+      ) as { outcome: string; durationSeconds: number; mediaType: string };
+      expect(compMeta.outcome).toBe("completed");
+      expect(compMeta.durationSeconds).toBeGreaterThanOrEqual(1);
+      expect(compMeta.mediaType).toBe("audio");
+
+      await bobWs.waitFor(
+        (f) =>
+          f.type === "msg.new" &&
+          (f.message as { kind: string; ciphertext: string }).kind === "call" &&
+          (f.message as { ciphertext: string }).ciphertext.includes("p8-completed"),
+      );
+
+      // 2. Declined call -> outcome "declined" + in-chat call card.
+      aliceWs.send({
+        type: "call.invite",
+        callId: "p8-declined",
+        targetUserId: bob.user.id,
+        conversationId: dmId,
+        mediaType: "video",
+      });
+      await bobWs.waitFor((f) => f.type === "call.incoming" && f.callId === "p8-declined");
+      bobWs.send({ type: "call.decline", callId: "p8-declined", reason: "declined" });
+      const decCard = await aliceWs.waitFor(
+        (f) =>
+          f.type === "msg.new" &&
+          (f.message as { kind: string; ciphertext: string }).kind === "call" &&
+          (f.message as { ciphertext: string }).ciphertext.includes("p8-declined"),
+      );
+      expect(
+        JSON.parse((decCard.message as { ciphertext: string }).ciphertext).outcome,
+      ).toBe("declined");
+
+      // 3. Cancelled call (caller hangs up before answer) -> outcome "cancelled".
+      aliceWs.send({
+        type: "call.invite",
+        callId: "p8-cancelled",
+        targetUserId: bob.user.id,
+        conversationId: dmId,
+        mediaType: "audio",
+      });
+      await bobWs.waitFor((f) => f.type === "call.incoming" && f.callId === "p8-cancelled");
+      aliceWs.send({ type: "call.end", callId: "p8-cancelled", reason: "hangup" });
+      const canCard = await bobWs.waitFor(
+        (f) =>
+          f.type === "msg.new" &&
+          (f.message as { kind: string; ciphertext: string }).kind === "call" &&
+          (f.message as { ciphertext: string }).ciphertext.includes("p8-cancelled"),
+      );
+      expect(
+        JSON.parse((canCard.message as { ciphertext: string }).ciphertext).outcome,
+      ).toBe("cancelled");
+
+      // 4. Missed call (ring timeout using dedicated CallManager with 50ms timeout).
+      const timeoutHub = new WsHub();
+      const timeoutMgr = new CallManager(timeoutHub, { ringTimeoutMs: 50 });
+      const mockCallerWs = {
+        data: {
+          userId: alice.user.id,
+          deviceId: alice.deviceId,
+          mode: "foreground" as const,
+          connectedAt: Date.now(),
+          lastPongAt: Date.now(),
+          subscriptions: new Set<string>(),
+        },
+        send() {},
+        ping() {},
+        close() {},
+      } as unknown as Parameters<typeof timeoutMgr.handleInvite>[0];
+      timeoutMgr.handleInvite(mockCallerWs, {
+        callId: "p8-missed",
+        targetUserId: bob.user.id,
+        conversationId: dmId,
+        mediaType: "video",
+      });
+      await Bun.sleep(100);
+      timeoutMgr.stop();
+
+      // 5. GET /api/calls/history?filter=all & filter=missed (for Bob).
+      const allRes = await api("/api/calls/history?filter=all&limit=50", {}, bob.accessToken);
+      expect(allRes.status).toBe(200);
+      const allBody = (await allRes.json()) as {
+        calls: Array<{
+          id: string;
+          callId: string;
+          outcome: string;
+          direction: string;
+          durationSeconds: number;
+          peer: { id: string; username: string };
+        }>;
+      };
+      const missedRow = allBody.calls.find((c) => c.callId === "p8-missed");
+      const completedRow = allBody.calls.find((c) => c.callId === "p8-completed");
+      const declinedRow = allBody.calls.find((c) => c.callId === "p8-declined");
+      const cancelledRow = allBody.calls.find((c) => c.callId === "p8-cancelled");
+      expect(missedRow?.outcome).toBe("missed");
+      expect(missedRow?.direction).toBe("incoming");
+      expect(missedRow?.peer.id).toBe(alice.user.id);
+      expect(completedRow?.outcome).toBe("completed");
+      expect(completedRow?.durationSeconds).toBeGreaterThanOrEqual(1);
+      expect(declinedRow?.outcome).toBe("declined");
+      expect(cancelledRow?.outcome).toBe("cancelled");
+
+      // Busy call created in Phase 4 should also be persisted.
+      const busyRow = allBody.calls.find((c) => c.callId === "call-busy");
+      expect(busyRow?.outcome).toBe("busy");
+
+      // Missed filter returns incoming missed/cancelled only.
+      const missedRes = await api("/api/calls/history?filter=missed&limit=50", {}, bob.accessToken);
+      expect(missedRes.status).toBe(200);
+      const missedBody = (await missedRes.json()) as typeof allBody;
+      expect(missedBody.calls.some((c) => c.callId === "p8-missed")).toBe(true);
+      expect(missedBody.calls.some((c) => c.callId === "p8-cancelled")).toBe(true);
+      expect(missedBody.calls.some((c) => c.callId === "p8-completed")).toBe(false);
+      expect(missedBody.calls.some((c) => c.callId === "p8-declined")).toBe(false);
+
+      // Non-participant Charlie cannot delete; participant Alice can delete.
+      const delForbidden = await api(
+        `/api/calls/history/${missedRow!.id}`,
+        { method: "DELETE" },
+        charlie.accessToken,
+      );
+      expect(delForbidden.status).toBe(403);
+
+      const delOk = await api(
+        `/api/calls/history/${missedRow!.id}`,
+        { method: "DELETE" },
+        alice.accessToken,
+      );
+      expect(delOk.status).toBe(200);
+      expect(await delOk.json()).toEqual({ deleted: true, id: missedRow!.id });
+
+      // Confirm timeline contains kind="call" message for p8-missed too.
+      const histRes = await api(`/api/chat/conversations/${dmId}/messages?limit=20`, {}, bob.accessToken);
+      const histBody = (await histRes.json()) as {
+        messages: Array<{ kind: string; ciphertext: string }>;
+      };
+      expect(
+        histBody.messages.some(
+          (m) => m.kind === "call" && m.ciphertext.includes("p8-missed"),
+        ),
+      ).toBe(true);
+    } finally {
+      aliceWs.close();
+      bobWs.close();
     }
   });
 });

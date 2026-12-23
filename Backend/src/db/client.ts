@@ -108,7 +108,7 @@ CREATE TABLE IF NOT EXISTS messages (
   conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
   sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   client_temp_id TEXT,
-  kind TEXT NOT NULL CHECK (kind IN ('text', 'media', 'voice', 'snap', 'system', 'file', 'video', 'location', 'gif')),
+  kind TEXT NOT NULL CHECK (kind IN ('text', 'media', 'voice', 'snap', 'system', 'file', 'video', 'location', 'gif', 'call')),
   ciphertext TEXT NOT NULL,
   nonce TEXT NOT NULL,
   ephemeral_pub_key TEXT,
@@ -226,6 +226,23 @@ CREATE TABLE IF NOT EXISTS user_filters (
   PRIMARY KEY (user_id, filter_id)
 );
 CREATE INDEX IF NOT EXISTS user_filters_user_idx ON user_filters (user_id);
+
+CREATE TABLE IF NOT EXISTS call_logs (
+  id TEXT PRIMARY KEY NOT NULL,
+  call_id TEXT NOT NULL,
+  conversation_id TEXT,
+  caller_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  callee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  media_type TEXT NOT NULL CHECK (media_type IN ('audio', 'video')),
+  outcome TEXT NOT NULL CHECK (outcome IN ('completed', 'missed', 'declined', 'cancelled', 'busy')),
+  duration_seconds INTEGER NOT NULL DEFAULT 0,
+  started_at INTEGER NOT NULL,
+  answered_at INTEGER,
+  ended_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS call_logs_call_id_idx ON call_logs (call_id);
+CREATE INDEX IF NOT EXISTS call_logs_caller_started_idx ON call_logs (caller_id, started_at);
+CREATE INDEX IF NOT EXISTS call_logs_callee_started_idx ON call_logs (callee_id, started_at);
 `;
 
 ensureParentDir(env.DB_PATH);
@@ -262,18 +279,18 @@ function ensureMessagesKindConstraint(targetSqlite: Database): void {
   const row = targetSqlite
     .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages'")
     .get() as { sql?: string } | null;
-  if (!row?.sql || row.sql.includes("'location'")) return;
+  if (!row?.sql || (row.sql.includes("'location'") && row.sql.includes("'call'"))) return;
 
   targetSqlite.exec("PRAGMA foreign_keys = OFF;");
   try {
     targetSqlite.transaction(() => {
       targetSqlite.exec(`
-        CREATE TABLE messages_phase5_new (
+        CREATE TABLE messages_phase8_new (
           id TEXT PRIMARY KEY NOT NULL,
           conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
           sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           client_temp_id TEXT,
-          kind TEXT NOT NULL CHECK (kind IN ('text', 'media', 'voice', 'snap', 'system', 'file', 'video', 'location', 'gif')),
+          kind TEXT NOT NULL CHECK (kind IN ('text', 'media', 'voice', 'snap', 'system', 'file', 'video', 'location', 'gif', 'call')),
           ciphertext TEXT NOT NULL,
           nonce TEXT NOT NULL,
           ephemeral_pub_key TEXT,
@@ -284,7 +301,7 @@ function ensureMessagesKindConstraint(targetSqlite: Database): void {
           expires_at INTEGER,
           created_at INTEGER NOT NULL
         );
-        INSERT INTO messages_phase5_new (
+        INSERT INTO messages_phase8_new (
           id, conversation_id, sender_id, client_temp_id, kind, ciphertext, nonce,
           ephemeral_pub_key, media_id, reply_to_id, edited_at, deleted_at, expires_at, created_at
         )
@@ -293,7 +310,7 @@ function ensureMessagesKindConstraint(targetSqlite: Database): void {
           ephemeral_pub_key, media_id, reply_to_id, edited_at, deleted_at, expires_at, created_at
         FROM messages;
         DROP TABLE messages;
-        ALTER TABLE messages_phase5_new RENAME TO messages;
+        ALTER TABLE messages_phase8_new RENAME TO messages;
         CREATE INDEX IF NOT EXISTS messages_conv_id_idx ON messages (conversation_id, id);
         CREATE INDEX IF NOT EXISTS messages_conv_created_idx ON messages (conversation_id, created_at);
         CREATE INDEX IF NOT EXISTS messages_expires_idx ON messages (expires_at);

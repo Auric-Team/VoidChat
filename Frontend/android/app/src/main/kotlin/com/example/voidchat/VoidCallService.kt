@@ -72,9 +72,11 @@ class VoidCallService : Service() {
         private const val CHANNEL_BACKGROUND = "voidchat_bg_conn"
         private const val CHANNEL_CALLS = "voidchat_incoming_calls"
         private const val CHANNEL_ACTIVE_CALL = "voidchat_active_call"
+        private const val CHANNEL_MISSED_CALLS = "voidchat_missed_calls"
         private const val NOTIF_ID_BG = 4100
         private const val NOTIF_ID_CALL = 4101
         private const val NOTIF_ID_ACTIVE_CALL = 4102
+        private const val NOTIF_ID_MISSED_BASE = 4200
         private const val HEARTBEAT_INTERVAL_MS = 25_000L
         private const val MAX_RECONNECT_MS = 30_000L
         private const val RINGBACK_SAMPLE_RATE = 16_000
@@ -103,6 +105,7 @@ class VoidCallService : Service() {
     private var reconnectAttempts = 0
     private var activeIncomingCallId: String? = null
     private var activeIncomingCallJson: String? = null
+    private var activeIncomingIsGroup = false
     private var inActiveCall = false
     private var ringtone: Ringtone? = null
     private var vibrator: Vibrator? = null
@@ -384,10 +387,30 @@ class VoidCallService : Service() {
             }
 
             "call.ended", "call.declined", "call.accepted", "group_call.ended" -> {
+                val frameType = json.optString("type")
                 val callId = json.optString("callId", "")
+                val reason = json.optString("reason", "")
                 mainHandler.post {
                     if (callId.isNotBlank() && callId == activeIncomingCallId) {
+                        val savedJson = activeIncomingCallJson
+                        val wasGroup = activeIncomingIsGroup
                         stopRingingAndCancelCallNotification()
+
+                        val isMissedReason = frameType == "call.ended" &&
+                            !wasGroup &&
+                            !inActiveCall &&
+                            reason != "answered_elsewhere" &&
+                            reason in setOf(
+                                "timeout",
+                                "cancelled",
+                                "disconnected",
+                                "caller_ended",
+                                "ended",
+                                "hangup",
+                            )
+                        if (isMissedReason && !savedJson.isNullOrBlank()) {
+                            postMissedCallNotification(callId, savedJson)
+                        }
                     }
                 }
             }
@@ -398,6 +421,7 @@ class VoidCallService : Service() {
         if (VoidCallPrefs.isUiForeground(this) || inActiveCall) return
         activeIncomingCallId = callId
         activeIncomingCallJson = json.toString()
+        activeIncomingIsGroup = isGroup
 
         val callerObj = if (isGroup) {
             json.optJSONObject("startedBy")
@@ -809,6 +833,7 @@ class VoidCallService : Service() {
         val dismissedId = activeIncomingCallId
         activeIncomingCallId = null
         activeIncomingCallJson = null
+        activeIncomingIsGroup = false
         stopRingingOnly()
 
         if (!inActiveCall) {
@@ -866,6 +891,46 @@ class VoidCallService : Service() {
             .build()
     }
 
+    private fun postMissedCallNotification(callId: String, rawCallJson: String) {
+        val parsed = try {
+            JSONObject(rawCallJson)
+        } catch (_: Exception) {
+            return
+        }
+        val isVideo = parsed.optString("mediaType", "audio") == "video"
+        val callerObj = parsed.optJSONObject("caller")
+        val displayName = callerObj?.optString("displayName")?.takeIf { it.isNotBlank() }
+            ?: callerObj?.optString("username")?.takeIf { it.isNotBlank() }
+            ?: "Unknown caller"
+        val username = callerObj?.optString("username")?.takeIf { it.isNotBlank() } ?: ""
+        val body = if (username.isNotBlank()) "$displayName (@$username)" else displayName
+
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingId = NOTIF_ID_MISSED_BASE + (callId.hashCode() and 0x7FFF)
+        val contentPending = PendingIntent.getActivity(
+            this,
+            pendingId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notification = NotificationCompat.Builder(this, CHANNEL_MISSED_CALLS)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(if (isVideo) "Missed video call" else "Missed voice call")
+            .setContentText(body)
+            .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setContentIntent(contentPending)
+            .build()
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(pendingId, notification)
+    }
+
     private fun ensureChannels() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -901,9 +966,20 @@ class VoidCallService : Service() {
             enableVibration(false)
         }
 
+        val missed = NotificationChannel(
+            CHANNEL_MISSED_CALLS,
+            "Missed Calls",
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            setShowBadge(true)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            enableVibration(true)
+        }
+
         nm.createNotificationChannel(bg)
         nm.createNotificationChannel(calls)
         nm.createNotificationChannel(active)
+        nm.createNotificationChannel(missed)
     }
 
     private fun toWsUrl(baseUrl: String, token: String): String {

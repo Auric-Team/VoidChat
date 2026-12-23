@@ -10,6 +10,7 @@ export const messageKindSchema = z.enum([
   "video",
   "location",
   "gif",
+  "call",
 ]);
 
 export const receiptStatusSchema = z.enum([

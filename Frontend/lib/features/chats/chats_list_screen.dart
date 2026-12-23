@@ -66,6 +66,31 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
         ),
         actions: [
           Padding(
+            padding: const EdgeInsets.only(right: VoidSpacing.xs + 2),
+            child: Material(
+              color: c.surface2,
+              shape: CircleBorder(
+                side: BorderSide(color: c.borderStrong, width: 1),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => context.push('/calls/history'),
+                child: SizedBox(
+                  width: 34,
+                  height: 34,
+                  child: Tooltip(
+                    message: 'Call history',
+                    child: Icon(
+                      Icons.call_outlined,
+                      size: 17,
+                      color: c.inkPrimary,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Padding(
             padding: const EdgeInsets.only(right: VoidSpacing.md),
             child: Material(
               color: c.surface2,

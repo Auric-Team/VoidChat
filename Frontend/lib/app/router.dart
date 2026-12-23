@@ -7,6 +7,7 @@ import '../features/auth/login_screen.dart';
 import '../features/auth/recover_password_screen.dart';
 import '../features/auth/recovery_key_screen.dart';
 import '../features/auth/register_screen.dart';
+import '../features/calls/call_history_screen.dart';
 import '../features/camera/camera_tab_screen.dart';
 import '../features/chats/chat_thread_screen.dart';
 import '../features/chats/chats_list_screen.dart';
@@ -130,6 +131,10 @@ final routerProvider = Provider<GoRouter>((ref) {
             ],
           ),
         ],
+      ),
+      GoRoute(
+        path: '/calls/history',
+        builder: (_, _) => const CallHistoryScreen(),
       ),
       GoRoute(
         path: '/new-chat',

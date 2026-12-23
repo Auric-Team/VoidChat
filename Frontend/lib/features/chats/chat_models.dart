@@ -340,8 +340,97 @@ String inferEffectiveMessageKind(String kind, String? plaintext) {
         (decoded['fileName'] as String).isNotEmpty) {
       return 'file';
     }
+    if (decoded['callId'] is String && decoded['outcome'] is String) {
+      return 'call';
+    }
   } catch (_) {}
   return kind;
+}
+
+/// Structured metadata stored in `kind: 'call'` timeline event messages.
+@immutable
+class CallEventMeta {
+  const CallEventMeta({
+    required this.callId,
+    required this.mediaType,
+    required this.outcome,
+    required this.callerId,
+    required this.calleeId,
+    required this.durationSeconds,
+    required this.startedAt,
+    required this.endedAt,
+  });
+
+  final String callId;
+  final String mediaType; // 'audio' | 'video'
+  final String outcome; // 'completed' | 'missed' | 'declined' | 'cancelled' | 'busy'
+  final String callerId;
+  final String calleeId;
+  final int durationSeconds;
+  final int startedAt;
+  final int endedAt;
+
+  bool get isVideo => mediaType == 'video';
+
+  bool isOutgoing(String? selfId) => selfId != null && callerId == selfId;
+
+  bool isMissedFor(String? selfId) {
+    final incoming = selfId == null || calleeId == selfId;
+    return incoming && (outcome == 'missed' || outcome == 'cancelled');
+  }
+
+  String get formattedDuration {
+    final mins = (durationSeconds ~/ 60).toString().padLeft(2, '0');
+    final secs = (durationSeconds % 60).toString().padLeft(2, '0');
+    return '$mins:$secs';
+  }
+
+  String titleFor(String? selfId) {
+    final outgoing = isOutgoing(selfId);
+    return switch (outcome) {
+      'completed' => isVideo ? 'Video call' : 'Voice call',
+      'missed' => outgoing
+          ? (isVideo ? 'Unanswered video call' : 'Unanswered voice call')
+          : (isVideo ? 'Missed video call' : 'Missed voice call'),
+      'cancelled' => outgoing
+          ? 'Cancelled call'
+          : (isVideo ? 'Missed video call' : 'Missed voice call'),
+      'declined' => outgoing ? 'Call declined' : 'Declined call',
+      'busy' => 'Line busy',
+      _ => isVideo ? 'Video call' : 'Voice call',
+    };
+  }
+
+  String previewFor(String? selfId) {
+    final title = titleFor(selfId);
+    if (outcome == 'completed' && durationSeconds > 0) {
+      return '$title · $formattedDuration';
+    }
+    return title;
+  }
+
+  static CallEventMeta? tryParse(String? raw) {
+    if (raw == null || raw.isEmpty || !raw.startsWith('{')) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return null;
+      final callId = decoded['callId'];
+      final outcome = decoded['outcome'];
+      if (callId is! String || outcome is! String) return null;
+      return CallEventMeta(
+        callId: callId,
+        mediaType: (decoded['mediaType'] as String?) ?? 'audio',
+        outcome: outcome,
+        callerId: (decoded['callerId'] as String?) ?? '',
+        calleeId: (decoded['calleeId'] as String?) ?? '',
+        durationSeconds: (decoded['durationSeconds'] as num?)?.toInt() ?? 0,
+        startedAt: (decoded['startedAt'] as num?)?.toInt() ?? 0,
+        endedAt: (decoded['endedAt'] as num?)?.toInt() ?? 0,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
 }
 
 /// Preview string helper for conversation list rows.
@@ -349,10 +438,16 @@ String formatMessagePreview({
   required String kind,
   required String? plaintext,
   bool isDeleted = false,
+  String? selfId,
 }) {
   if (isDeleted) return 'Message deleted';
   final effectiveKind = inferEffectiveMessageKind(kind, plaintext);
   return switch (effectiveKind) {
+    'call' => () {
+        final meta = CallEventMeta.tryParse(plaintext);
+        if (meta != null) return meta.previewFor(selfId);
+        return 'Call';
+      }(),
     'file' => 'File',
     'video' => 'Video',
     'location' => 'Location',

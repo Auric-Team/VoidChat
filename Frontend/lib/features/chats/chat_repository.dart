@@ -221,7 +221,9 @@ class ChatRepository {
             cachedPlain = existing?.plaintext;
           }
 
-          if (cachedPlain == null && lastMsgSenderId != null) {
+          if (lastMsgKind == 'call') {
+            cachedPlain = lastMsg['ciphertext'] as String?;
+          } else if (cachedPlain == null && lastMsgSenderId != null) {
             cachedPlain = await _tryDecryptMessage(
               selfId: selfId,
               senderId: lastMsgSenderId,
@@ -234,6 +236,7 @@ class ChatRepository {
           lastMsgPreview = formatMessagePreview(
             kind: lastMsgKind ?? 'text',
             plaintext: cachedPlain,
+            selfId: selfId,
           );
         }
       }
@@ -342,6 +345,8 @@ class ChatRepository {
       String? plaintext;
       if (deletedAt != null) {
         plaintext = null;
+      } else if (kind == 'call') {
+        plaintext = ciphertext;
       } else {
         final serverEdited = editedAt != null &&
             (existing?.editedAt == null || editedAt > existing!.editedAt!);
@@ -1165,13 +1170,17 @@ class ChatRepository {
 
         String? plaintext = existing?.plaintext ?? tempMatch?.plaintext;
         if (message.deletedAt == null) {
-          plaintext ??= await _tryDecryptMessage(
-            selfId: selfId,
-            senderId: message.senderId,
-            ciphertext: message.ciphertext,
-            nonce: message.nonce,
-            ephemeralPubKey: message.ephemeralPubKey,
-          );
+          if (message.kind == 'call') {
+            plaintext = message.ciphertext;
+          } else {
+            plaintext ??= await _tryDecryptMessage(
+              selfId: selfId,
+              senderId: message.senderId,
+              ciphertext: message.ciphertext,
+              nonce: message.nonce,
+              ephemeralPubKey: message.ephemeralPubKey,
+            );
+          }
         } else {
           plaintext = null;
         }
@@ -1224,6 +1233,7 @@ class ChatRepository {
               kind: message.kind,
               plaintext: plaintext,
               isDeleted: message.deletedAt != null,
+              selfId: selfId,
             ),
             kind: message.kind,
             senderId: message.senderId,

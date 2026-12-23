@@ -2,6 +2,7 @@ import { and, asc, desc, eq, gt, inArray, isNull, lte, ne, or } from "drizzle-or
 import { ulid } from "ulid";
 import { db, sqlite } from "../../db/client";
 import {
+  callLogs,
   conversationMembers,
   conversations,
   mediaObjects,
@@ -1138,6 +1139,182 @@ export function updateGroupMemberRole(
     targetUserId,
     role: newRole,
   };
+}
+
+export type CallLogOutcome = "completed" | "missed" | "declined" | "cancelled" | "busy";
+
+export interface RecordCallLogInput {
+  callId: string;
+  conversationId?: string | null;
+  callerId: string;
+  calleeId: string;
+  mediaType: "audio" | "video";
+  outcome: CallLogOutcome;
+  durationSeconds: number;
+  startedAt: number;
+  answeredAt?: number | null;
+  endedAt: number;
+}
+
+export function recordCallLogAndTimelineMessage(
+  input: RecordCallLogInput,
+  hub: WsHub = wsHub,
+): { inserted: boolean; logId?: string; message?: MessagePayload; conversationId?: string } {
+  const durationSeconds = Math.max(0, Math.floor(input.durationSeconds));
+
+  const result = sqlite.transaction(() => {
+    // Resolve existing conversation or get-or-create canonical 1:1 DM.
+    let resolvedConvId: string | null = null;
+    if (input.conversationId && !input.conversationId.startsWith("conf_")) {
+      const existingConv = db
+        .select({ id: conversations.id })
+        .from(conversations)
+        .where(eq(conversations.id, input.conversationId))
+        .get();
+      if (existingConv) {
+        resolvedConvId = existingConv.id;
+      }
+    }
+
+    if (!resolvedConvId) {
+      const dmKey = [input.callerId, input.calleeId].sort().join(":");
+      const existingDm = db
+        .select({ id: conversations.id })
+        .from(conversations)
+        .where(eq(conversations.dmKey, dmKey))
+        .get();
+      if (existingDm) {
+        resolvedConvId = existingDm.id;
+      } else {
+        const newConvId = ulid();
+        const now = input.endedAt;
+        const insertedConv = db
+          .insert(conversations)
+          .values({
+            id: newConvId,
+            type: "dm",
+            title: null,
+            avatarUrl: null,
+            dmKey,
+            disappearSeconds: null,
+            createdAt: input.startedAt,
+            lastMessageAt: now,
+          })
+          .onConflictDoNothing()
+          .returning({ id: conversations.id })
+          .get();
+
+        if (insertedConv) {
+          resolvedConvId = insertedConv.id;
+          db.insert(conversationMembers)
+            .values([
+              {
+                conversationId: newConvId,
+                userId: input.callerId,
+                role: "member",
+                mutedUntil: null,
+                lastReadMsgId: null,
+                joinedAt: input.startedAt,
+              },
+              {
+                conversationId: newConvId,
+                userId: input.calleeId,
+                role: "member",
+                mutedUntil: null,
+                lastReadMsgId: null,
+                joinedAt: input.startedAt,
+              },
+            ])
+            .run();
+        } else {
+          resolvedConvId =
+            db
+              .select({ id: conversations.id })
+              .from(conversations)
+              .where(eq(conversations.dmKey, dmKey))
+              .get()?.id ?? null;
+        }
+      }
+    }
+
+    const logId = ulid();
+    const insertedLog = db
+      .insert(callLogs)
+      .values({
+        id: logId,
+        callId: input.callId,
+        conversationId: resolvedConvId,
+        callerId: input.callerId,
+        calleeId: input.calleeId,
+        mediaType: input.mediaType,
+        outcome: input.outcome,
+        durationSeconds,
+        startedAt: input.startedAt,
+        answeredAt: input.answeredAt ?? null,
+        endedAt: input.endedAt,
+      })
+      .onConflictDoNothing()
+      .returning({ id: callLogs.id })
+      .get();
+
+    if (!insertedLog || !resolvedConvId) {
+      return { inserted: false as const };
+    }
+
+    const messageId = ulid();
+    const payloadJson = JSON.stringify({
+      v: 1,
+      callId: input.callId,
+      mediaType: input.mediaType,
+      outcome: input.outcome,
+      callerId: input.callerId,
+      calleeId: input.calleeId,
+      durationSeconds,
+      startedAt: input.startedAt,
+      endedAt: input.endedAt,
+    });
+
+    db.insert(messages)
+      .values({
+        id: messageId,
+        conversationId: resolvedConvId,
+        senderId: input.callerId,
+        clientTempId: null,
+        kind: "call",
+        ciphertext: payloadJson,
+        nonce: "call",
+        ephemeralPubKey: null,
+        mediaId: null,
+        replyToId: null,
+        expiresAt: null,
+        createdAt: input.endedAt,
+      })
+      .run();
+
+    db.update(conversations)
+      .set({ lastMessageAt: input.endedAt })
+      .where(eq(conversations.id, resolvedConvId))
+      .run();
+
+    const row = db.select().from(messages).where(eq(messages.id, messageId)).get();
+    return {
+      inserted: true as const,
+      logId: insertedLog.id,
+      conversationId: resolvedConvId,
+      message: row ? toMessagePayload(row) : undefined,
+    };
+  })();
+
+  if (result.inserted && result.message && result.conversationId) {
+    const memberIds = getConversationMemberIds(result.conversationId);
+    const recipients = Array.from(new Set([...memberIds, input.callerId, input.calleeId]));
+    hub.broadcastToUsers(recipients, {
+      type: "msg.new",
+      message: result.message,
+    });
+  }
+
+  return result;
 }
 
 export function getPublicMembersForConversations(conversationIds: string[], hub: WsHub = wsHub) {

@@ -4,9 +4,12 @@ import { ulid } from "ulid";
 import { db } from "../db/client";
 import { conversations, users } from "../db/schema/index";
 import {
+  type CallLogOutcome,
+  type RecordCallLogInput,
   getConversationMemberIds,
   isBlockedBetween,
   isConversationMember,
+  recordCallLogAndTimelineMessage,
 } from "../modules/chat/service";
 import type { WsData, WsHub } from "./hub";
 
@@ -30,6 +33,7 @@ interface ActiveCall {
   calleeDeviceId: string | null;
   state: "ringing" | "active";
   createdAt: number;
+  answeredAt: number | null;
   ringTimer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -71,6 +75,7 @@ export interface CallManagerOptions {
   isMember?: (conversationId: string, userId: string) => boolean;
   getMemberIds?: (conversationId: string) => string[];
   getGroupInfo?: (conversationId: string) => { type: "dm" | "group"; title: string } | null;
+  onCallFinished?: (entry: RecordCallLogInput) => void;
 }
 
 function defaultLookupUser(userId: string): CallCallerInfo | null {
@@ -109,6 +114,7 @@ export class CallManager {
   private readonly isMember: (conversationId: string, userId: string) => boolean;
   private readonly getMemberIds: (conversationId: string) => string[];
   private readonly getGroupInfo: (conversationId: string) => { type: "dm" | "group"; title: string } | null;
+  private readonly onCallFinished: (entry: RecordCallLogInput) => void;
 
   constructor(
     private readonly hub: WsHub,
@@ -120,6 +126,42 @@ export class CallManager {
     this.isMember = options.isMember ?? isConversationMember;
     this.getMemberIds = options.getMemberIds ?? getConversationMemberIds;
     this.getGroupInfo = options.getGroupInfo ?? defaultGetGroupInfo;
+    this.onCallFinished =
+      options.onCallFinished ?? ((entry) => recordCallLogAndTimelineMessage(entry, this.hub));
+  }
+
+  private classifyOutcome(answeredAt: number | null, reason: string): CallLogOutcome {
+    if (answeredAt !== null) return "completed";
+    if (reason === "timeout") return "missed";
+    if (reason === "busy") return "busy";
+    if (reason === "declined") return "declined";
+    return "cancelled";
+  }
+
+  private emitCallLog(entry: RecordCallLogInput): void {
+    try {
+      this.onCallFinished(entry);
+    } catch (err) {
+      console.error("[calls] failed to persist call log:", entry.callId, err);
+    }
+  }
+
+  private finalizeOneToOneCall(call: ActiveCall, reason: string, endedAt = Date.now()): void {
+    const outcome = this.classifyOutcome(call.answeredAt, reason);
+    const durationSeconds =
+      call.answeredAt !== null ? Math.max(1, Math.round((endedAt - call.answeredAt) / 1000)) : 0;
+    this.emitCallLog({
+      callId: call.callId,
+      conversationId: call.conversationId,
+      callerId: call.callerUserId,
+      calleeId: call.calleeUserId,
+      mediaType: call.mediaType,
+      outcome,
+      durationSeconds,
+      startedAt: call.createdAt,
+      answeredAt: call.answeredAt,
+      endedAt,
+    });
   }
 
   private removeCall(call: ActiveCall): void {
@@ -212,6 +254,19 @@ export class CallManager {
     }
 
     if (this.userActiveCall.has(targetUserId)) {
+      const now = Date.now();
+      this.emitCallLog({
+        callId,
+        conversationId: conversationId ?? null,
+        callerId: callerUserId,
+        calleeId: targetUserId,
+        mediaType,
+        outcome: "busy",
+        durationSeconds: 0,
+        startedAt: now,
+        answeredAt: null,
+        endedAt: now,
+      });
       this.hub.sendFrame(ws, {
         type: "call.declined",
         callId,
@@ -231,6 +286,7 @@ export class CallManager {
       calleeDeviceId: null,
       state: "ringing",
       createdAt: Date.now(),
+      answeredAt: null,
       ringTimer: null,
     };
 
@@ -238,6 +294,7 @@ export class CallManager {
       const current = this.calls.get(callId);
       if (!current || current.state !== "ringing") return;
       this.removeCall(current);
+      this.finalizeOneToOneCall(current, "timeout");
       this.hub.broadcastToUsers([current.callerUserId, current.calleeUserId], {
         type: "call.ended",
         callId: current.callId,
@@ -329,6 +386,7 @@ export class CallManager {
       call.ringTimer = null;
     }
     call.state = "active";
+    call.answeredAt = Date.now();
     call.calleeDeviceId = ws.data.deviceId;
 
     this.hub.sendToUser(call.callerUserId, {
@@ -371,6 +429,7 @@ export class CallManager {
     }
 
     this.removeCall(call);
+    this.finalizeOneToOneCall(call, reason);
     this.hub.broadcastToUsers([call.callerUserId, call.calleeUserId], {
       type: "call.declined",
       callId: call.callId,
@@ -393,6 +452,7 @@ export class CallManager {
     }
 
     this.removeCall(call);
+    this.finalizeOneToOneCall(call, reason);
     this.hub.broadcastToUsers([call.callerUserId, call.calleeUserId], {
       type: "call.ended",
       callId: call.callId,
@@ -1099,6 +1159,7 @@ export class CallManager {
     }
 
     this.removeCall(call);
+    this.finalizeOneToOneCall(call, "disconnected");
     const peerUserId = call.callerUserId === userId ? call.calleeUserId : call.callerUserId;
     this.hub.sendToUser(peerUserId, {
       type: "call.ended",

@@ -145,7 +145,7 @@ export const messages = sqliteTable(
       .references(() => users.id, { onDelete: "cascade" }),
     clientTempId: text("client_temp_id"),
     kind: text("kind", {
-      enum: ["text", "media", "voice", "snap", "system", "file", "video", "location", "gif"],
+      enum: ["text", "media", "voice", "snap", "system", "file", "video", "location", "gif", "call"],
     }).notNull(),
     ciphertext: text("ciphertext").notNull(),
     nonce: text("nonce").notNull(),
@@ -353,5 +353,33 @@ export const userFilters = sqliteTable(
   (table) => [
     primaryKey({ columns: [table.userId, table.filterId] }),
     index("user_filters_user_idx").on(table.userId),
+  ],
+);
+
+export const callLogs = sqliteTable(
+  "call_logs",
+  {
+    id: text("id").primaryKey(),
+    callId: text("call_id").notNull(),
+    conversationId: text("conversation_id"),
+    callerId: text("caller_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    calleeId: text("callee_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    mediaType: text("media_type", { enum: ["audio", "video"] }).notNull(),
+    outcome: text("outcome", {
+      enum: ["completed", "missed", "declined", "cancelled", "busy"],
+    }).notNull(),
+    durationSeconds: integer("duration_seconds").notNull().default(0),
+    startedAt: integer("started_at").notNull(),
+    answeredAt: integer("answered_at"),
+    endedAt: integer("ended_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("call_logs_call_id_idx").on(table.callId),
+    index("call_logs_caller_started_idx").on(table.callerId, table.startedAt),
+    index("call_logs_callee_started_idx").on(table.calleeId, table.startedAt),
   ],
 );
