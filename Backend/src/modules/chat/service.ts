@@ -767,6 +767,8 @@ export function getConversationDetails(
       username: users.username,
       displayName: users.displayName,
       avatarUrl: users.avatarUrl,
+      lastSeenAt: users.lastSeenAt,
+      hideLastSeen: users.hideLastSeen,
     })
     .from(conversationMembers)
     .innerJoin(users, eq(users.id, conversationMembers.userId))
@@ -786,15 +788,20 @@ export function getConversationDetails(
     conversation: conv,
     myRole: myMembership.role,
     activeCall,
-    members: rows.map((r) => ({
-      userId: r.userId,
-      username: r.username,
-      displayName: r.displayName,
-      avatarUrl: r.avatarUrl,
-      role: r.role,
-      joinedAt: r.joinedAt,
-      online: hub.isOnline(r.userId),
-    })),
+    members: rows.map((r) => {
+      const isSelf = r.userId === userId;
+      const masked = !isSelf && Boolean(r.hideLastSeen);
+      return {
+        userId: r.userId,
+        username: r.username,
+        displayName: r.displayName,
+        avatarUrl: r.avatarUrl,
+        role: r.role,
+        joinedAt: r.joinedAt,
+        online: masked ? false : hub.isOnline(r.userId),
+        lastSeenAt: masked ? null : (r.lastSeenAt ?? null),
+      };
+    }),
   };
 }
 
@@ -1317,7 +1324,11 @@ export function recordCallLogAndTimelineMessage(
   return result;
 }
 
-export function getPublicMembersForConversations(conversationIds: string[], hub: WsHub = wsHub) {
+export function getPublicMembersForConversations(
+  conversationIds: string[],
+  hub: WsHub = wsHub,
+  viewerUserId?: string,
+) {
   if (conversationIds.length === 0) {
     return new Map<
       string,
@@ -1330,6 +1341,7 @@ export function getPublicMembersForConversations(conversationIds: string[], hub:
         role: "owner" | "admin" | "member";
         lastReadMsgId: string | null;
         online: boolean;
+        lastSeenAt: number | null;
       }>
     >();
   }
@@ -1344,6 +1356,8 @@ export function getPublicMembersForConversations(conversationIds: string[], hub:
       displayName: users.displayName,
       avatarUrl: users.avatarUrl,
       identityPubKey: users.identityPubKey,
+      lastSeenAt: users.lastSeenAt,
+      hideLastSeen: users.hideLastSeen,
     })
     .from(conversationMembers)
     .innerJoin(users, eq(users.id, conversationMembers.userId))
@@ -1361,6 +1375,7 @@ export function getPublicMembersForConversations(conversationIds: string[], hub:
       role: "owner" | "admin" | "member";
       lastReadMsgId: string | null;
       online: boolean;
+      lastSeenAt: number | null;
     }>
   >();
 
@@ -1370,6 +1385,8 @@ export function getPublicMembersForConversations(conversationIds: string[], hub:
       list = [];
       grouped.set(row.conversationId, list);
     }
+    const isSelf = viewerUserId !== undefined && row.id === viewerUserId;
+    const masked = !isSelf && Boolean(row.hideLastSeen);
     list.push({
       id: row.id,
       username: row.username,
@@ -1378,7 +1395,8 @@ export function getPublicMembersForConversations(conversationIds: string[], hub:
       identityPubKey: row.identityPubKey,
       role: row.role,
       lastReadMsgId: row.lastReadMsgId,
-      online: hub.isOnline(row.id),
+      online: masked ? false : hub.isOnline(row.id),
+      lastSeenAt: masked ? null : (row.lastSeenAt ?? null),
     });
   }
 

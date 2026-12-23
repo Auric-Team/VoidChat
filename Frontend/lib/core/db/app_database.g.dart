@@ -769,6 +769,17 @@ class $LocalConversationsTable extends LocalConversations
     ),
     defaultValue: const Constant(false),
   );
+  static const VerificationMeta _lastSeenAtMeta = const VerificationMeta(
+    'lastSeenAt',
+  );
+  @override
+  late final GeneratedColumn<int> lastSeenAt = GeneratedColumn<int>(
+    'last_seen_at',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
   static const VerificationMeta _updatedAtMeta = const VerificationMeta(
     'updatedAt',
   );
@@ -799,6 +810,7 @@ class $LocalConversationsTable extends LocalConversations
     lastMessageAt,
     unreadCount,
     isOnline,
+    lastSeenAt,
     updatedAt,
   ];
   @override
@@ -954,6 +966,15 @@ class $LocalConversationsTable extends LocalConversations
         isOnline.isAcceptableOrUnknown(data['is_online']!, _isOnlineMeta),
       );
     }
+    if (data.containsKey('last_seen_at')) {
+      context.handle(
+        _lastSeenAtMeta,
+        lastSeenAt.isAcceptableOrUnknown(
+          data['last_seen_at']!,
+          _lastSeenAtMeta,
+        ),
+      );
+    }
     if (data.containsKey('updated_at')) {
       context.handle(
         _updatedAtMeta,
@@ -1039,6 +1060,10 @@ class $LocalConversationsTable extends LocalConversations
         DriftSqlType.bool,
         data['${effectivePrefix}is_online'],
       )!,
+      lastSeenAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}last_seen_at'],
+      ),
       updatedAt: attachedDatabase.typeMapping.read(
         DriftSqlType.int,
         data['${effectivePrefix}updated_at'],
@@ -1071,6 +1096,7 @@ class LocalConversation extends DataClass
   final int lastMessageAt;
   final int unreadCount;
   final bool isOnline;
+  final int? lastSeenAt;
   final int updatedAt;
   const LocalConversation({
     required this.id,
@@ -1090,6 +1116,7 @@ class LocalConversation extends DataClass
     required this.lastMessageAt,
     required this.unreadCount,
     required this.isOnline,
+    this.lastSeenAt,
     required this.updatedAt,
   });
   @override
@@ -1136,6 +1163,9 @@ class LocalConversation extends DataClass
     map['last_message_at'] = Variable<int>(lastMessageAt);
     map['unread_count'] = Variable<int>(unreadCount);
     map['is_online'] = Variable<bool>(isOnline);
+    if (!nullToAbsent || lastSeenAt != null) {
+      map['last_seen_at'] = Variable<int>(lastSeenAt);
+    }
     map['updated_at'] = Variable<int>(updatedAt);
     return map;
   }
@@ -1183,6 +1213,9 @@ class LocalConversation extends DataClass
       lastMessageAt: Value(lastMessageAt),
       unreadCount: Value(unreadCount),
       isOnline: Value(isOnline),
+      lastSeenAt: lastSeenAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(lastSeenAt),
       updatedAt: Value(updatedAt),
     );
   }
@@ -1216,6 +1249,7 @@ class LocalConversation extends DataClass
       lastMessageAt: serializer.fromJson<int>(json['lastMessageAt']),
       unreadCount: serializer.fromJson<int>(json['unreadCount']),
       isOnline: serializer.fromJson<bool>(json['isOnline']),
+      lastSeenAt: serializer.fromJson<int?>(json['lastSeenAt']),
       updatedAt: serializer.fromJson<int>(json['updatedAt']),
     );
   }
@@ -1240,6 +1274,7 @@ class LocalConversation extends DataClass
       'lastMessageAt': serializer.toJson<int>(lastMessageAt),
       'unreadCount': serializer.toJson<int>(unreadCount),
       'isOnline': serializer.toJson<bool>(isOnline),
+      'lastSeenAt': serializer.toJson<int?>(lastSeenAt),
       'updatedAt': serializer.toJson<int>(updatedAt),
     };
   }
@@ -1262,6 +1297,7 @@ class LocalConversation extends DataClass
     int? lastMessageAt,
     int? unreadCount,
     bool? isOnline,
+    Value<int?> lastSeenAt = const Value.absent(),
     int? updatedAt,
   }) => LocalConversation(
     id: id ?? this.id,
@@ -1297,6 +1333,7 @@ class LocalConversation extends DataClass
     lastMessageAt: lastMessageAt ?? this.lastMessageAt,
     unreadCount: unreadCount ?? this.unreadCount,
     isOnline: isOnline ?? this.isOnline,
+    lastSeenAt: lastSeenAt.present ? lastSeenAt.value : this.lastSeenAt,
     updatedAt: updatedAt ?? this.updatedAt,
   );
   LocalConversation copyWithCompanion(LocalConversationsCompanion data) {
@@ -1342,6 +1379,9 @@ class LocalConversation extends DataClass
           ? data.unreadCount.value
           : this.unreadCount,
       isOnline: data.isOnline.present ? data.isOnline.value : this.isOnline,
+      lastSeenAt: data.lastSeenAt.present
+          ? data.lastSeenAt.value
+          : this.lastSeenAt,
       updatedAt: data.updatedAt.present ? data.updatedAt.value : this.updatedAt,
     );
   }
@@ -1366,6 +1406,7 @@ class LocalConversation extends DataClass
           ..write('lastMessageAt: $lastMessageAt, ')
           ..write('unreadCount: $unreadCount, ')
           ..write('isOnline: $isOnline, ')
+          ..write('lastSeenAt: $lastSeenAt, ')
           ..write('updatedAt: $updatedAt')
           ..write(')'))
         .toString();
@@ -1390,6 +1431,7 @@ class LocalConversation extends DataClass
     lastMessageAt,
     unreadCount,
     isOnline,
+    lastSeenAt,
     updatedAt,
   );
   @override
@@ -1413,6 +1455,7 @@ class LocalConversation extends DataClass
           other.lastMessageAt == this.lastMessageAt &&
           other.unreadCount == this.unreadCount &&
           other.isOnline == this.isOnline &&
+          other.lastSeenAt == this.lastSeenAt &&
           other.updatedAt == this.updatedAt);
 }
 
@@ -1434,6 +1477,7 @@ class LocalConversationsCompanion extends UpdateCompanion<LocalConversation> {
   final Value<int> lastMessageAt;
   final Value<int> unreadCount;
   final Value<bool> isOnline;
+  final Value<int?> lastSeenAt;
   final Value<int> updatedAt;
   final Value<int> rowid;
   const LocalConversationsCompanion({
@@ -1454,6 +1498,7 @@ class LocalConversationsCompanion extends UpdateCompanion<LocalConversation> {
     this.lastMessageAt = const Value.absent(),
     this.unreadCount = const Value.absent(),
     this.isOnline = const Value.absent(),
+    this.lastSeenAt = const Value.absent(),
     this.updatedAt = const Value.absent(),
     this.rowid = const Value.absent(),
   });
@@ -1475,6 +1520,7 @@ class LocalConversationsCompanion extends UpdateCompanion<LocalConversation> {
     required int lastMessageAt,
     this.unreadCount = const Value.absent(),
     this.isOnline = const Value.absent(),
+    this.lastSeenAt = const Value.absent(),
     required int updatedAt,
     this.rowid = const Value.absent(),
   }) : id = Value(id),
@@ -1499,6 +1545,7 @@ class LocalConversationsCompanion extends UpdateCompanion<LocalConversation> {
     Expression<int>? lastMessageAt,
     Expression<int>? unreadCount,
     Expression<bool>? isOnline,
+    Expression<int>? lastSeenAt,
     Expression<int>? updatedAt,
     Expression<int>? rowid,
   }) {
@@ -1523,6 +1570,7 @@ class LocalConversationsCompanion extends UpdateCompanion<LocalConversation> {
       if (lastMessageAt != null) 'last_message_at': lastMessageAt,
       if (unreadCount != null) 'unread_count': unreadCount,
       if (isOnline != null) 'is_online': isOnline,
+      if (lastSeenAt != null) 'last_seen_at': lastSeenAt,
       if (updatedAt != null) 'updated_at': updatedAt,
       if (rowid != null) 'rowid': rowid,
     });
@@ -1546,6 +1594,7 @@ class LocalConversationsCompanion extends UpdateCompanion<LocalConversation> {
     Value<int>? lastMessageAt,
     Value<int>? unreadCount,
     Value<bool>? isOnline,
+    Value<int?>? lastSeenAt,
     Value<int>? updatedAt,
     Value<int>? rowid,
   }) {
@@ -1567,6 +1616,7 @@ class LocalConversationsCompanion extends UpdateCompanion<LocalConversation> {
       lastMessageAt: lastMessageAt ?? this.lastMessageAt,
       unreadCount: unreadCount ?? this.unreadCount,
       isOnline: isOnline ?? this.isOnline,
+      lastSeenAt: lastSeenAt ?? this.lastSeenAt,
       updatedAt: updatedAt ?? this.updatedAt,
       rowid: rowid ?? this.rowid,
     );
@@ -1628,6 +1678,9 @@ class LocalConversationsCompanion extends UpdateCompanion<LocalConversation> {
     if (isOnline.present) {
       map['is_online'] = Variable<bool>(isOnline.value);
     }
+    if (lastSeenAt.present) {
+      map['last_seen_at'] = Variable<int>(lastSeenAt.value);
+    }
     if (updatedAt.present) {
       map['updated_at'] = Variable<int>(updatedAt.value);
     }
@@ -1657,6 +1710,7 @@ class LocalConversationsCompanion extends UpdateCompanion<LocalConversation> {
           ..write('lastMessageAt: $lastMessageAt, ')
           ..write('unreadCount: $unreadCount, ')
           ..write('isOnline: $isOnline, ')
+          ..write('lastSeenAt: $lastSeenAt, ')
           ..write('updatedAt: $updatedAt, ')
           ..write('rowid: $rowid')
           ..write(')'))
@@ -3704,6 +3758,7 @@ typedef $$LocalConversationsTableCreateCompanionBuilder =
       required int lastMessageAt,
       Value<int> unreadCount,
       Value<bool> isOnline,
+      Value<int?> lastSeenAt,
       required int updatedAt,
       Value<int> rowid,
     });
@@ -3726,6 +3781,7 @@ typedef $$LocalConversationsTableUpdateCompanionBuilder =
       Value<int> lastMessageAt,
       Value<int> unreadCount,
       Value<bool> isOnline,
+      Value<int?> lastSeenAt,
       Value<int> updatedAt,
       Value<int> rowid,
     });
@@ -3821,6 +3877,11 @@ class $$LocalConversationsTableFilterComposer
 
   ColumnFilters<bool> get isOnline => $composableBuilder(
     column: $table.isOnline,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get lastSeenAt => $composableBuilder(
+    column: $table.lastSeenAt,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -3924,6 +3985,11 @@ class $$LocalConversationsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<int> get lastSeenAt => $composableBuilder(
+    column: $table.lastSeenAt,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<int> get updatedAt => $composableBuilder(
     column: $table.updatedAt,
     builder: (column) => ColumnOrderings(column),
@@ -4014,6 +4080,11 @@ class $$LocalConversationsTableAnnotationComposer
   GeneratedColumn<bool> get isOnline =>
       $composableBuilder(column: $table.isOnline, builder: (column) => column);
 
+  GeneratedColumn<int> get lastSeenAt => $composableBuilder(
+    column: $table.lastSeenAt,
+    builder: (column) => column,
+  );
+
   GeneratedColumn<int> get updatedAt =>
       $composableBuilder(column: $table.updatedAt, builder: (column) => column);
 }
@@ -4075,6 +4146,7 @@ class $$LocalConversationsTableTableManager
                 Value<int> lastMessageAt = const Value.absent(),
                 Value<int> unreadCount = const Value.absent(),
                 Value<bool> isOnline = const Value.absent(),
+                Value<int?> lastSeenAt = const Value.absent(),
                 Value<int> updatedAt = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => LocalConversationsCompanion(
@@ -4095,6 +4167,7 @@ class $$LocalConversationsTableTableManager
                 lastMessageAt: lastMessageAt,
                 unreadCount: unreadCount,
                 isOnline: isOnline,
+                lastSeenAt: lastSeenAt,
                 updatedAt: updatedAt,
                 rowid: rowid,
               ),
@@ -4117,6 +4190,7 @@ class $$LocalConversationsTableTableManager
                 required int lastMessageAt,
                 Value<int> unreadCount = const Value.absent(),
                 Value<bool> isOnline = const Value.absent(),
+                Value<int?> lastSeenAt = const Value.absent(),
                 required int updatedAt,
                 Value<int> rowid = const Value.absent(),
               }) => LocalConversationsCompanion.insert(
@@ -4137,6 +4211,7 @@ class $$LocalConversationsTableTableManager
                 lastMessageAt: lastMessageAt,
                 unreadCount: unreadCount,
                 isOnline: isOnline,
+                lastSeenAt: lastSeenAt,
                 updatedAt: updatedAt,
                 rowid: rowid,
               ),

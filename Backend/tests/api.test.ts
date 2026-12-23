@@ -2328,4 +2328,105 @@ describe("VoidChat Backend Phase 1", () => {
       bobWs.close();
     }
   });
+
+  test("Phase 9: lastSeenAt persistence on WS disconnect and hideLastSeen privacy masking", async () => {
+    const aliceWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${alice.accessToken}&mode=foreground`);
+    const bobWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${bob.accessToken}&mode=foreground`);
+
+    try {
+      // Drain Bob's initial online presence event before testing disconnect.
+      await aliceWs.waitFor(
+        (f) => f.type === "presence" && f.userId === bob.user.id && f.status === "active",
+      );
+      await Bun.sleep(25);
+      // Bob disconnects -> Alice receives presence offline with lastSeenAt timestamp.
+      const beforeClose = Date.now() - 100;
+      bobWs.close();
+      const offEvt = await aliceWs.waitFor(
+        (f) => f.type === "presence" && f.userId === bob.user.id && f.status === "offline",
+      );
+      expect(offEvt.online).toBe(false);
+      expect(typeof offEvt.lastSeenAt).toBe("number");
+      expect((offEvt.lastSeenAt as number) >= beforeClose).toBe(true);
+      const persistedTs = offEvt.lastSeenAt as number;
+
+      // Visible in GET /api/chat/conversations and GET /api/users/id/:userId.
+      const convRes = await api("/api/chat/conversations", {}, alice.accessToken);
+      const convData = (await convRes.json()) as {
+        conversations: Array<{
+          id: string;
+          members: Array<{ id: string; online: boolean; lastSeenAt: number | null }>;
+        }>;
+      };
+      const dmConv = convData.conversations.find((c) => c.id === dmId);
+      const bobMember = dmConv?.members.find((m) => m.id === bob.user.id);
+      expect(bobMember?.lastSeenAt).toBe(persistedTs);
+
+      const userProf = (await (
+        await api(`/api/users/id/${bob.user.id}`, {}, alice.accessToken)
+      ).json()) as { user: { lastSeenAt: number | null } };
+      expect(userProf.user.lastSeenAt).toBe(persistedTs);
+
+      // Enable hideLastSeen privacy on Bob.
+      const hideRes = await api(
+        "/api/users/me",
+        { method: "PATCH", body: JSON.stringify({ hideLastSeen: true }) },
+        bob.accessToken,
+      );
+      expect(hideRes.status).toBe(200);
+      const hideData = (await hideRes.json()) as {
+        user: { hideLastSeen: boolean; lastSeenAt: number | null };
+      };
+      expect(hideData.user.hideLastSeen).toBe(true);
+      // Self still sees own lastSeenAt.
+      expect(hideData.user.lastSeenAt).toBe(persistedTs);
+
+      // Peers see null lastSeenAt and online=false on REST and WS presence.subscribe.
+      const maskedProf = (await (
+        await api(`/api/users/id/${bob.user.id}`, {}, alice.accessToken)
+      ).json()) as { user: { lastSeenAt: number | null }; lastSeenAt: number | null };
+      expect(maskedProf.user.lastSeenAt).toBeNull();
+      expect(maskedProf.lastSeenAt).toBeNull();
+
+      const maskedConvs = (await (
+        await api("/api/chat/conversations", {}, alice.accessToken)
+      ).json()) as typeof convData;
+      const maskedBob = maskedConvs.conversations
+        .find((c) => c.id === dmId)
+        ?.members.find((m) => m.id === bob.user.id);
+      expect(maskedBob?.lastSeenAt).toBeNull();
+      expect(maskedBob?.online).toBe(false);
+
+      // Connect Bob foreground while hideLastSeen=true -> Alice receives offline/null!
+      const bobHiddenWs = await WsTestClient.connect(
+        `${wsBaseUrl}/ws?token=${bob.accessToken}&mode=foreground`,
+      );
+      try {
+        const maskedWs = await aliceWs.waitFor(
+          (f) => f.type === "presence" && f.userId === bob.user.id,
+        );
+        expect(maskedWs.online).toBe(false);
+        expect(maskedWs.status).toBe("offline");
+        expect(maskedWs.lastSeenAt).toBeNull();
+
+        aliceWs.send({ type: "presence.subscribe", userIds: [bob.user.id] });
+        const subMasked = await aliceWs.waitFor(
+          (f) => f.type === "presence" && f.userId === bob.user.id,
+        );
+        expect(subMasked.online).toBe(false);
+        expect(subMasked.lastSeenAt).toBeNull();
+      } finally {
+        bobHiddenWs.close();
+      }
+
+      // Restore hideLastSeen=false.
+      await api(
+        "/api/users/me",
+        { method: "PATCH", body: JSON.stringify({ hideLastSeen: false }) },
+        bob.accessToken,
+      );
+    } finally {
+      aliceWs.close();
+    }
+  });
 });

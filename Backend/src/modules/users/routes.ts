@@ -10,6 +10,8 @@ import {
   users,
 } from "../../db/schema/index";
 import { type AppVariables, authMiddleware } from "../../middleware/auth";
+import { wsHub } from "../../ws/hub";
+import { getPresenceRecipients } from "../chat/service";
 
 const USERNAME_REGEX = /^[a-z0-9_]{3,24}$/;
 
@@ -28,6 +30,7 @@ const updateProfileSchema = z
       (v) => v.startsWith("/") || v.startsWith("http://") || v.startsWith("https://"),
       "avatarUrl must be a relative path or http(s) URL",
     ).nullable().optional(),
+    hideLastSeen: z.boolean().optional(),
   })
   .refine((v) => Object.keys(v).length > 0, { message: "At least one field is required" });
 
@@ -140,12 +143,14 @@ usersRoutes.patch("/me", async (c) => {
     displayName: string;
     bio: string;
     avatarUrl: string | null;
+    hideLastSeen: boolean;
   }> = {};
 
   if (parsed.data.username !== undefined) patch.username = parsed.data.username;
   if (parsed.data.displayName !== undefined) patch.displayName = parsed.data.displayName;
   if (parsed.data.bio !== undefined) patch.bio = parsed.data.bio;
   if (parsed.data.avatarUrl !== undefined) patch.avatarUrl = parsed.data.avatarUrl;
+  if (parsed.data.hideLastSeen !== undefined) patch.hideLastSeen = parsed.data.hideLastSeen;
 
   const updateResult = sqlite.transaction(() => {
     const current = db
@@ -184,6 +189,8 @@ usersRoutes.patch("/me", async (c) => {
       avatarUrl: users.avatarUrl,
       email: users.email,
       identityPubKey: users.identityPubKey,
+      lastSeenAt: users.lastSeenAt,
+      hideLastSeen: users.hideLastSeen,
       createdAt: users.createdAt,
     })
     .from(users)
@@ -192,6 +199,30 @@ usersRoutes.patch("/me", async (c) => {
 
   if (!updated) {
     return c.json({ error: "User not found" }, 404);
+  }
+
+  if (patch.hideLastSeen !== undefined) {
+    const recipients = getPresenceRecipients(auth.userId, wsHub);
+    if (recipients.length > 0) {
+      if (updated.hideLastSeen) {
+        wsHub.broadcastToUsers(recipients, {
+          type: "presence",
+          userId: auth.userId,
+          online: false,
+          status: "offline",
+          lastSeenAt: null,
+        });
+      } else {
+        const online = wsHub.isOnline(auth.userId);
+        wsHub.broadcastToUsers(recipients, {
+          type: "presence",
+          userId: auth.userId,
+          online,
+          status: online ? "active" : "offline",
+          lastSeenAt: online ? null : (updated.lastSeenAt ?? null),
+        });
+      }
+    }
   }
 
   return c.json({ user: updated });
@@ -357,16 +388,48 @@ function buildPublicProfileResponse(
     bio: string;
     avatarUrl: string | null;
     identityPubKey: string;
+    lastSeenAt: number | null;
+    hideLastSeen: boolean;
     createdAt: number;
   },
 ) {
   const stats = getUserStats(viewerUserId, target.id);
+  const isSelf = target.id === viewerUserId;
+  const visibleLastSeenAt = target.hideLastSeen && !isSelf ? null : (target.lastSeenAt ?? null);
+  const visibleOnline = target.hideLastSeen && !isSelf ? false : wsHub.isOnline(target.id);
+  const publicUserObj = isSelf
+    ? {
+        id: target.id,
+        username: target.username,
+        displayName: target.displayName,
+        bio: target.bio,
+        avatarUrl: target.avatarUrl,
+        identityPubKey: target.identityPubKey,
+        lastSeenAt: visibleLastSeenAt,
+        online: visibleOnline,
+        hideLastSeen: target.hideLastSeen,
+        createdAt: target.createdAt,
+      }
+    : {
+        id: target.id,
+        username: target.username,
+        displayName: target.displayName,
+        bio: target.bio,
+        avatarUrl: target.avatarUrl,
+        identityPubKey: target.identityPubKey,
+        lastSeenAt: visibleLastSeenAt,
+        online: visibleOnline,
+        createdAt: target.createdAt,
+      };
 
-  if (target.id === viewerUserId) {
+  if (isSelf) {
     return {
       found: true as const,
       payload: {
-        user: target,
+        user: publicUserObj,
+        lastSeenAt: visibleLastSeenAt,
+        online: visibleOnline,
+        hideLastSeen: target.hideLastSeen,
         isFollowing: false,
         isBlocked: false,
         blockedByTarget: false,
@@ -418,7 +481,9 @@ function buildPublicProfileResponse(
     found: true as const,
     blockedByTarget: isBlockedBy,
     payload: {
-      user: target,
+      user: publicUserObj,
+      lastSeenAt: visibleLastSeenAt,
+      online: visibleOnline,
       isFollowing,
       isBlocked,
       blockedByTarget: isBlockedBy,
@@ -447,6 +512,8 @@ usersRoutes.get("/id/:userId", (c) => {
       bio: users.bio,
       avatarUrl: users.avatarUrl,
       identityPubKey: users.identityPubKey,
+      lastSeenAt: users.lastSeenAt,
+      hideLastSeen: users.hideLastSeen,
       createdAt: users.createdAt,
     })
     .from(users)
@@ -473,6 +540,8 @@ usersRoutes.get("/:username", (c) => {
       bio: users.bio,
       avatarUrl: users.avatarUrl,
       identityPubKey: users.identityPubKey,
+      lastSeenAt: users.lastSeenAt,
+      hideLastSeen: users.hideLastSeen,
       createdAt: users.createdAt,
     })
     .from(users)

@@ -289,7 +289,7 @@ class _GroupInfoScreenState extends ConsumerState<GroupInfoScreen> {
     try {
       final uploaded = await ref
           .read(storiesFeedRepositoryProvider)
-          .uploadPublicImage(picked.path);
+          .uploadPublicImage(picked.path, isAvatar: true);
       await ref.read(apiClientProvider).patch<Map<String, dynamic>>(
         '/api/chat/conversations/${widget.conversationId}',
         data: <String, dynamic>{'avatarUrl': uploaded.url},

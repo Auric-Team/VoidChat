@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS users (
   recovery_hash TEXT NOT NULL,
   identity_pub_key TEXT NOT NULL,
   encrypted_key_backup TEXT,
+  last_seen_at INTEGER,
+  hide_last_seen INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_idx ON users (username);
@@ -323,11 +325,25 @@ function ensureMessagesKindConstraint(targetSqlite: Database): void {
   }
 }
 
+function ensureUsersPhase9Columns(targetSqlite: Database): void {
+  const columns = targetSqlite.query("PRAGMA table_info(users)").all() as Array<{
+    name?: string;
+  }>;
+  const existing = new Set(columns.map((c) => c.name));
+  if (!existing.has("last_seen_at")) {
+    targetSqlite.exec("ALTER TABLE users ADD COLUMN last_seen_at INTEGER;");
+  }
+  if (!existing.has("hide_last_seen")) {
+    targetSqlite.exec("ALTER TABLE users ADD COLUMN hide_last_seen INTEGER NOT NULL DEFAULT 0;");
+  }
+}
+
 export function initDb(targetSqlite: Database = sqlite): void {
   applyPragmas(targetSqlite);
   targetSqlite.exec(INIT_SCHEMA_SQL);
   ensureMessagesPhase2Columns(targetSqlite);
   ensureUsersPhase3Columns(targetSqlite);
+  ensureUsersPhase9Columns(targetSqlite);
   ensureMessagesKindConstraint(targetSqlite);
 }
 

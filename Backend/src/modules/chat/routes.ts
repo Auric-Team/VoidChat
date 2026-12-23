@@ -129,7 +129,7 @@ export function createChatRoutes(
       .orderBy(desc(conversations.lastMessageAt))
       .all();
 
-    const membersByConv = getPublicMembersForConversations(convIds, hub);
+    const membersByConv = getPublicMembersForConversations(convIds, hub, auth.userId);
 
     const seenConvIds = new Set<string>();
     const seenDmKeys = new Set<string>();
@@ -308,7 +308,7 @@ export function createChatRoutes(
       return c.json({ error: "Failed to create conversation" }, 500);
     }
 
-    const membersByConv = getPublicMembersForConversations([conv.id], hub);
+    const membersByConv = getPublicMembersForConversations([conv.id], hub, auth.userId);
     return c.json(
       {
         conversation: {
@@ -394,7 +394,7 @@ export function createChatRoutes(
         .run();
     })();
 
-    const membersByConv = getPublicMembersForConversations([convId], hub);
+    const membersByConv = getPublicMembersForConversations([convId], hub, auth.userId);
     return c.json(
       {
         conversation: {

@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -59,6 +60,63 @@ class MediaCompressor {
       );
       if (compressed == null || compressed.isEmpty) {
         throw StateError('Failed to compress image at $filePath.');
+      }
+      final dims = await _decodeDimensions(compressed);
+      return CompressedImageResult(
+        bytes: compressed,
+        width: dims.$1,
+        height: dims.$2,
+        mimeType: 'image/jpeg',
+      );
+    }
+
+    final dims = await _decodeDimensions(compressed);
+    return CompressedImageResult(
+      bytes: compressed,
+      width: dims.$1,
+      height: dims.$2,
+      mimeType: mime,
+    );
+  }
+
+  /// Compresses profile/group avatars at crisp 1024x1024 max, Q92 so enlarged
+  /// avatars remain razor sharp on Retina 3x call screens.
+  Future<CompressedImageResult> compressAvatarFile(
+    File file, {
+    bool preferWebp = false,
+  }) async {
+    const avatarMax = 1024;
+    const avatarQuality = 92;
+    final format = preferWebp ? CompressFormat.webp : CompressFormat.jpeg;
+    final mime = preferWebp ? 'image/webp' : 'image/jpeg';
+
+    Uint8List? compressed = await FlutterImageCompress.compressWithFile(
+      file.path,
+      minWidth: avatarMax,
+      minHeight: avatarMax,
+      quality: avatarQuality,
+      format: format,
+      keepExif: false,
+    );
+
+    if (compressed == null || compressed.isEmpty) {
+      compressed = await FlutterImageCompress.compressWithFile(
+        file.path,
+        minWidth: avatarMax,
+        minHeight: avatarMax,
+        quality: avatarQuality,
+        format: CompressFormat.jpeg,
+        keepExif: false,
+      );
+      if (compressed == null || compressed.isEmpty) {
+        final raw = await file.readAsBytes();
+        final dims = await _decodeDimensions(raw);
+        return CompressedImageResult(
+          bytes: raw,
+          width: dims.$1,
+          height: dims.$2,
+          mimeType: 'image/jpeg',
+        );
       }
       final dims = await _decodeDimensions(compressed);
       return CompressedImageResult(

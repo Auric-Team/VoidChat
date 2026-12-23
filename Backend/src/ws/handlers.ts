@@ -1,7 +1,7 @@
 import type { ServerWebSocket } from "bun";
 import { eq } from "drizzle-orm";
 import { db } from "../db/client";
-import { devices } from "../db/schema/index";
+import { devices, users } from "../db/schema/index";
 import {
   ChatServiceError,
   getBlockedSetForUsers,
@@ -25,6 +25,30 @@ function updateDeviceLastSeen(deviceId: string, now: number): void {
   }
 }
 
+function persistUserLastSeen(userId: string, now: number): void {
+  try {
+    db.update(users).set({ lastSeenAt: now }).where(eq(users.id, userId)).run();
+  } catch {
+    // User may have been removed; ignore on socket teardown.
+  }
+}
+
+function getUserPresencePrivacy(userId: string): { lastSeenAt: number | null; hideLastSeen: boolean } {
+  try {
+    const row = db
+      .select({ lastSeenAt: users.lastSeenAt, hideLastSeen: users.hideLastSeen })
+      .from(users)
+      .where(eq(users.id, userId))
+      .get();
+    return {
+      lastSeenAt: row?.lastSeenAt ?? null,
+      hideLastSeen: Boolean(row?.hideLastSeen),
+    };
+  } catch {
+    return { lastSeenAt: null, hideLastSeen: false };
+  }
+}
+
 export function createWsHandlers(
   hub: WsHub = wsHub,
   callOptions?: CallManagerOptions,
@@ -34,6 +58,17 @@ export function createWsHandlers(
   function broadcastPresence(userId: string, online: boolean, lastSeenAt: number): void {
     const recipients = getPresenceRecipients(userId, hub);
     if (recipients.length === 0) return;
+    const privacy = getUserPresencePrivacy(userId);
+    if (privacy.hideLastSeen) {
+      hub.broadcastToUsers(recipients, {
+        type: "presence",
+        userId,
+        online: false,
+        status: "offline",
+        lastSeenAt: null,
+      });
+      return;
+    }
     hub.broadcastToUsers(recipients, {
       type: "presence",
       userId,
@@ -46,6 +81,7 @@ export function createWsHandlers(
   return {
     callManager,
     broadcastPresence,
+    persistUserLastSeen,
 
     open(ws: ServerWebSocket<WsData>): void {
       const becameOnline = hub.register(ws);
@@ -113,13 +149,24 @@ export function createWsHandlers(
             hub.subscribePresence(ws, allowed);
 
             for (const targetId of allowed) {
+              const privacy = getUserPresencePrivacy(targetId);
+              if (privacy.hideLastSeen) {
+                hub.sendFrame(ws, {
+                  type: "presence",
+                  userId: targetId,
+                  online: false,
+                  status: "offline",
+                  lastSeenAt: null,
+                });
+                continue;
+              }
               const online = hub.isOnline(targetId);
               hub.sendFrame(ws, {
                 type: "presence",
                 userId: targetId,
                 online,
                 status: online ? "active" : "offline",
-                lastSeenAt: null,
+                lastSeenAt: online ? null : privacy.lastSeenAt,
               });
             }
             break;
@@ -323,6 +370,7 @@ export function createWsHandlers(
       const now = Date.now();
       updateDeviceLastSeen(ws.data.deviceId, now);
       if (wentOffline) {
+        persistUserLastSeen(ws.data.userId, now);
         broadcastPresence(ws.data.userId, false, now);
       }
       if (lostAllConnections) {

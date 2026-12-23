@@ -40,6 +40,7 @@ class LocalConversations extends Table {
   IntColumn get lastMessageAt => integer()();
   IntColumn get unreadCount => integer().withDefault(const Constant(0))();
   BoolColumn get isOnline => boolean().withDefault(const Constant(false))();
+  IntColumn get lastSeenAt => integer().nullable()();
   IntColumn get updatedAt => integer()();
 
   @override
@@ -104,7 +105,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.forTesting(super.executor);
 
   @override
-  int get schemaVersion => 2;
+  int get schemaVersion => 3;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -127,6 +128,9 @@ class AppDatabase extends _$AppDatabase {
           if (from < 2) {
             await m.addColumn(localMessages, localMessages.editedAt);
             await m.addColumn(localMessages, localMessages.deletedAt);
+          }
+          if (from < 3) {
+            await m.addColumn(localConversations, localConversations.lastSeenAt);
           }
         },
         beforeOpen: (details) async {
@@ -168,18 +172,41 @@ class AppDatabase extends _$AppDatabase {
     required String userId,
     required bool isOnline,
     int? lastSeenAt,
+    bool clearLastSeen = false,
   }) async {
+    final shouldClear = clearLastSeen || (!isOnline && lastSeenAt == null);
     await (update(localUsers)..where((t) => t.id.equals(userId))).write(
       LocalUsersCompanion(
         isOnline: Value(isOnline),
-        lastSeenAt: lastSeenAt != null ? Value(lastSeenAt) : const Value.absent(),
+        lastSeenAt: shouldClear
+            ? const Value(null)
+            : (lastSeenAt != null ? Value(lastSeenAt) : const Value.absent()),
         updatedAt: Value(DateTime.now().millisecondsSinceEpoch),
       ),
     );
-    await (update(localConversations)..where((t) => t.peerUserId.equals(userId)))
+    await updateConversationPresence(
+      userId,
+      online: isOnline,
+      lastSeenAt: lastSeenAt,
+      clearLastSeen: shouldClear,
+    );
+  }
+
+  /// Updates online state and optional [lastSeenAt] on all DM conversations
+  /// referencing [userId]. Passing `clearLastSeen: true` clears a hidden value.
+  Future<void> updateConversationPresence(
+    String userId, {
+    required bool online,
+    int? lastSeenAt,
+    bool clearLastSeen = false,
+  }) {
+    return (update(localConversations)..where((t) => t.peerUserId.equals(userId)))
         .write(
       LocalConversationsCompanion(
-        isOnline: Value(isOnline),
+        isOnline: Value(online),
+        lastSeenAt: clearLastSeen
+            ? const Value(null)
+            : (lastSeenAt != null ? Value(lastSeenAt) : const Value.absent()),
         updatedAt: Value(DateTime.now().millisecondsSinceEpoch),
       ),
     );

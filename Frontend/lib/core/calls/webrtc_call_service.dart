@@ -20,6 +20,44 @@ enum CallPhase {
 
 enum CallMediaType { audio, video }
 
+enum CallQualityTier { hd1080, hd720, voicePriority }
+
+@immutable
+class CallNetworkStats {
+  const CallNetworkStats({
+    this.rttMs,
+    this.packetLossPct,
+    this.route,
+  });
+
+  final double? rttMs;
+  final double? packetLossPct;
+  final String? route;
+}
+
+/// Pure QoS classifier mapping live RTT and packet loss onto an adaptive tier.
+CallQualityTier classifyCallQualityTier({
+  required double rttMs,
+  required double packetLossPct,
+}) {
+  if (rttMs > 250 || packetLossPct > 6.0) {
+    return CallQualityTier.voicePriority;
+  }
+  if (rttMs >= 120 || packetLossPct >= 2.0) {
+    return CallQualityTier.hd720;
+  }
+  return CallQualityTier.hd1080;
+}
+
+/// Optional adaptive QoS & ICE-restart extension implemented by
+/// [DefaultWebRtcCallDriver] without breaking lightweight fake test drivers.
+abstract interface class AdaptiveWebRtcDriver {
+  set onIceRestartNeeded(void Function()? callback);
+  Future<void> applyQualityTier(CallQualityTier tier);
+  Future<CallNetworkStats> readNetworkStats();
+  Future<CallSessionDescription> createIceRestartOffer();
+}
+
 @immutable
 class CallPeer {
   const CallPeer({
@@ -86,6 +124,9 @@ class CallState {
     this.hasRemoteVideo = false,
     this.videoUpgradePendingOutgoing = false,
     this.videoUpgradeIncomingRequest = false,
+    this.qualityTier = CallQualityTier.hd1080,
+    this.rttMs,
+    this.packetLossPct,
   });
 
   final CallPhase phase;
@@ -106,6 +147,9 @@ class CallState {
   final bool hasRemoteVideo;
   final bool videoUpgradePendingOutgoing;
   final bool videoUpgradeIncomingRequest;
+  final CallQualityTier qualityTier;
+  final double? rttMs;
+  final double? packetLossPct;
 
   bool get isActive => phase != CallPhase.idle && phase != CallPhase.ended;
   bool get isVideo => mediaType == CallMediaType.video;
@@ -129,6 +173,9 @@ class CallState {
     bool? hasRemoteVideo,
     bool? videoUpgradePendingOutgoing,
     bool? videoUpgradeIncomingRequest,
+    CallQualityTier? qualityTier,
+    double? rttMs,
+    double? packetLossPct,
     bool clearEndReason = false,
     bool clearConversationId = false,
   }) {
@@ -154,6 +201,9 @@ class CallState {
           videoUpgradePendingOutgoing ?? this.videoUpgradePendingOutgoing,
       videoUpgradeIncomingRequest:
           videoUpgradeIncomingRequest ?? this.videoUpgradeIncomingRequest,
+      qualityTier: qualityTier ?? this.qualityTier,
+      rttMs: rttMs ?? this.rttMs,
+      packetLossPct: packetLossPct ?? this.packetLossPct,
     );
   }
 }
@@ -187,9 +237,10 @@ abstract interface class WebRtcCallDriver {
 
 typedef IceServersFetcher = Future<List<Map<String, dynamic>>> Function();
 
-/// Production `flutter_webrtc` driver configured for ultra-HD 48 kHz Opus
-/// (96 kbps maxaveragebitrate, in-band FEC, DTX) and 1080p30 -> 720p30 video.
-class DefaultWebRtcCallDriver implements WebRtcCallDriver {
+/// Production `flutter_webrtc` driver configured for crisp hardware H.264/VP9
+/// 1080p30 video (4.5 Mbps maintain-resolution), 20ms low-latency Opus FEC
+/// voice priority, adaptive QoS, and automatic ICE restart.
+class DefaultWebRtcCallDriver implements WebRtcCallDriver, AdaptiveWebRtcDriver {
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
   final List<MediaStream> _extraLocalStreams = <MediaStream>[];
@@ -197,6 +248,26 @@ class DefaultWebRtcCallDriver implements WebRtcCallDriver {
   RTCVideoRenderer? _localRenderer;
   RTCVideoRenderer? _remoteRenderer;
   bool _isFrontCamera = true;
+  Timer? _iceRestartTimer;
+  void Function()? _onIceRestartNeeded;
+  int _prevPacketsLost = 0;
+  int _prevPacketsReceived = 0;
+
+  @override
+  set onIceRestartNeeded(void Function()? callback) {
+    _onIceRestartNeeded = callback;
+  }
+
+  static Map<String, dynamic> _buildPcConfig(
+    List<Map<String, dynamic>> iceServers,
+  ) =>
+      <String, dynamic>{
+        'iceServers': iceServers,
+        'sdpSemantics': 'unified-plan',
+        'iceCandidatePoolSize': 4,
+        'bundlePolicy': 'max-bundle',
+        'rtcpMuxPolicy': 'require',
+      };
 
   @override
   RTCVideoRenderer? get localRenderer => _localRenderer;
@@ -223,52 +294,24 @@ class DefaultWebRtcCallDriver implements WebRtcCallDriver {
     _remoteRenderer = RTCVideoRenderer();
     await _remoteRenderer!.initialize();
 
-    final config = <String, dynamic>{
-      'iceServers': iceServers,
-      'sdpSemantics': 'unified-plan',
-      'iceCandidatePoolSize': 4,
-    };
-
-    final pc = await createPeerConnection(config);
+    final pc = await createPeerConnection(_buildPcConfig(iceServers));
     _pc = pc;
     _ownsLocalStream = false;
     _localStream = sharedLocalStream;
 
-    pc.onIceCandidate = (RTCIceCandidate candidate) {
-      final raw = candidate.candidate;
-      if (raw == null || raw.isEmpty) return;
-      onLocalIceCandidate(
-        CallIceCandidateData(
-          candidate: raw,
-          sdpMid: candidate.sdpMid,
-          sdpMLineIndex: candidate.sdpMLineIndex,
-        ),
-      );
-    };
-
-    pc.onTrack = (RTCTrackEvent event) {
-      if (event.streams.isNotEmpty) {
-        final stream = event.streams.first;
-        _remoteRenderer?.srcObject = stream;
-        onRemoteStream(stream.getVideoTracks().isNotEmpty);
-      } else if (event.track.kind == 'video') {
-        onRemoteStream(true);
-      }
-    };
-
-    pc.onConnectionState = (RTCPeerConnectionState state) {
-      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
-        onConnectionState(true);
-      } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
-          state == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected ||
-          state == RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
-        onConnectionState(false);
-      }
-    };
+    _attachPcCallbacks(
+      pc: pc,
+      onLocalIceCandidate: onLocalIceCandidate,
+      onRemoteStream: onRemoteStream,
+      onConnectionState: onConnectionState,
+    );
 
     for (final track in sharedLocalStream.getTracks()) {
       await pc.addTrack(track, sharedLocalStream);
     }
+
+    await _preferHardwareVideoCodecs(pc);
+    await applySenderEncodingParameters(pc, CallQualityTier.hd1080);
   }
 
   @override
@@ -286,16 +329,37 @@ class DefaultWebRtcCallDriver implements WebRtcCallDriver {
     await _localRenderer!.initialize();
     await _remoteRenderer!.initialize();
 
-    final config = <String, dynamic>{
-      'iceServers': iceServers,
-      'sdpSemantics': 'unified-plan',
-      'iceCandidatePoolSize': 4,
-    };
-
-    final pc = await createPeerConnection(config);
+    final pc = await createPeerConnection(_buildPcConfig(iceServers));
     _pc = pc;
     _ownsLocalStream = true;
 
+    _attachPcCallbacks(
+      pc: pc,
+      onLocalIceCandidate: onLocalIceCandidate,
+      onRemoteStream: onRemoteStream,
+      onConnectionState: onConnectionState,
+    );
+
+    final stream = await _openLocalMedia(mediaType);
+    _localStream = stream;
+    _localRenderer?.srcObject = stream;
+    _isFrontCamera = true;
+
+    for (final track in stream.getTracks()) {
+      await pc.addTrack(track, stream);
+    }
+
+    await _preferHardwareVideoCodecs(pc);
+    await applySenderEncodingParameters(pc, CallQualityTier.hd1080);
+    await Helper.setSpeakerphoneOn(mediaType == CallMediaType.video);
+  }
+
+  void _attachPcCallbacks({
+    required RTCPeerConnection pc,
+    required void Function(CallIceCandidateData candidate) onLocalIceCandidate,
+    required void Function(bool hasVideo) onRemoteStream,
+    required void Function(bool connected) onConnectionState,
+  }) {
     pc.onIceCandidate = (RTCIceCandidate candidate) {
       final raw = candidate.candidate;
       if (raw == null || raw.isEmpty) return;
@@ -318,26 +382,35 @@ class DefaultWebRtcCallDriver implements WebRtcCallDriver {
       }
     };
 
-    pc.onConnectionState = (RTCPeerConnectionState state) {
-      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
-        onConnectionState(true);
-      } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
-          state == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected ||
-          state == RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
-        onConnectionState(false);
+    pc.onIceConnectionState = (RTCIceConnectionState iceState) {
+      if (iceState == RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
+        _iceRestartTimer?.cancel();
+        _iceRestartTimer = Timer(const Duration(seconds: 3), () {
+          if (_pc == pc) {
+            _onIceRestartNeeded?.call();
+          }
+        });
+      } else if (iceState ==
+              RTCIceConnectionState.RTCIceConnectionStateConnected ||
+          iceState == RTCIceConnectionState.RTCIceConnectionStateCompleted ||
+          iceState == RTCIceConnectionState.RTCIceConnectionStateClosed) {
+        _iceRestartTimer?.cancel();
+        _iceRestartTimer = null;
       }
     };
 
-    final stream = await _openLocalMedia(mediaType);
-    _localStream = stream;
-    _localRenderer?.srcObject = stream;
-    _isFrontCamera = true;
-
-    for (final track in stream.getTracks()) {
-      await pc.addTrack(track, stream);
-    }
-
-    await Helper.setSpeakerphoneOn(mediaType == CallMediaType.video);
+    pc.onConnectionState = (RTCPeerConnectionState state) {
+      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+        _iceRestartTimer?.cancel();
+        _iceRestartTimer = null;
+        onConnectionState(true);
+      } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
+          state == RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
+        _iceRestartTimer?.cancel();
+        _iceRestartTimer = null;
+        onConnectionState(false);
+      }
+    };
   }
 
   static Future<MediaStream> _openLocalMedia(CallMediaType mediaType) async {
@@ -536,40 +609,187 @@ class DefaultWebRtcCallDriver implements WebRtcCallDriver {
     _localRenderer?.srcObject = null;
     _localRenderer?.srcObject = videoStream;
     _isFrontCamera = true;
+    await _preferHardwareVideoCodecs(pc);
+    await applySenderEncodingParameters(pc, CallQualityTier.hd1080);
     await Helper.setSpeakerphoneOn(true);
   }
 
   @override
-  Future<String?> detectConnectionRoute() async {
+  Future<CallSessionDescription> createIceRestartOffer() async {
     final pc = _pc;
-    if (pc == null) return null;
+    if (pc == null) {
+      throw StateError('PeerConnection not initialized.');
+    }
+    final offer = await pc.createOffer(<String, dynamic>{'iceRestart': true});
+    final munged = RTCSessionDescription(
+      tuneSdpForHd(offer.sdp ?? ''),
+      offer.type ?? 'offer',
+    );
+    await pc.setLocalDescription(munged);
+    return CallSessionDescription(
+      sdp: munged.sdp ?? '',
+      type: munged.type ?? 'offer',
+    );
+  }
+
+  @override
+  Future<void> applyQualityTier(CallQualityTier tier) async {
+    final pc = _pc;
+    if (pc == null) return;
+    await applySenderEncodingParameters(pc, tier);
+  }
+
+  @override
+  Future<CallNetworkStats> readNetworkStats() async {
+    final pc = _pc;
+    if (pc == null) return const CallNetworkStats();
     try {
       final reports = await pc.getStats();
       String? localCandidateId;
+      double? rttMs;
+      int totalLost = 0;
+      int totalReceived = 0;
+
       for (final report in reports) {
+        final values = report.values;
         if (report.type == 'candidate-pair') {
-          final values = report.values;
           if (values['state'] == 'succeeded' && values['nominated'] == true) {
             localCandidateId = values['localCandidateId'] as String?;
+            final rttSec = values['currentRoundTripTime'];
+            if (rttSec is num) {
+              rttMs = rttSec.toDouble() * 1000.0;
+            }
+          }
+        } else if (report.type == 'inbound-rtp') {
+          final lost = values['packetsLost'];
+          final recv = values['packetsReceived'];
+          if (lost is num && lost > 0) totalLost += lost.toInt();
+          if (recv is num && recv > 0) totalReceived += recv.toInt();
+        }
+      }
+
+      String? route;
+      if (localCandidateId != null) {
+        for (final report in reports) {
+          if (report.id == localCandidateId) {
+            final candidateType = report.values['candidateType'] as String?;
+            route = candidateType == 'relay' ? 'RELAY' : 'P2P';
             break;
           }
         }
       }
-      if (localCandidateId == null) return null;
-      for (final report in reports) {
-        if (report.id == localCandidateId) {
-          final candidateType = report.values['candidateType'] as String?;
-          return candidateType == 'relay'
-              ? 'ULTRA HD · RELAY'
-              : 'ULTRA HD · P2P';
+
+      final deltaLost = (totalLost - _prevPacketsLost).clamp(0, totalLost);
+      final deltaRecv =
+          (totalReceived - _prevPacketsReceived).clamp(0, totalReceived);
+      _prevPacketsLost = totalLost;
+      _prevPacketsReceived = totalReceived;
+
+      final totalDelta = deltaLost + deltaRecv;
+      final packetLossPct =
+          totalDelta > 0 ? (deltaLost / totalDelta) * 100.0 : 0.0;
+
+      return CallNetworkStats(
+        rttMs: rttMs,
+        packetLossPct: packetLossPct,
+        route: route,
+      );
+    } catch (_) {
+      return const CallNetworkStats();
+    }
+  }
+
+  /// Prioritizes hardware-accelerated video codecs (`H264` -> `VP9` -> `VP8`).
+  static Future<void> _preferHardwareVideoCodecs(RTCPeerConnection pc) async {
+    try {
+      final caps = await getRtpSenderCapabilities('video');
+      final codecs = caps.codecs;
+      if (codecs == null || codecs.isEmpty) return;
+
+      int rank(RTCRtpCodecCapability codec) {
+        final mime = codec.mimeType.toLowerCase();
+        if (mime == 'video/h264') return 0;
+        if (mime == 'video/vp9') return 1;
+        if (mime == 'video/vp8') return 2;
+        return 3;
+      }
+
+      final sorted = List<RTCRtpCodecCapability>.from(codecs)
+        ..sort((a, b) => rank(a).compareTo(rank(b)));
+
+      final transceivers = await pc.getTransceivers();
+      for (final transceiver in transceivers) {
+        final isVideo = transceiver.sender.track?.kind == 'video' ||
+            transceiver.receiver.track?.kind == 'video';
+        if (isVideo) {
+          await transceiver.setCodecPreferences(sorted);
         }
       }
-    } catch (_) {}
-    return null;
+    } catch (_) {
+      // Codec preference API is optional across platform implementations.
+    }
+  }
+
+  /// Applies adaptive bitrate, frame rate, priority, and maintain-resolution
+  /// parameters across audio & video senders.
+  static Future<void> applySenderEncodingParameters(
+    RTCPeerConnection pc,
+    CallQualityTier tier,
+  ) async {
+    try {
+      final senders = await pc.getSenders();
+      for (final sender in senders) {
+        final kind = sender.track?.kind;
+        if (kind == null) continue;
+        final params = sender.parameters;
+        final encodings = params.encodings;
+        if (encodings == null || encodings.isEmpty) continue;
+
+        if (kind == 'audio') {
+          final maxAudioBitrate =
+              tier == CallQualityTier.voicePriority ? 32000 : 64000;
+          for (final enc in encodings) {
+            enc.maxBitrate = maxAudioBitrate;
+            enc.networkPriority = RTCPriorityType.high;
+          }
+          await sender.setParameters(params);
+        } else if (kind == 'video') {
+          final (int maxVideoBitrate, int maxFps) = switch (tier) {
+            CallQualityTier.hd1080 => (4500000, 30),
+            CallQualityTier.hd720 => (1800000, 24),
+            CallQualityTier.voicePriority => (450000, 15),
+          };
+          params.degradationPreference =
+              RTCDegradationPreference.MAINTAIN_RESOLUTION;
+          for (final enc in encodings) {
+            enc.maxBitrate = maxVideoBitrate;
+            enc.maxFramerate = maxFps;
+            enc.scaleResolutionDownBy = 1.0;
+            enc.networkPriority = RTCPriorityType.medium;
+          }
+          await sender.setParameters(params);
+        }
+      }
+    } catch (_) {
+      // Sender parameter updates may be unsupported in older WebRTC builds.
+    }
+  }
+
+  @override
+  Future<String?> detectConnectionRoute() async {
+    final stats = await readNetworkStats();
+    if (stats.route == null) return null;
+    return stats.route == 'RELAY' ? 'ULTRA HD · RELAY' : 'ULTRA HD · P2P';
   }
 
   @override
   Future<void> dispose() async {
+    _iceRestartTimer?.cancel();
+    _iceRestartTimer = null;
+    _onIceRestartNeeded = null;
+    _prevPacketsLost = 0;
+    _prevPacketsReceived = 0;
+
     final extras = List<MediaStream>.from(_extraLocalStreams);
     _extraLocalStreams.clear();
     for (final extra in extras) {
@@ -628,30 +848,119 @@ class DefaultWebRtcCallDriver implements WebRtcCallDriver {
     }
   }
 
-  /// Tunes Opus fmtp parameters for ultra-HD 96 kbps voice with in-band FEC and DTX.
-  static String _mungeOpusSdp(String sdp) {
+  /// Tunes Opus for 20ms low-latency FEC voice and video for instant crisp
+  /// 4.5 Mbps HD ramp-up without starting blurry.
+  static String tuneSdpForHd(String sdp) {
     if (sdp.isEmpty) return sdp;
-    final opusMatch = RegExp(r'a=rtpmap:(\d+)\s+opus/48000/2', caseSensitive: false)
-        .firstMatch(sdp);
-    if (opusMatch == null) return sdp;
-    final payloadType = opusMatch.group(1)!;
-    const tuned =
-        'maxaveragebitrate=96000;useinbandfec=1;usedtx=1;stereo=0;cbr=0';
-    final fmtpRegex = RegExp('a=fmtp:$payloadType ([^\\r\\n]+)');
-    if (fmtpRegex.hasMatch(sdp)) {
-      return sdp.replaceFirstMapped(fmtpRegex, (m) {
+    final lineSep = sdp.contains('\r\n') ? '\r\n' : '\n';
+    final sections = sdp.split(RegExp(r'(?=m=)'));
+    final tunedSections = sections.map((section) {
+      if (section.startsWith('m=audio')) {
+        return _tuneAudioOpusSection(section, lineSep);
+      }
+      if (section.startsWith('m=video')) {
+        return _tuneVideoHdSection(section, lineSep);
+      }
+      return section;
+    });
+    return tunedSections.join();
+  }
+
+  static String _tuneAudioOpusSection(String section, String lineSep) {
+    final opusMatch =
+        RegExp(r'a=rtpmap:(\d+)\s+opus/48000/2', caseSensitive: false)
+            .firstMatch(section);
+    if (opusMatch == null) return section;
+    final pt = opusMatch.group(1)!;
+    const overrides = <String, String>{
+      'minptime': '10',
+      'ptime': '20',
+      'useinbandfec': '1',
+      'usedtx': '1',
+      'cbr': '0',
+      'maxaveragebitrate': '64000',
+      'maxplaybackrate': '48000',
+    };
+    final fmtpRegex = RegExp('a=fmtp:$pt ([^\\r\\n]+)');
+    if (fmtpRegex.hasMatch(section)) {
+      return section.replaceFirstMapped(fmtpRegex, (m) {
         final existing = m.group(1) ?? '';
-        if (existing.contains('maxaveragebitrate=')) {
-          return 'a=fmtp:$payloadType $existing';
+        final params = <String, String>{};
+        for (final token in existing.split(';')) {
+          final trimmed = token.trim();
+          if (trimmed.isEmpty) continue;
+          final eqIdx = trimmed.indexOf('=');
+          if (eqIdx > 0) {
+            params[trimmed.substring(0, eqIdx).trim()] =
+                trimmed.substring(eqIdx + 1).trim();
+          } else {
+            params[trimmed] = '';
+          }
         }
-        return 'a=fmtp:$payloadType $existing;$tuned';
+        overrides.forEach((key, value) {
+          params[key] = value;
+        });
+        final merged = params.entries
+            .map((e) => e.value.isEmpty ? e.key : '${e.key}=${e.value}')
+            .join(';');
+        return 'a=fmtp:$pt $merged';
       });
     }
-    return sdp.replaceFirst(
+    final defaultLine =
+        overrides.entries.map((e) => '${e.key}=${e.value}').join(';');
+    return section.replaceFirst(
       opusMatch.group(0)!,
-      '${opusMatch.group(0)!}\r\na=fmtp:$payloadType minptime=10;$tuned',
+      '${opusMatch.group(0)!}${lineSep}a=fmtp:$pt $defaultLine',
     );
   }
+
+  static String _tuneVideoHdSection(String section, String lineSep) {
+    var updated = section;
+    // Inject b=AS:4500 right after c=IN line (or m=video line) when absent.
+    if (!RegExp(r'^b=AS:\d+', multiLine: true).hasMatch(updated)) {
+      final cLine = RegExp(r'c=IN[^\r\n]+');
+      if (cLine.hasMatch(updated)) {
+        updated = updated.replaceFirstMapped(
+          cLine,
+          (m) => '${m.group(0)}${lineSep}b=AS:4500',
+        );
+      } else {
+        final mLine = RegExp(r'm=video[^\r\n]+');
+        updated = updated.replaceFirstMapped(
+          mLine,
+          (m) => '${m.group(0)}${lineSep}b=AS:4500',
+        );
+      }
+    }
+
+    const bitrateParams =
+        'x-google-start-bitrate=2000;x-google-min-bitrate=1200;x-google-max-bitrate=4500';
+    final codecMatches =
+        RegExp(r'a=rtpmap:(\d+)\s+(?:VP8|VP9|H264)/90000', caseSensitive: false)
+            .allMatches(updated)
+            .toList(growable: false);
+    for (final match in codecMatches) {
+      final pt = match.group(1)!;
+      final fmtpRegex = RegExp('a=fmtp:$pt ([^\\r\\n]+)');
+      if (fmtpRegex.hasMatch(updated)) {
+        updated = updated.replaceFirstMapped(fmtpRegex, (m) {
+          final existing = m.group(1) ?? '';
+          if (existing.contains('x-google-start-bitrate=')) {
+            return 'a=fmtp:$pt $existing';
+          }
+          return 'a=fmtp:$pt $existing;$bitrateParams';
+        });
+      } else {
+        updated = updated.replaceFirst(
+          match.group(0)!,
+          '${match.group(0)!}${lineSep}a=fmtp:$pt $bitrateParams',
+        );
+      }
+    }
+    return updated;
+  }
+
+  static String _mungeOpusSdp(String sdp) => tuneSdpForHd(sdp);
 }
 
 /// Manages the complete pure-WebRTC 1:1 call state machine and WS signaling.
@@ -664,6 +973,7 @@ class CallController extends Notifier<CallState> {
   Timer? _elapsedTimer;
   Timer? _endedTimer;
   Timer? _ringTimeoutTimer;
+  Timer? _qosTimer;
 
   WebRtcCallDriver? _driver;
   Future<void>? _pendingUpgradeFuture;
@@ -696,6 +1006,7 @@ class CallController extends Notifier<CallState> {
       _elapsedTimer?.cancel();
       _endedTimer?.cancel();
       _ringTimeoutTimer?.cancel();
+      _qosTimer?.cancel();
       unawaited(bridge.stopRingback());
       unawaited(bridge.exitActiveCallMode());
       unawaited(_driver?.dispose());
@@ -969,6 +1280,10 @@ class CallController extends Notifier<CallState> {
           videoUpgradePendingOutgoing: false,
           videoUpgradeIncomingRequest: false,
         );
+        if (driver is AdaptiveWebRtcDriver) {
+          await (driver as AdaptiveWebRtcDriver)
+              .applyQualityTier(state.qualityTier);
+        }
         unawaited(
           ref.read(callNativeBridgeProvider).enterActiveCallMode(
                 peerName: state.peer?.displayName ?? 'VoidChat call',
@@ -1015,6 +1330,8 @@ class CallController extends Notifier<CallState> {
     _ringTimeoutTimer?.cancel();
     _elapsedTimer?.cancel();
     _elapsedTimer = null;
+    _qosTimer?.cancel();
+    _qosTimer = null;
     _endedTimer?.cancel();
     _pendingAutoAccept = false;
     _remoteDescriptionSet = false;
@@ -1225,6 +1542,25 @@ class CallController extends Notifier<CallState> {
           }
         },
       );
+      if (driver is AdaptiveWebRtcDriver) {
+        final adaptive = driver as AdaptiveWebRtcDriver;
+        adaptive.onIceRestartNeeded = () {
+          if (!ref.mounted || _activeCallId != callId || !state.isOutgoing) {
+            return;
+          }
+          unawaited(() async {
+            try {
+              final restartOffer = await adaptive.createIceRestartOffer();
+              if (!ref.mounted || _activeCallId != callId) return;
+              ref.read(wsClientProvider).sendCallOffer(
+                    callId: callId,
+                    sdp: restartOffer.sdp,
+                    sdpType: restartOffer.type,
+                  );
+            } catch (_) {}
+          }());
+        };
+      }
     } catch (_) {
       await endCall(reason: 'media_error');
     }
@@ -1242,12 +1578,51 @@ class CallController extends Notifier<CallState> {
       if (!ref.mounted || state.phase != CallPhase.connected) return;
       state = state.copyWith(elapsed: state.elapsed + const Duration(seconds: 1));
     });
-    unawaited(() async {
-      final route = await driver.detectConnectionRoute();
-      if (route != null && ref.mounted && state.phase == CallPhase.connected) {
-        state = state.copyWith(connectionRoute: route);
-      }
-    }());
+    _qosTimer?.cancel();
+    if (driver is AdaptiveWebRtcDriver) {
+      final adaptive = driver as AdaptiveWebRtcDriver;
+      unawaited(_pollQosStats(adaptive));
+      _qosTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+        if (!ref.mounted || state.phase != CallPhase.connected) return;
+        unawaited(_pollQosStats(adaptive));
+      });
+    } else {
+      unawaited(() async {
+        final route = await driver.detectConnectionRoute();
+        if (route != null && ref.mounted && state.phase == CallPhase.connected) {
+          state = state.copyWith(connectionRoute: route);
+        }
+      }());
+    }
+  }
+
+  Future<void> _pollQosStats(AdaptiveWebRtcDriver adaptive) async {
+    final stats = await adaptive.readNetworkStats();
+    if (!ref.mounted || state.phase != CallPhase.connected) return;
+
+    final rttMs = stats.rttMs;
+    final lossPct = stats.packetLossPct ?? 0.0;
+    final nextTier = rttMs != null
+        ? classifyCallQualityTier(rttMs: rttMs, packetLossPct: lossPct)
+        : state.qualityTier;
+    final routeSuffix = stats.route ??
+        (state.connectionRoute.contains('RELAY') ? 'RELAY' : 'P2P');
+    final nextRoute = switch (nextTier) {
+      CallQualityTier.hd1080 => 'ULTRA HD · $routeSuffix',
+      CallQualityTier.hd720 => 'HD · ADAPTIVE',
+      CallQualityTier.voicePriority => 'WEAK SIGNAL · VOICE PRIORITY',
+    };
+
+    final tierChanged = nextTier != state.qualityTier;
+    state = state.copyWith(
+      qualityTier: nextTier,
+      connectionRoute: nextRoute,
+      rttMs: rttMs,
+      packetLossPct: lossPct,
+    );
+    if (tierChanged) {
+      await adaptive.applyQualityTier(nextTier);
+    }
   }
 
   void _startRingTimeout(String callId) {
@@ -1265,6 +1640,8 @@ class CallController extends Notifier<CallState> {
     _ringTimeoutTimer?.cancel();
     _elapsedTimer?.cancel();
     _elapsedTimer = null;
+    _qosTimer?.cancel();
+    _qosTimer = null;
     _pendingAutoAccept = false;
     _remoteDescriptionSet = false;
     _bufferedRemoteIce.clear();

@@ -186,6 +186,7 @@ class ChatRepository {
             avatarUrl: Value(m['avatarUrl'] as String?),
             identityPubKey: Value((m['identityPubKey'] as String?) ?? ''),
             isOnline: Value(m['online'] as bool? ?? false),
+            lastSeenAt: Value((m['lastSeenAt'] as num?)?.toInt()),
             updatedAt: Value(now),
           ),
         );
@@ -262,6 +263,7 @@ class ChatRepository {
           ),
           unreadCount: Value((item['unreadCount'] as num?)?.toInt() ?? 0),
           isOnline: Value(peer?['online'] as bool? ?? false),
+          lastSeenAt: Value((peer?['lastSeenAt'] as num?)?.toInt()),
           updatedAt: Value(now),
         ),
       );
@@ -1684,6 +1686,7 @@ class ChatRepository {
           avatarUrl: Value(m['avatarUrl'] as String?),
           identityPubKey: Value((m['identityPubKey'] as String?) ?? ''),
           isOnline: Value(m['online'] as bool? ?? false),
+          lastSeenAt: Value((m['lastSeenAt'] as num?)?.toInt()),
           updatedAt: Value(now),
         ),
       );
@@ -1703,6 +1706,7 @@ class ChatRepository {
         disappearSeconds: Value((conv['disappearSeconds'] as num?)?.toInt()),
         lastMessageAt: Value((conv['lastMessageAt'] as num?)?.toInt() ?? now),
         isOnline: Value(peer?['online'] as bool? ?? false),
+        lastSeenAt: Value((peer?['lastSeenAt'] as num?)?.toInt()),
         updatedAt: Value(now),
       ),
     );

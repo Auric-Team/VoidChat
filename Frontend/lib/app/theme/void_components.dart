@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -264,6 +266,7 @@ class VoidAvatar extends StatelessWidget {
     final rawUrl = imageUrl?.trim() ?? '';
     final hasUrl = rawUrl.isNotEmpty;
     final resolvedUrl = hasUrl ? ApiConfig.resolveUrl(rawUrl) : '';
+    final cachePx = math.max(256, (size * 3.5).round());
     final fontSize = (size * 0.34).clamp(11.0, 24.0);
     final dotSize = (size * 0.24).clamp(8.0, 12.0);
 
@@ -283,6 +286,9 @@ class VoidAvatar extends StatelessWidget {
               httpHeaders: httpHeaders,
               width: size,
               height: size,
+              memCacheWidth: cachePx,
+              memCacheHeight: cachePx,
+              filterQuality: FilterQuality.high,
               fit: BoxFit.cover,
               placeholder: (_, _) => _buildFallback(c, fontSize),
               errorWidget: (_, _, _) => _buildFallback(c, fontSize),

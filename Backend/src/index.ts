@@ -122,7 +122,9 @@ export function startServer(port: number = env.PORT, options: AppOptions = {}): 
     intervalMs: 30_000,
     staleTimeoutMs: 90_000,
     onUserOffline: (userId) => {
-      wsHandlers.broadcastPresence(userId, false, Date.now());
+      const now = Date.now();
+      wsHandlers.persistUserLastSeen(userId, now);
+      wsHandlers.broadcastPresence(userId, false, now);
     },
     onUserDisconnected: (userId) => {
       wsHandlers.callManager.handleUserOffline(userId);

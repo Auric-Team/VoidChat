@@ -1249,10 +1249,11 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
       subtitle = 'Typing';
     } else if (isGroup) {
       subtitle = 'End-to-end encrypted group';
-    } else if (conv?.isOnline == true) {
-      subtitle = 'Active · Encrypted';
     } else {
-      subtitle = 'End-to-end encrypted';
+      subtitle = formatLastActive(
+        conv?.lastSeenAt,
+        isActive: conv?.isOnline ?? false,
+      );
     }
 
     return PopScope(
@@ -1346,6 +1347,9 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                                     : (conv?.isOnline == true && !isGroup
                                         ? c.inkSecondary
                                         : c.inkMuted),
+                                fontFeatures: const <FontFeature>[
+                                  FontFeature.tabularFigures(),
+                                ],
                               ),
                             ),
                           ],

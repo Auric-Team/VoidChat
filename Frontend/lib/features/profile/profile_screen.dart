@@ -26,6 +26,66 @@ class ProfileScreen extends ConsumerStatefulWidget {
 class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   final _picker = ImagePicker();
   bool _uploadingAvatar = false;
+  bool _shareActivity = true;
+  bool _loadingPrivacy = false;
+  bool _savingPrivacy = false;
+  String? _loadedPrivacyUserId;
+
+  Future<void> _loadPrivacyIfNeeded(String userId) async {
+    if (_loadingPrivacy || _loadedPrivacyUserId == userId) return;
+    _loadedPrivacyUserId = userId;
+    _loadingPrivacy = true;
+    try {
+      final res = await ref
+          .read(apiClientProvider)
+          .get<Map<String, dynamic>>('/api/users/id/$userId');
+      final hideLastSeen = res.data?['hideLastSeen'] as bool? ??
+          (res.data?['user'] as Map<String, dynamic>?)?['hideLastSeen']
+              as bool? ??
+          false;
+      if (mounted) {
+        setState(() {
+          _shareActivity = !hideLastSeen;
+        });
+      }
+    } catch (_) {
+      // Offline: keep current default state without crashing.
+    } finally {
+      _loadingPrivacy = false;
+    }
+  }
+
+  Future<void> _toggleShareActivity(bool nextShare) async {
+    if (_savingPrivacy) return;
+    final prev = _shareActivity;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _shareActivity = nextShare;
+      _savingPrivacy = true;
+    });
+    try {
+      await ref.read(apiClientProvider).patch<Map<String, dynamic>>(
+        '/api/users/me',
+        data: <String, dynamic>{'hideLastSeen': !nextShare},
+      );
+    } catch (err) {
+      if (mounted) {
+        setState(() => _shareActivity = prev);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              ApiClient.extractErrorMessage(
+                err,
+                fallback: 'Could not update activity status setting.',
+              ),
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _savingPrivacy = false);
+    }
+  }
 
   Future<String?> _pickAvatarFile() async {
     final source = await showModalBottomSheet<ImageSource>(
@@ -72,8 +132,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
 
     setState(() => _uploadingAvatar = true);
     try {
-      final uploaded =
-          await ref.read(storiesFeedRepositoryProvider).uploadPublicImage(path);
+      final uploaded = await ref
+          .read(storiesFeedRepositoryProvider)
+          .uploadPublicImage(path, isAvatar: true);
       final res = await ref.read(apiClientProvider).patch<Map<String, dynamic>>(
         '/api/users/me',
         data: <String, dynamic>{'avatarUrl': uploaded.url},
@@ -575,6 +636,11 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     }
 
     final postsAsync = ref.watch(userPostsProvider(session.userId));
+    if (_loadedPrivacyUserId != session.userId) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_loadPrivacyIfNeeded(session.userId));
+      });
+    }
 
     return Scaffold(
       appBar: AppBar(
@@ -868,6 +934,17 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                 ),
               ),
             ),
+            SwitchListTile.adaptive(
+              secondary: const Icon(Icons.visibility_outlined, size: 21),
+              title: const Text('Share activity status'),
+              subtitle: const Text('Allow contacts to see when you were active'),
+              value: _shareActivity,
+              activeTrackColor: c.accent,
+              onChanged: _savingPrivacy
+                  ? null
+                  : (value) => unawaited(_toggleShareActivity(value)),
+            ),
+            const VoidDivider(indent: 56),
             ListTile(
               leading: const Icon(Icons.fingerprint_rounded, size: 22),
               title: const Text('Identity fingerprint'),

@@ -15,6 +15,15 @@ import '../../core/permissions/permission_service.dart';
 import '../chats/chat_models.dart';
 import 'add_to_call_sheet.dart';
 
+/// Formats the live adaptive quality badge for 1:1 Voice & Video calls.
+String formatCallQualityBadge(CallState state) {
+  return switch (state.qualityTier) {
+    CallQualityTier.voicePriority => 'WEAK SIGNAL · VOICE PRIORITY',
+    CallQualityTier.hd720 => 'HD · ADAPTIVE',
+    CallQualityTier.hd1080 => state.connectionRoute,
+  };
+}
+
 /// Pure OLED architectural monochrome Ultra-HD 1:1 Voice & Video Call UI.
 ///
 /// Features:
@@ -178,7 +187,7 @@ class _CallScreenState extends ConsumerState<CallScreen>
                     const SizedBox(width: 6),
                     Text(
                       state.phase == CallPhase.connected
-                          ? state.connectionRoute
+                          ? formatCallQualityBadge(state)
                           : 'E2EE · DTLS-SRTP',
                       style: VoidTypography.micro.copyWith(
                         color: const Color(0xFFC7C7C7),
@@ -540,7 +549,7 @@ class _CallScreenState extends ConsumerState<CallScreen>
                                   ),
                                 Text(
                                   state.phase == CallPhase.connected
-                                      ? '${ChatTimeFormat.formatDuration(state.elapsed)} · ${state.connectionRoute}'
+                                      ? '${ChatTimeFormat.formatDuration(state.elapsed)} · ${formatCallQualityBadge(state)}'
                                       : state.phase == CallPhase.outgoingRinging
                                           ? (state.calleeOnline
                                               ? 'RINGING'

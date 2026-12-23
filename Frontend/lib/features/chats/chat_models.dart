@@ -318,6 +318,33 @@ abstract final class ChatTimeFormat {
   }
 }
 
+/// Original understated VoidChat presence formatter (never uses WA/TG "last seen").
+String formatLastActive(
+  int? lastSeenAtMs, {
+  required bool isActive,
+  DateTime? now,
+}) {
+  if (isActive) return 'Active now';
+  if (lastSeenAtMs == null || lastSeenAtMs <= 0) {
+    return 'End-to-end encrypted';
+  }
+  final current = now ?? DateTime.now();
+  final dt = DateTime.fromMillisecondsSinceEpoch(lastSeenAtMs);
+  final diff = current.difference(dt);
+  if (diff.inSeconds < 60) return 'Active moments ago';
+  if (diff.inMinutes < 60) return 'Active ${diff.inMinutes}m ago';
+
+  final hh = dt.hour.toString().padLeft(2, '0');
+  final mm = dt.minute.toString().padLeft(2, '0');
+  final today = DateTime(current.year, current.month, current.day);
+  final targetDay = DateTime(dt.year, dt.month, dt.day);
+  final dayDiff = today.difference(targetDay).inDays;
+
+  if (dayDiff == 0) return 'Active today · $hh:$mm';
+  if (dayDiff == 1) return 'Active yesterday · $hh:$mm';
+  return 'Active ${DateFormat('MMM d').format(dt)}';
+}
+
 /// Infers rich bubble kind when a message row arrives as `'text'` carrying a
 /// structured JSON payload (GIF, location, or file).
 String inferEffectiveMessageKind(String kind, String? plaintext) {

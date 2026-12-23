@@ -12,6 +12,7 @@ import '../../app/theme/void_typography.dart';
 import '../../core/calls/webrtc_call_service.dart';
 import '../../core/network/api_client.dart';
 import '../../core/permissions/permission_service.dart';
+import '../chats/chat_models.dart';
 import '../chats/chat_repository.dart';
 import '../stories_feed/stories_feed_repository.dart';
 
@@ -30,6 +31,8 @@ class UserProfileData {
     required this.followingCount,
     required this.postCount,
     required this.mutualGroupsCount,
+    this.online = false,
+    this.lastSeenAt,
     this.avatarUrl,
   });
 
@@ -46,6 +49,8 @@ class UserProfileData {
   final int followingCount;
   final int postCount;
   final int mutualGroupsCount;
+  final bool online;
+  final int? lastSeenAt;
 
   UserProfileData copyWith({
     bool? isFollowing,
@@ -66,11 +71,16 @@ class UserProfileData {
       followingCount: followingCount,
       postCount: postCount,
       mutualGroupsCount: mutualGroupsCount,
+      online: online,
+      lastSeenAt: lastSeenAt,
     );
   }
 
   factory UserProfileData.fromJson(Map<String, dynamic> json) {
     final user = json['user'] as Map<String, dynamic>;
+    final online =
+        (json['online'] as bool?) ?? (user['online'] as bool?) ?? false;
+    final lastSeenRaw = json['lastSeenAt'] ?? user['lastSeenAt'];
     return UserProfileData(
       id: user['id'] as String,
       username: (user['username'] as String?) ?? '',
@@ -85,6 +95,8 @@ class UserProfileData {
       followingCount: (json['followingCount'] as num?)?.toInt() ?? 0,
       postCount: (json['postCount'] as num?)?.toInt() ?? 0,
       mutualGroupsCount: (json['mutualGroupsCount'] as num?)?.toInt() ?? 0,
+      online: online,
+      lastSeenAt: (lastSeenRaw as num?)?.toInt(),
     );
   }
 }
@@ -463,6 +475,18 @@ class _UserProfileScreenState extends ConsumerState<UserProfileScreen> {
                 '@${p.username}',
                 style: VoidTypography.meta.copyWith(color: c.inkSecondary),
               ),
+              if (!isSelf) ...[
+                const SizedBox(height: 4),
+                Text(
+                  formatLastActive(p.lastSeenAt, isActive: p.online),
+                  style: VoidTypography.micro.copyWith(
+                    color: p.online ? c.online : c.inkMuted,
+                    fontFeatures: const <FontFeature>[
+                      FontFeature.tabularFigures(),
+                    ],
+                  ),
+                ),
+              ],
               if (p.bio.isNotEmpty) ...[
                 const SizedBox(height: VoidSpacing.md),
                 Text(

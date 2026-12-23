@@ -20,6 +20,8 @@ export const users = sqliteTable(
     recoveryHash: text("recovery_hash").notNull(),
     identityPubKey: text("identity_pub_key").notNull(),
     encryptedKeyBackup: text("encrypted_key_backup"),
+    lastSeenAt: integer("last_seen_at"),
+    hideLastSeen: integer("hide_last_seen", { mode: "boolean" }).notNull().default(false),
     createdAt: integer("created_at").notNull(),
   },
   (table) => [

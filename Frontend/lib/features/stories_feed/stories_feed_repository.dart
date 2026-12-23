@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -245,8 +246,13 @@ class StoriesFeedRepository {
   final ApiClient api;
   final MediaCompressor compressor;
 
-  Future<({String id, String url})> uploadPublicImage(String filePath) async {
-    final compressed = await compressor.compressImageFile(filePath);
+  Future<({String id, String url})> uploadPublicImage(
+    String filePath, {
+    bool isAvatar = false,
+  }) async {
+    final compressed = isAvatar
+        ? await compressor.compressAvatarFile(File(filePath))
+        : await compressor.compressImageFile(filePath);
     final ext = compressed.mimeType == 'image/webp' ? 'webp' : 'jpg';
     final res = await api.uploadMediaBytes(
       bytes: compressed.bytes,

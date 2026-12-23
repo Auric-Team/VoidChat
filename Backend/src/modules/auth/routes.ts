@@ -76,6 +76,8 @@ function publicUser(user: typeof users.$inferSelect) {
     avatarUrl: user.avatarUrl,
     email: user.email,
     identityPubKey: user.identityPubKey,
+    lastSeenAt: user.lastSeenAt ?? null,
+    hideLastSeen: Boolean(user.hideLastSeen),
     createdAt: user.createdAt,
   };
 }
