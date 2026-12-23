@@ -1311,6 +1311,53 @@ describe("VoidChat Backend Phase 1", () => {
       headers: { Range: `bytes=${latest2.apkSizeBytes}-` },
     });
     expect(apkBadRange.status).toBe(416);
+
+    // Separate /android, /ios (404 when empty), /ipa alias, and /releases endpoints.
+    const androidAlias = await api("/api/updates/android", { headers: { Range: "bytes=0-3" } });
+    expect(androidAlias.status).toBe(206);
+    expect(androidAlias.headers.get("content-type")).toBe("application/vnd.android.package-archive");
+    await androidAlias.arrayBuffer();
+
+    const iosEmpty = await api("/api/updates/ios");
+    expect(iosEmpty.status).toBe(404);
+    expect(await iosEmpty.json()).toEqual({ error: "No iOS release uploaded yet" });
+
+    const rel1 = (await (await api("/api/updates/releases")).json()) as {
+      android: { available: boolean; fileName?: string; downloadUrl: string };
+      ios: { available: boolean; fileName?: string; downloadUrl: string };
+    };
+    expect(rel1.android.available).toBe(true);
+    expect(rel1.android.fileName).toBe("voidchat-v2.apk");
+    expect(rel1.android.downloadUrl).toBe("/api/updates/android");
+    expect(rel1.ios.available).toBe(false);
+    expect(rel1.ios.downloadUrl).toBe("/api/updates/ios");
+
+    // Drop an .ipa under updateDir/ios/ and verify /ios, /ipa, and /releases.
+    const iosDir = join(testUpdateDir, "ios");
+    mkdirSync(iosDir, { recursive: true });
+    const ipaBytes = new TextEncoder().encode("PK-IOS-IPA-ARCHIVE-TEST");
+    writeFileSync(join(iosDir, "VoidChat-v1.0.6-ios.ipa"), ipaBytes);
+
+    const iosPartial = await api("/api/updates/ios", { headers: { Range: "bytes=0-5" } });
+    expect(iosPartial.status).toBe(206);
+    expect(iosPartial.headers.get("content-type")).toBe("application/octet-stream");
+    expect(iosPartial.headers.get("content-disposition")).toBe(
+      'attachment; filename="VoidChat-v1.0.6-ios.ipa"',
+    );
+    expect(iosPartial.headers.get("content-range")).toBe(`bytes 0-5/${ipaBytes.byteLength}`);
+    expect(new TextDecoder().decode(new Uint8Array(await iosPartial.arrayBuffer()))).toBe("PK-IOS");
+
+    const ipaAlias = await api("/api/updates/ipa", { headers: { Range: "bytes=0-1" } });
+    expect(ipaAlias.status).toBe(206);
+    await ipaAlias.arrayBuffer();
+
+    const rel2 = (await (await api("/api/updates/releases")).json()) as typeof rel1 & {
+      ios: { sizeBytes?: number; sha256?: string };
+    };
+    expect(rel2.ios.available).toBe(true);
+    expect(rel2.ios.fileName).toBe("VoidChat-v1.0.6-ios.ipa");
+    expect(rel2.ios.sizeBytes).toBe(ipaBytes.byteLength);
+    expect(rel2.ios.sha256?.length).toBe(64);
   });
 
   test("user profile by id returns counts and mutualGroupsCount", async () => {

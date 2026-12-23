@@ -2,6 +2,9 @@
 Backend/data/
 Backend/update/*.apk
 Backend/update/*.zip
+Backend/update/*.ipa
+Backend/update/android/*.apk
+Backend/update/ios/*.ipa
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

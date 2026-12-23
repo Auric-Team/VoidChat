@@ -1,0 +1,113 @@
+name: Build VoidChat iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_name:
+        description: "iOS CFBundleShortVersionString (e.g. 1.0.6)"
+        required: false
+        default: "1.0.6"
+        type: string
+      build_number:
+        description: "iOS CFBundleVersion (e.g. 7)"
+        required: false
+        default: "7"
+        type: string
+      api_url:
+        description: "Backend API base URL"
+        required: false
+        default: "http://82.41.67.10:1111"
+        type: string
+  push:
+    tags:
+      - "ios-v*"
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve build metadata
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/ios-v* ]]; then
+            VER="${GITHUB_REF#refs/tags/ios-v}"
+            echo "build_name=${VER}" >> "$GITHUB_OUTPUT"
+            echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "api_url=http://82.41.67.10:1111" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_name=${{ github.event.inputs.build_name || '1.0.6' }}" >> "$GITHUB_OUTPUT"
+            echo "build_number=${{ github.event.inputs.build_number || '7' }}" >> "$GITHUB_OUTPUT"
+            echo "api_url=${{ github.event.inputs.api_url || 'http://82.41.67.10:1111' }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: "3.41.x"
+          cache: true
+
+      - name: Install Flutter dependencies
+        working-directory: Frontend
+        run: flutter pub get
+
+      - name: Build unsigned iOS release bundle
+        working-directory: Frontend
+        run: |
+          flutter build ios --release --no-codesign \
+            --build-name="${{ steps.meta.outputs.build_name }}" \
+            --build-number="${{ steps.meta.outputs.build_number }}" \
+            --dart-define="API_URL=${{ steps.meta.outputs.api_url }}"
+
+      - name: Package IPA (Payload/Runner.app)
+        id: package
+        working-directory: Frontend
+        shell: bash
+        run: |
+          IPA_NAME="VoidChat-v${{ steps.meta.outputs.build_name }}-ios.ipa"
+          rm -rf build/ipa_staging "${IPA_NAME}"
+          mkdir -p build/ipa_staging/Payload
+          cp -R build/ios/iphoneos/Runner.app build/ipa_staging/Payload/Runner.app
+          (cd build/ipa_staging && zip -r -9 "../${IPA_NAME}" Payload)
+          mv "build/${IPA_NAME}" "${IPA_NAME}"
+          ls -lh "${IPA_NAME}"
+          echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
+          echo "ipa_path=Frontend/${IPA_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload IPA workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.ipa_name }}
+          path: ${{ steps.package.outputs.ipa_path }}
+          retention-days: 30
+
+      - name: Deploy IPA to VPS (if VPS_SSH_KEY configured)
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_HOST: ${{ secrets.VPS_HOST || '82.41.67.10' }}
+          VPS_USER: ${{ secrets.VPS_USER || 'root' }}
+          IPA_PATH: ${{ steps.package.outputs.ipa_path }}
+          IPA_NAME: ${{ steps.package.outputs.ipa_name }}
+        shell: bash
+        run: |
+          if [ -z "${VPS_SSH_KEY}" ]; then
+            echo "VPS_SSH_KEY secret not configured; skipping VPS upload."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "${VPS_SSH_KEY}" > ~/.ssh/id_voidchat
+          chmod 600 ~/.ssh/id_voidchat
+          ssh -i ~/.ssh/id_voidchat -o StrictHostKeyChecking=accept-new "${VPS_USER}@${VPS_HOST}" \
+            "mkdir -p /opt/voidchat-backend/update/ios"
+          scp -i ~/.ssh/id_voidchat -o StrictHostKeyChecking=accept-new \
+            "${IPA_PATH}" "${VPS_USER}@${VPS_HOST}:/opt/voidchat-backend/update/ios/${IPA_NAME}.uploading"
+          ssh -i ~/.ssh/id_voidchat -o StrictHostKeyChecking=accept-new "${VPS_USER}@${VPS_HOST}" \
+            "mv '/opt/voidchat-backend/update/ios/${IPA_NAME}.uploading' '/opt/voidchat-backend/update/ios/${IPA_NAME}'"
+          rm -f ~/.ssh/id_voidchat
+          echo "Deployed http://${VPS_HOST}:1111/api/updates/ios (${IPA_NAME})"

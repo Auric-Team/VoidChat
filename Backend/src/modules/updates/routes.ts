@@ -21,6 +21,14 @@ export interface UpdateMetadata {
   downloadUrl: string;
 }
 
+export interface IosReleaseMetadata {
+  fileName: string;
+  ipaPath: string;
+  uploadedAtMs: number;
+  sizeBytes: number;
+  sha256: string;
+}
+
 export interface UpdatesRouteOptions {
   updateDir?: string;
   cacheDir?: string;
@@ -31,6 +39,47 @@ interface CacheFingerprint {
   apkSizeBytes: number;
   uploadedAtMs: number;
   metadata: UpdateMetadata;
+}
+
+interface IosCacheFingerprint {
+  ipaPath: string;
+  sizeBytes: number;
+  uploadedAtMs: number;
+  metadata: IosReleaseMetadata;
+}
+
+async function findNewestReleaseFile(
+  dirs: string[],
+  extension: string,
+): Promise<{ fileName: string; filePath: string; mtimeMs: number; size: number } | null> {
+  const candidates: Array<{ fileName: string; filePath: string; mtimeMs: number; size: number }> = [];
+  const lowerExt = extension.toLowerCase();
+
+  for (const dir of dirs) {
+    const entries = await readdir(dir).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return [] as string[];
+      throw err;
+    });
+    for (const name of entries) {
+      if (!name.toLowerCase().endsWith(lowerExt)) continue;
+      const fullPath = join(dir, name);
+      const info = await stat(fullPath).catch(() => null);
+      if (!info || !info.isFile()) continue;
+      candidates.push({
+        fileName: name,
+        filePath: fullPath,
+        mtimeMs: Math.floor(info.mtimeMs),
+        size: info.size,
+      });
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+    return b.fileName.localeCompare(a.fileName);
+  });
+  return candidates[0] ?? null;
 }
 
 async function sha256File(filePath: string): Promise<string> {
@@ -100,6 +149,7 @@ export function createUpdatesRoutes(options: UpdatesRouteOptions = {}) {
   );
 
   let cached: CacheFingerprint | null = null;
+  let cachedIos: IosCacheFingerprint | null = null;
   let buildInFlight: Promise<UpdateMetadata | null> | null = null;
 
   async function cleanupStaleZips(keepFileName: string): Promise<void> {
@@ -110,40 +160,50 @@ export function createUpdatesRoutes(options: UpdatesRouteOptions = {}) {
     }
   }
 
-  async function resolveLatest(): Promise<UpdateMetadata | null> {
-    const entries = await readdir(updateDir).catch((err: NodeJS.ErrnoException) => {
-      if (err.code === "ENOENT") return [] as string[];
-      throw err;
-    });
-
-    const apkCandidates: Array<{ fileName: string; apkPath: string; mtimeMs: number; size: number }> = [];
-    for (const name of entries) {
-      if (!name.toLowerCase().endsWith(".apk")) continue;
-      const fullPath = join(updateDir, name);
-      const info = await stat(fullPath).catch(() => null);
-      if (!info || !info.isFile()) continue;
-      apkCandidates.push({
-        fileName: name,
-        apkPath: fullPath,
-        mtimeMs: Math.floor(info.mtimeMs),
-        size: info.size,
-      });
+  async function resolveLatestIos(): Promise<IosReleaseMetadata | null> {
+    const newest = await findNewestReleaseFile([join(updateDir, "ios"), updateDir], ".ipa");
+    if (!newest) {
+      cachedIos = null;
+      return null;
     }
 
-    if (apkCandidates.length === 0) {
+    if (
+      cachedIos &&
+      cachedIos.ipaPath === newest.filePath &&
+      cachedIos.sizeBytes === newest.size &&
+      cachedIos.uploadedAtMs === newest.mtimeMs
+    ) {
+      return cachedIos.metadata;
+    }
+
+    const sha256 = await sha256File(newest.filePath);
+    const metadata: IosReleaseMetadata = {
+      fileName: newest.fileName,
+      ipaPath: newest.filePath,
+      uploadedAtMs: newest.mtimeMs,
+      sizeBytes: newest.size,
+      sha256,
+    };
+    cachedIos = {
+      ipaPath: newest.filePath,
+      sizeBytes: newest.size,
+      uploadedAtMs: newest.mtimeMs,
+      metadata,
+    };
+    return metadata;
+  }
+
+  async function resolveLatest(): Promise<UpdateMetadata | null> {
+    const newest = await findNewestReleaseFile([join(updateDir, "android"), updateDir], ".apk");
+    if (!newest) {
       cached = null;
       return null;
     }
 
-    apkCandidates.sort((a, b) => {
-      if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
-      return b.fileName.localeCompare(a.fileName);
-    });
-
-    const newest = apkCandidates[0]!;
+    const apkPath = newest.filePath;
     if (
       cached &&
-      cached.apkPath === newest.apkPath &&
+      cached.apkPath === apkPath &&
       cached.apkSizeBytes === newest.size &&
       cached.uploadedAtMs === newest.mtimeMs &&
       (await Bun.file(cached.metadata.zipPath).exists())
@@ -158,7 +218,7 @@ export function createUpdatesRoutes(options: UpdatesRouteOptions = {}) {
     buildInFlight = (async () => {
       try {
         await mkdir(cacheDir, { recursive: true });
-        const apkSha256 = await sha256File(newest.apkPath);
+        const apkSha256 = await sha256File(apkPath);
         const versionId = `${newest.mtimeMs}-${apkSha256.slice(0, 12)}`;
         const zipFileName = `${versionId}.zip`;
         const zipPath = join(cacheDir, zipFileName);
@@ -172,7 +232,7 @@ export function createUpdatesRoutes(options: UpdatesRouteOptions = {}) {
           zipSha256 = await sha256File(zipPath);
         } else {
           const built = await buildApkZipFile(
-            newest.apkPath,
+            apkPath,
             newest.fileName,
             zipPath,
             newest.mtimeMs,
@@ -186,7 +246,7 @@ export function createUpdatesRoutes(options: UpdatesRouteOptions = {}) {
         const metadata: UpdateMetadata = {
           versionId,
           fileName: newest.fileName,
-          apkPath: newest.apkPath,
+          apkPath,
           uploadedAtMs: newest.mtimeMs,
           apkSizeBytes: newest.size,
           apkSha256,
@@ -197,7 +257,7 @@ export function createUpdatesRoutes(options: UpdatesRouteOptions = {}) {
         };
 
         cached = {
-          apkPath: newest.apkPath,
+          apkPath,
           apkSizeBytes: newest.size,
           uploadedAtMs: newest.mtimeMs,
           metadata,
@@ -298,7 +358,7 @@ export function createUpdatesRoutes(options: UpdatesRouteOptions = {}) {
     });
   });
 
-  router.get("/apk", async (c) => {
+  async function handleAndroidApk(c: Context): Promise<Response> {
     const latest = await resolveLatest();
     if (!latest) {
       return c.json({ error: "No APK available" }, 404);
@@ -313,7 +373,61 @@ export function createUpdatesRoutes(options: UpdatesRouteOptions = {}) {
       cacheControl: "no-cache",
       missingMessage: "APK file missing",
     });
+  }
+
+  async function handleIosIpa(c: Context): Promise<Response> {
+    const latest = await resolveLatestIos();
+    if (!latest) {
+      return c.json({ error: "No iOS release uploaded yet" }, 404);
+    }
+
+    return serveFileWithRange(c, {
+      filePath: latest.ipaPath,
+      totalSize: latest.sizeBytes,
+      sha256: latest.sha256,
+      contentType: "application/octet-stream",
+      dispositionFileName: latest.fileName,
+      cacheControl: "no-cache",
+      missingMessage: "IPA file missing",
+    });
+  }
+
+  router.get("/releases", async (c) => {
+    const [android, ios] = await Promise.all([resolveLatest(), resolveLatestIos()]);
+    return c.json({
+      android: android
+        ? {
+            available: true,
+            fileName: android.fileName,
+            sizeBytes: android.apkSizeBytes,
+            sha256: android.apkSha256,
+            uploadedAtMs: android.uploadedAtMs,
+            downloadUrl: "/api/updates/android",
+          }
+        : {
+            available: false,
+            downloadUrl: "/api/updates/android",
+          },
+      ios: ios
+        ? {
+            available: true,
+            fileName: ios.fileName,
+            sizeBytes: ios.sizeBytes,
+            sha256: ios.sha256,
+            uploadedAtMs: ios.uploadedAtMs,
+            downloadUrl: "/api/updates/ios",
+          }
+        : {
+            available: false,
+            downloadUrl: "/api/updates/ios",
+          },
+    });
   });
+
+  router.get("/apk", handleAndroidApk);
+  router.get("/android", handleAndroidApk);
+  router.get("/ios", handleIosIpa);
+  router.get("/ipa", handleIosIpa);
 
   router.get("/download/:versionId", async (c) => {
     const versionId = c.req.param("versionId").trim();
