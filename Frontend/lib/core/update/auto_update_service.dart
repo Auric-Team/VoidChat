@@ -163,6 +163,19 @@ class AutoUpdateService {
     }
   }
 
+  /// Returns the currently installed Android `versionCode`, or `null` on other
+  /// platforms / test environments.
+  static Future<int?> getInstalledVersionCode() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final result =
+          await _channel.invokeMethod<num>('getInstalledVersionCode');
+      return result?.toInt();
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Invoked at app launch: installs any verified staged APK first, then
   /// silently checks and downloads a newer build in the background.
   Future<void> onAppStart() async {

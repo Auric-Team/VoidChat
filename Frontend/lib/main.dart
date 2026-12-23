@@ -11,6 +11,8 @@ import 'core/calls/group_call_service.dart';
 import 'core/calls/webrtc_call_service.dart';
 import 'core/network/api_config.dart';
 import 'core/permissions/permission_service.dart';
+import 'features/auth/auth_notifier.dart';
+import 'features/auth/permissions_onboarding_sheet.dart';
 import 'features/calls/call_screen.dart';
 import 'features/calls/group_call_screen.dart';
 import 'features/chats/chat_repository.dart';
@@ -33,7 +35,8 @@ class VoidChatApp extends ConsumerStatefulWidget {
 
 class _VoidChatAppState extends ConsumerState<VoidChatApp>
     with WidgetsBindingObserver {
-  bool _notificationsRequested = false;
+  bool _serviceConfigured = false;
+  bool _onboardingAttempted = false;
   StreamSubscription<PendingNativeCall>? _pendingCallSub;
 
   @override
@@ -166,16 +169,42 @@ class _VoidChatAppState extends ConsumerState<VoidChatApp>
     }
   }
 
+  void _schedulePermissionsOnboarding() {
+    if (_onboardingAttempted) return;
+    final pendingKey = ref.read(pendingRecoveryKeyProvider);
+    if (pendingKey != null && pendingKey.isNotEmpty) return;
+    if (!ref.read(authStateProvider).isAuthenticated) return;
+
+    _onboardingAttempted = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final navContext =
+          ref.read(routerProvider).routerDelegate.navigatorKey.currentContext;
+      if (navContext != null && navContext.mounted) {
+        await maybeShowPermissionsOnboarding(
+          navContext,
+          keyVault: ref.read(keyVaultProvider),
+        );
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     // Keep WS sync controller active whenever authenticated.
     ref.watch(chatSyncControllerProvider);
 
+    ref.listen<String?>(pendingRecoveryKeyProvider, (prev, next) {
+      if ((prev?.isNotEmpty ?? false) && (next == null || next.isEmpty)) {
+        _schedulePermissionsOnboarding();
+      }
+    });
+
     ref.listen<AuthSessionState>(authStateProvider, (prev, next) {
       if (next.isAuthenticated &&
           !(prev?.isAuthenticated ?? false) &&
-          !_notificationsRequested) {
-        _notificationsRequested = true;
+          !_serviceConfigured) {
+        _serviceConfigured = true;
         WidgetsBinding.instance.addPostFrameCallback((_) async {
           if (!mounted) return;
           final tokenStore = ref.read(tokenStoreProvider);
@@ -191,14 +220,11 @@ class _VoidChatAppState extends ConsumerState<VoidChatApp>
                   refreshToken: refresh,
                 );
           }
-          final navContext =
-              ref.read(routerProvider).routerDelegate.navigatorKey.currentContext;
-          if (navContext != null && navContext.mounted) {
-            await VoidPermissionService.ensureNotifications(navContext);
-          }
+          if (mounted) _schedulePermissionsOnboarding();
         });
       } else if (!next.isAuthenticated) {
-        _notificationsRequested = false;
+        _serviceConfigured = false;
+        _onboardingAttempted = false;
       }
     });
 

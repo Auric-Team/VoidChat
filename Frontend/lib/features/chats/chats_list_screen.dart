@@ -65,12 +65,44 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
           ],
         ),
         actions: [
-          VoidIconButton(
-            icon: Icons.edit_square,
-            tooltip: 'New chat',
-            onPressed: () => context.push('/new-chat'),
+          Padding(
+            padding: const EdgeInsets.only(right: VoidSpacing.md),
+            child: Material(
+              color: c.surface2,
+              shape: StadiumBorder(
+                side: BorderSide(color: c.borderStrong, width: 1),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => context.push('/new-chat'),
+                child: SizedBox(
+                  height: 34,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.add_comment_outlined,
+                          size: 16,
+                          color: c.inkPrimary,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'New',
+                          style: VoidTypography.micro.copyWith(
+                            color: c.inkPrimary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
-          const SizedBox(width: VoidSpacing.sm),
         ],
       ),
       body: Column(

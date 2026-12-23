@@ -110,6 +110,23 @@ export const callIceFrameSchema = z.object({
   sdpMLineIndex: z.number().int().min(0).max(100).nullable().optional(),
 });
 
+export const callVideoUpgradeRequestFrameSchema = z.object({
+  type: z.literal("call.video_upgrade_request"),
+  callId: z.string().min(1).max(128),
+});
+
+export const callVideoUpgradeResponseFrameSchema = z.object({
+  type: z.literal("call.video_upgrade_response"),
+  callId: z.string().min(1).max(128),
+  accepted: z.boolean(),
+});
+
+export const callAddParticipantFrameSchema = z.object({
+  type: z.literal("call.add_participant"),
+  callId: z.string().min(1).max(128),
+  targetUserId: z.string().min(1).max(128),
+});
+
 export const groupCallStartFrameSchema = z.object({
   type: z.literal("group_call.start"),
   conversationId: z.string().min(1).max(128),
@@ -165,6 +182,9 @@ export const clientFrameSchema = z.discriminatedUnion("type", [
   callOfferFrameSchema,
   callAnswerFrameSchema,
   callIceFrameSchema,
+  callVideoUpgradeRequestFrameSchema,
+  callVideoUpgradeResponseFrameSchema,
+  callAddParticipantFrameSchema,
   groupCallStartFrameSchema,
   groupCallJoinFrameSchema,
   groupCallLeaveFrameSchema,
@@ -338,11 +358,32 @@ export const callIceServerFrameSchema = z.object({
   sdpMLineIndex: z.number().int().nullable(),
 });
 
+export const callVideoUpgradeRequestServerFrameSchema = z.object({
+  type: z.literal("call.video_upgrade_request"),
+  callId: z.string(),
+  fromUserId: z.string(),
+});
+
+export const callVideoUpgradeResponseServerFrameSchema = z.object({
+  type: z.literal("call.video_upgrade_response"),
+  callId: z.string(),
+  fromUserId: z.string(),
+  accepted: z.boolean(),
+});
+
 export const groupCallParticipantSchema = z.object({
   userId: z.string(),
   username: z.string(),
   displayName: z.string(),
   avatarUrl: z.string().nullable(),
+});
+
+export const callPromotedToConferenceServerFrameSchema = z.object({
+  type: z.literal("call.promoted_to_conference"),
+  callId: z.string(),
+  conversationId: z.string(),
+  mediaType: callMediaTypeSchema,
+  participants: z.array(groupCallParticipantSchema),
 });
 
 export const groupCallRingServerFrameSchema = z.object({
@@ -417,6 +458,9 @@ export const serverFrameSchema = z.discriminatedUnion("type", [
   callOfferServerFrameSchema,
   callAnswerServerFrameSchema,
   callIceServerFrameSchema,
+  callVideoUpgradeRequestServerFrameSchema,
+  callVideoUpgradeResponseServerFrameSchema,
+  callPromotedToConferenceServerFrameSchema,
   groupCallRingServerFrameSchema,
   groupCallParticipantsServerFrameSchema,
   groupCallOfferServerFrameSchema,

@@ -88,6 +88,10 @@
             android:exported="false" />
 
         <receiver
+            android:name=".UpdateInstallReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".VoidBootReceiver"
             android:exported="true">
             <intent-filter>

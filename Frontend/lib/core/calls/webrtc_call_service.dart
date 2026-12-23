@@ -84,6 +84,8 @@ class CallState {
     this.endReason,
     this.hasLocalVideo = false,
     this.hasRemoteVideo = false,
+    this.videoUpgradePendingOutgoing = false,
+    this.videoUpgradeIncomingRequest = false,
   });
 
   final CallPhase phase;
@@ -102,6 +104,8 @@ class CallState {
   final String? endReason;
   final bool hasLocalVideo;
   final bool hasRemoteVideo;
+  final bool videoUpgradePendingOutgoing;
+  final bool videoUpgradeIncomingRequest;
 
   bool get isActive => phase != CallPhase.idle && phase != CallPhase.ended;
   bool get isVideo => mediaType == CallMediaType.video;
@@ -123,6 +127,8 @@ class CallState {
     String? endReason,
     bool? hasLocalVideo,
     bool? hasRemoteVideo,
+    bool? videoUpgradePendingOutgoing,
+    bool? videoUpgradeIncomingRequest,
     bool clearEndReason = false,
     bool clearConversationId = false,
   }) {
@@ -144,6 +150,10 @@ class CallState {
       endReason: clearEndReason ? null : (endReason ?? this.endReason),
       hasLocalVideo: hasLocalVideo ?? this.hasLocalVideo,
       hasRemoteVideo: hasRemoteVideo ?? this.hasRemoteVideo,
+      videoUpgradePendingOutgoing:
+          videoUpgradePendingOutgoing ?? this.videoUpgradePendingOutgoing,
+      videoUpgradeIncomingRequest:
+          videoUpgradeIncomingRequest ?? this.videoUpgradeIncomingRequest,
     );
   }
 }
@@ -170,6 +180,7 @@ abstract interface class WebRtcCallDriver {
   Future<void> setSpeakerOn(bool speakerOn);
   Future<void> setCameraOff(bool cameraOff);
   Future<bool> switchCamera();
+  Future<void> upgradeToVideo();
   Future<String?> detectConnectionRoute();
   Future<void> dispose();
 }
@@ -181,6 +192,7 @@ typedef IceServersFetcher = Future<List<Map<String, dynamic>>> Function();
 class DefaultWebRtcCallDriver implements WebRtcCallDriver {
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
+  final List<MediaStream> _extraLocalStreams = <MediaStream>[];
   bool _ownsLocalStream = true;
   RTCVideoRenderer? _localRenderer;
   RTCVideoRenderer? _remoteRenderer;
@@ -460,6 +472,74 @@ class DefaultWebRtcCallDriver implements WebRtcCallDriver {
   }
 
   @override
+  Future<void> upgradeToVideo() async {
+    final pc = _pc;
+    final stream = _localStream;
+    if (pc == null || stream == null) return;
+    if (stream.getVideoTracks().isNotEmpty) {
+      for (final track in stream.getVideoTracks()) {
+        track.enabled = true;
+      }
+      _localRenderer?.srcObject = null;
+      _localRenderer?.srcObject = stream;
+      await Helper.setSpeakerphoneOn(true);
+      return;
+    }
+
+    MediaStream videoStream;
+    try {
+      videoStream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
+        'audio': false,
+        'video': const <String, dynamic>{
+          'facingMode': 'user',
+          'width': <String, dynamic>{'ideal': 1920, 'min': 640},
+          'height': <String, dynamic>{'ideal': 1080, 'min': 480},
+          'frameRate': <String, dynamic>{'ideal': 30, 'min': 15},
+        },
+      });
+    } catch (_) {
+      videoStream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
+        'audio': false,
+        'video': const <String, dynamic>{
+          'facingMode': 'user',
+          'width': <String, dynamic>{'ideal': 1280, 'min': 640},
+          'height': <String, dynamic>{'ideal': 720, 'min': 480},
+          'frameRate': <String, dynamic>{'ideal': 30},
+        },
+      });
+    }
+
+    _extraLocalStreams.add(videoStream);
+    final videoTracks = videoStream.getVideoTracks();
+    final transceivers = await pc.getTransceivers();
+    RTCRtpTransceiver? existingVideoTransceiver;
+    for (final t in transceivers) {
+      if (t.sender.track?.kind == 'video' || t.receiver.track?.kind == 'video') {
+        existingVideoTransceiver = t;
+        break;
+      }
+    }
+
+    for (final track in videoTracks) {
+      await stream.addTrack(track);
+      if (existingVideoTransceiver != null) {
+        await existingVideoTransceiver.sender.replaceTrack(track);
+        await existingVideoTransceiver.setDirection(TransceiverDirection.SendRecv);
+        existingVideoTransceiver = null;
+      } else {
+        await pc.addTrack(track, stream);
+      }
+    }
+
+    // Force-rebind with the fresh MediaStream instance so Android SurfaceTexture
+    // immediately renders the newly acquired video track.
+    _localRenderer?.srcObject = null;
+    _localRenderer?.srcObject = videoStream;
+    _isFrontCamera = true;
+    await Helper.setSpeakerphoneOn(true);
+  }
+
+  @override
   Future<String?> detectConnectionRoute() async {
     final pc = _pc;
     if (pc == null) return null;
@@ -490,6 +570,19 @@ class DefaultWebRtcCallDriver implements WebRtcCallDriver {
 
   @override
   Future<void> dispose() async {
+    final extras = List<MediaStream>.from(_extraLocalStreams);
+    _extraLocalStreams.clear();
+    for (final extra in extras) {
+      for (final track in extra.getTracks()) {
+        try {
+          await track.stop();
+        } catch (_) {}
+      }
+      try {
+        await extra.dispose();
+      } catch (_) {}
+    }
+
     final stream = _localStream;
     final ownsStream = _ownsLocalStream;
     _localStream = null;
@@ -573,6 +666,7 @@ class CallController extends Notifier<CallState> {
   Timer? _ringTimeoutTimer;
 
   WebRtcCallDriver? _driver;
+  Future<void>? _pendingUpgradeFuture;
   bool _remoteDescriptionSet = false;
   final List<CallIceCandidateData> _bufferedRemoteIce = <CallIceCandidateData>[];
   String? _activeCallId;
@@ -768,6 +862,40 @@ class CallController extends Notifier<CallState> {
     }
   }
 
+  void requestVideoUpgrade() {
+    final callId = _activeCallId;
+    if (callId == null ||
+        state.phase != CallPhase.connected ||
+        state.isVideo ||
+        state.videoUpgradePendingOutgoing) {
+      return;
+    }
+    state = state.copyWith(videoUpgradePendingOutgoing: true);
+    ref.read(wsClientProvider).sendCallVideoUpgradeRequest(callId);
+  }
+
+  Future<void> respondVideoUpgrade(bool accepted) async {
+    final callId = _activeCallId;
+    if (callId == null) return;
+    state = state.copyWith(videoUpgradeIncomingRequest: false);
+    ref.read(wsClientProvider).sendCallVideoUpgradeResponse(
+          callId,
+          accepted: accepted,
+        );
+    if (accepted) {
+      await _upgradeLocalCallToVideo(sendOffer: false);
+    }
+  }
+
+  void addParticipantToCall(String targetUserId) {
+    final callId = _activeCallId;
+    if (callId == null || !state.isActive) return;
+    ref.read(wsClientProvider).sendCallAddParticipant(
+          callId: callId,
+          targetUserId: targetUserId,
+        );
+  }
+
   void _onWsEvent(WsServerEvent event) {
     switch (event) {
       case WsCallIncomingEvent():
@@ -801,9 +929,117 @@ class CallController extends Notifier<CallState> {
         if (event.callId == _activeCallId) {
           unawaited(_handleRemoteIce(event));
         }
+      case WsCallVideoUpgradeRequestEvent():
+        if (event.callId == _activeCallId &&
+            state.phase == CallPhase.connected &&
+            !state.isVideo) {
+          state = state.copyWith(videoUpgradeIncomingRequest: true);
+        }
+      case WsCallVideoUpgradeResponseEvent():
+        if (event.callId == _activeCallId) {
+          state = state.copyWith(videoUpgradePendingOutgoing: false);
+          if (event.accepted) {
+            unawaited(_upgradeLocalCallToVideo(sendOffer: true));
+          }
+        }
+      case WsCallPromotedToConferenceEvent():
+        if (event.callId == _activeCallId) {
+          unawaited(_adoptConferencePromotion(event));
+        }
       default:
         break;
     }
+  }
+
+  Future<void> _upgradeLocalCallToVideo({required bool sendOffer}) {
+    final callId = _activeCallId;
+    final driver = _driver;
+    if (callId == null || driver == null) return Future<void>.value();
+
+    final future = () async {
+      try {
+        await driver.upgradeToVideo();
+        if (!ref.mounted || _activeCallId != callId) return;
+        state = state.copyWith(
+          mediaType: CallMediaType.video,
+          hasLocalVideo: true,
+          isCameraOff: false,
+          isFrontCamera: true,
+          isSpeakerOn: true,
+          videoUpgradePendingOutgoing: false,
+          videoUpgradeIncomingRequest: false,
+        );
+        unawaited(
+          ref.read(callNativeBridgeProvider).enterActiveCallMode(
+                peerName: state.peer?.displayName ?? 'VoidChat call',
+                mediaType: 'video',
+              ),
+        );
+        if (sendOffer) {
+          final offer = await driver.createOffer();
+          if (!ref.mounted || _activeCallId != callId) return;
+          ref.read(wsClientProvider).sendCallOffer(
+                callId: callId,
+                sdp: offer.sdp,
+                sdpType: offer.type,
+              );
+        }
+      } catch (_) {
+        if (ref.mounted) {
+          state = state.copyWith(
+            videoUpgradePendingOutgoing: false,
+            videoUpgradeIncomingRequest: false,
+          );
+        }
+      }
+    }();
+    _pendingUpgradeFuture = future.whenComplete(() {
+      if (_pendingUpgradeFuture == future) {
+        _pendingUpgradeFuture = null;
+      }
+    });
+    return future;
+  }
+
+  Future<void> _adoptConferencePromotion(
+    WsCallPromotedToConferenceEvent event,
+  ) async {
+    final priorMedia = state.mediaType;
+    final targetMedia = event.mediaType == 'video'
+        ? CallMediaType.video
+        : priorMedia;
+    final priorElapsed = state.elapsed;
+    final priorMuted = state.isMuted;
+    final priorCameraOff = state.isCameraOff;
+
+    _ringTimeoutTimer?.cancel();
+    _elapsedTimer?.cancel();
+    _elapsedTimer = null;
+    _endedTimer?.cancel();
+    _pendingAutoAccept = false;
+    _remoteDescriptionSet = false;
+    _bufferedRemoteIce.clear();
+    _activeCallId = null;
+
+    final driver = _driver;
+    _driver = null;
+    await driver?.dispose();
+
+    unawaited(ref.read(callNativeBridgeProvider).stopRingback());
+
+    if (!ref.mounted) return;
+    state = const CallState();
+
+    await ref.read(groupCallControllerProvider.notifier).adoptPromotedConference(
+          callId: event.callId,
+          conversationId: event.conversationId,
+          groupTitle: 'Conference Call',
+          mediaType: targetMedia,
+          participants: event.participants,
+          initialElapsed: priorElapsed,
+          initialMuted: priorMuted,
+          initialCameraOff: priorCameraOff,
+        );
   }
 
   void _handleIncomingInvite(WsCallIncomingEvent event) {
@@ -874,6 +1110,10 @@ class CallController extends Notifier<CallState> {
   }
 
   Future<void> _handleRemoteOffer(WsCallOfferEvent event) async {
+    final pendingUpgrade = _pendingUpgradeFuture;
+    if (pendingUpgrade != null) {
+      await pendingUpgrade;
+    }
     if (_driver == null) {
       await _prepareDriver(callId: event.callId, mediaType: state.mediaType);
     }

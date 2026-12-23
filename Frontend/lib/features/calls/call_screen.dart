@@ -13,6 +13,7 @@ import '../../app/theme/void_typography.dart';
 import '../../core/calls/webrtc_call_service.dart';
 import '../../core/permissions/permission_service.dart';
 import '../chats/chat_models.dart';
+import 'add_to_call_sheet.dart';
 
 /// Pure OLED architectural monochrome Ultra-HD 1:1 Voice & Video Call UI.
 ///
@@ -74,6 +75,37 @@ class _CallScreenState extends ConsumerState<CallScreen>
     await ref.read(callControllerProvider.notifier).acceptCall();
   }
 
+  Future<void> _requestVideoUpgrade() async {
+    final ok = await VoidPermissionService.ensureCamera(context);
+    if (!ok || !mounted) return;
+    ref.read(callControllerProvider.notifier).requestVideoUpgrade();
+  }
+
+  Future<void> _acceptVideoUpgrade() async {
+    final ok = await VoidPermissionService.ensureCamera(context);
+    if (!ok || !mounted) return;
+    await ref.read(callControllerProvider.notifier).respondVideoUpgrade(true);
+  }
+
+  void _openAddParticipant(CallPeer peer) {
+    final selfId = ref.read(authStateProvider).session?.userId;
+    final exclude = <String>{
+      ?selfId,
+      peer.id,
+    };
+    unawaited(
+      showAddToCallSheet(
+        context,
+        excludeUserIds: exclude,
+        onInvite: (userId, _) {
+          ref
+              .read(callControllerProvider.notifier)
+              .addParticipantToCall(userId);
+        },
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(callControllerProvider);
@@ -105,21 +137,26 @@ class _CallScreenState extends ConsumerState<CallScreen>
       CallPhase.outgoingRinging =>
         state.calleeOnline ? 'RINGING' : 'CALLING',
       CallPhase.connecting => 'CONNECTING',
-      CallPhase.connected => ChatTimeFormat.formatDuration(state.elapsed),
+      CallPhase.connected => state.videoUpgradePendingOutgoing
+          ? 'REQUESTING VIDEO...'
+          : ChatTimeFormat.formatDuration(state.elapsed),
       CallPhase.ended => (state.endReason ?? 'ENDED').toUpperCase(),
       CallPhase.idle => '',
     };
 
-    return Material(
-      color: Colors.black,
-      child: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: VoidSpacing.xl,
-            vertical: VoidSpacing.xxl,
-          ),
-          child: Column(
-            children: [
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: SafeArea(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: VoidSpacing.lg,
+                vertical: VoidSpacing.xxl,
+              ),
+              child: Column(
+                children: [
               Container(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 12,
@@ -237,17 +274,19 @@ class _CallScreenState extends ConsumerState<CallScreen>
               else if (state.phase != CallPhase.ended)
                 Container(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: VoidSpacing.lg,
-                    vertical: VoidSpacing.md,
+                    horizontal: VoidSpacing.md,
+                    vertical: VoidSpacing.sm + 4,
                   ),
                   decoration: BoxDecoration(
                     color: const Color(0xFF0E0E0E),
                     borderRadius: BorderRadius.circular(32),
                     border: Border.all(color: const Color(0xFF222222)),
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
                       _CallRoundButton(
                         icon: state.isSpeakerOn
                             ? Icons.volume_up_rounded
@@ -259,14 +298,14 @@ class _CallScreenState extends ConsumerState<CallScreen>
                         iconColor: state.isSpeakerOn
                             ? const Color(0xFF0A0A0A)
                             : Colors.white,
-                        size: 54,
+                        size: 46,
                         onTap: () => unawaited(
                           ref
                               .read(callControllerProvider.notifier)
                               .toggleSpeaker(),
                         ),
                       ),
-                      const SizedBox(width: VoidSpacing.xl),
+                      const SizedBox(width: 10),
                       _CallRoundButton(
                         icon: state.isMuted
                             ? Icons.mic_off_rounded
@@ -278,29 +317,73 @@ class _CallScreenState extends ConsumerState<CallScreen>
                         iconColor: state.isMuted
                             ? const Color(0xFF0A0A0A)
                             : Colors.white,
-                        size: 54,
+                        size: 46,
                         onTap: () => unawaited(
                           ref
                               .read(callControllerProvider.notifier)
                               .toggleMute(),
                         ),
                       ),
-                      const SizedBox(width: VoidSpacing.xl),
+                      if (state.phase == CallPhase.connected && !state.isVideo) ...[
+                        const SizedBox(width: 10),
+                        _CallRoundButton(
+                          icon: Icons.videocam_outlined,
+                          label: 'Video',
+                          backgroundColor: state.videoUpgradePendingOutgoing
+                              ? const Color(0xFFF5F5F5)
+                              : const Color(0xFF1B1B1B),
+                          iconColor: state.videoUpgradePendingOutgoing
+                              ? const Color(0xFF0A0A0A)
+                              : Colors.white,
+                          size: 46,
+                          onTap: state.videoUpgradePendingOutgoing
+                              ? () {}
+                              : () => unawaited(_requestVideoUpgrade()),
+                        ),
+                        const SizedBox(width: 10),
+                        _CallRoundButton(
+                          icon: Icons.person_add_alt_1_outlined,
+                          label: 'Add',
+                          backgroundColor: const Color(0xFF1B1B1B),
+                          iconColor: Colors.white,
+                          size: 46,
+                          onTap: () => _openAddParticipant(peer),
+                        ),
+                      ],
+                      const SizedBox(width: 10),
                       _CallRoundButton(
                         icon: Icons.call_end_rounded,
                         label: 'End',
                         backgroundColor: VoidColors.dark.destructive,
                         iconColor: Colors.white,
-                        size: 54,
+                        size: 46,
                         onTap: () => unawaited(
                           ref.read(callControllerProvider.notifier).endCall(),
                         ),
                       ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
             ],
           ),
+        ),
+            if (state.videoUpgradeIncomingRequest)
+              Positioned(
+                left: VoidSpacing.lg,
+                right: VoidSpacing.lg,
+                bottom: 124,
+                child: _VideoUpgradePromptCard(
+                  peerName: peer.displayName,
+                  onDecline: () => unawaited(
+                    ref
+                        .read(callControllerProvider.notifier)
+                        .respondVideoUpgrade(false),
+                  ),
+                  onAccept: () => unawaited(_acceptVideoUpgrade()),
+                ),
+              ),
+          ],
         ),
       ),
     );
@@ -326,9 +409,9 @@ class _CallScreenState extends ConsumerState<CallScreen>
         showingLocalFull ? state.hasRemoteVideo : state.hasLocalVideo;
     final pipMirror = showingLocalFull ? false : state.isFrontCamera;
 
-    return Material(
-      color: Colors.black,
-      child: GestureDetector(
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: GestureDetector(
         onTap: _toggleVideoChrome,
         child: Stack(
           fit: StackFit.expand,
@@ -494,9 +577,11 @@ class _CallScreenState extends ConsumerState<CallScreen>
                           borderRadius: BorderRadius.circular(28),
                           border: Border.all(color: const Color(0x33FFFFFF)),
                         ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
                             _CallRoundButton(
                               icon: state.isCameraOff
                                   ? Icons.videocam_off_rounded
@@ -507,10 +592,10 @@ class _CallScreenState extends ConsumerState<CallScreen>
                               iconColor: state.isCameraOff
                                   ? const Color(0xFF0A0A0A)
                                   : Colors.white,
-                              size: 48,
+                              size: 46,
                               onTap: () => unawaited(notifier.toggleCamera()),
                             ),
-                            const SizedBox(width: VoidSpacing.md),
+                            const SizedBox(width: 10),
                             _CallRoundButton(
                               icon: state.isMuted
                                   ? Icons.mic_off_rounded
@@ -521,10 +606,10 @@ class _CallScreenState extends ConsumerState<CallScreen>
                               iconColor: state.isMuted
                                   ? const Color(0xFF0A0A0A)
                                   : Colors.white,
-                              size: 48,
+                              size: 46,
                               onTap: () => unawaited(notifier.toggleMute()),
                             ),
-                            const SizedBox(width: VoidSpacing.md),
+                            const SizedBox(width: 10),
                             _CallRoundButton(
                               icon: state.isSpeakerOn
                                   ? Icons.volume_up_rounded
@@ -535,18 +620,27 @@ class _CallScreenState extends ConsumerState<CallScreen>
                               iconColor: state.isSpeakerOn
                                   ? const Color(0xFF0A0A0A)
                                   : Colors.white,
-                              size: 48,
+                              size: 46,
                               onTap: () => unawaited(notifier.toggleSpeaker()),
                             ),
-                            const SizedBox(width: VoidSpacing.md),
+                            const SizedBox(width: 10),
+                            _CallRoundButton(
+                              icon: Icons.person_add_alt_1_outlined,
+                              backgroundColor: const Color(0xFF1F1F1F),
+                              iconColor: Colors.white,
+                              size: 46,
+                              onTap: () => _openAddParticipant(peer),
+                            ),
+                            const SizedBox(width: 10),
                             _CallRoundButton(
                               icon: Icons.call_end_rounded,
                               backgroundColor: VoidColors.dark.destructive,
                               iconColor: Colors.white,
-                              size: 48,
+                              size: 46,
                               onTap: () => unawaited(notifier.endCall()),
                             ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -557,6 +651,78 @@ class _CallScreenState extends ConsumerState<CallScreen>
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// Crisp monochrome prompt shown over an active voice call when the peer
+/// requests switching to video.
+class _VideoUpgradePromptCard extends StatelessWidget {
+  const _VideoUpgradePromptCard({
+    required this.peerName,
+    required this.onDecline,
+    required this.onAccept,
+  });
+
+  final String peerName;
+  final VoidCallback onDecline;
+  final VoidCallback onAccept;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(VoidSpacing.lg),
+      decoration: BoxDecoration(
+        color: const Color(0xFF121212),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFF333333)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.videocam_outlined,
+                size: 18,
+                color: Colors.white,
+              ),
+              const SizedBox(width: VoidSpacing.sm),
+              Expanded(
+                child: Text(
+                  '$peerName wants to switch to video',
+                  style: VoidTypography.body.copyWith(
+                    color: Colors.white,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: VoidSpacing.md),
+          Row(
+            children: [
+              Expanded(
+                child: VoidButton(
+                  label: 'Decline',
+                  variant: VoidButtonVariant.secondary,
+                  compact: true,
+                  onPressed: onDecline,
+                ),
+              ),
+              const SizedBox(width: VoidSpacing.sm),
+              Expanded(
+                child: VoidButton(
+                  label: 'Switch to Video',
+                  compact: true,
+                  onPressed: onAccept,
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

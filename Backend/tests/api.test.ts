@@ -1971,4 +1971,139 @@ describe("VoidChat Backend Phase 1", () => {
       charlieWs.close();
     }
   });
+
+  test("Phase 7: voice->video upgrade signaling & mid-call 1:1 to 3-way conference promotion", async () => {
+    const outsider = await registerUser("outsider_p7", "Outsider");
+    const aliceWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${alice.accessToken}`);
+    const bobWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${bob.accessToken}`);
+    const charlieWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${charlie.accessToken}`);
+    const outsiderWs = await WsTestClient.connect(`${wsBaseUrl}/ws?token=${outsider.accessToken}`);
+
+    try {
+      // 1. Start active 1:1 voice call (Alice -> Bob).
+      aliceWs.send({
+        type: "call.invite",
+        callId: "p7-call-1",
+        targetUserId: bob.user.id,
+        mediaType: "audio",
+      });
+      await bobWs.waitFor((f) => f.type === "call.incoming" && f.callId === "p7-call-1");
+      bobWs.send({ type: "call.accept", callId: "p7-call-1" });
+      await aliceWs.waitFor((f) => f.type === "call.accepted" && f.callId === "p7-call-1");
+
+      // 2. Non-participant Charlie cannot request video upgrade.
+      charlieWs.send({ type: "call.video_upgrade_request", callId: "p7-call-1" });
+      const badUpgrade = await charlieWs.waitFor((f) => f.type === "error" && f.ref === "p7-call-1");
+      expect(badUpgrade.code).toBe("FORBIDDEN");
+
+      // 3. Alice requests video upgrade -> Bob accepts -> Alice gets accepted: true.
+      aliceWs.send({ type: "call.video_upgrade_request", callId: "p7-call-1" });
+      const upReq = await bobWs.waitFor(
+        (f) => f.type === "call.video_upgrade_request" && f.callId === "p7-call-1",
+      );
+      expect(upReq.fromUserId).toBe(alice.user.id);
+
+      bobWs.send({ type: "call.video_upgrade_response", callId: "p7-call-1", accepted: true });
+      const upResp = await aliceWs.waitFor(
+        (f) => f.type === "call.video_upgrade_response" && f.callId === "p7-call-1",
+      );
+      expect(upResp.fromUserId).toBe(bob.user.id);
+      expect(upResp.accepted).toBe(true);
+
+      // 4. Alice adds Charlie -> promotes active 1:1 call to 3-way conference room.
+      aliceWs.send({
+        type: "call.add_participant",
+        callId: "p7-call-1",
+        targetUserId: charlie.user.id,
+      });
+
+      const alicePromoted = await aliceWs.waitFor(
+        (f) => f.type === "call.promoted_to_conference" && f.callId === "p7-call-1",
+      );
+      const bobPromoted = await bobWs.waitFor(
+        (f) => f.type === "call.promoted_to_conference" && f.callId === "p7-call-1",
+      );
+      expect(alicePromoted.mediaType).toBe("video");
+      expect(alicePromoted.conversationId).toBe("conf_p7-call-1");
+      expect((alicePromoted.participants as unknown[]).length).toBe(2);
+      expect((bobPromoted.participants as unknown[]).length).toBe(2);
+
+      const charlieRing = await charlieWs.waitFor(
+        (f) => f.type === "group_call.ring" && f.callId === "p7-call-1",
+      );
+      expect(charlieRing.groupTitle).toBe("Conference Call");
+      expect(charlieRing.mediaType).toBe("video");
+      expect((charlieRing.startedBy as { id: string }).id).toBe(alice.user.id);
+
+      // Reconnecting invited user receives group_call.ring replay within TTL.
+      const charlieReconnected = await WsTestClient.connect(
+        `${wsBaseUrl}/ws?token=${charlie.accessToken}`,
+      );
+      try {
+        const replayed = await charlieReconnected.waitFor(
+          (f) => f.type === "group_call.ring" && f.callId === "p7-call-1",
+        );
+        expect(replayed.conversationId).toBe("conf_p7-call-1");
+      } finally {
+        charlieReconnected.close();
+      }
+
+      // Uninvited outsider cannot join the conf_ room.
+      outsiderWs.send({ type: "group_call.join", callId: "p7-call-1" });
+      const outsiderErr = await outsiderWs.waitFor(
+        (f) => f.type === "error" && f.ref === "p7-call-1",
+      );
+      expect(outsiderErr.code).toBe("FORBIDDEN");
+
+      // Charlie joins -> all 3 participants synced, offer/answer relay cleanly.
+      charlieWs.send({ type: "group_call.join", callId: "p7-call-1" });
+      const parts3 = await aliceWs.waitFor(
+        (f) =>
+          f.type === "group_call.participants" &&
+          f.callId === "p7-call-1" &&
+          (f.participants as unknown[]).length === 3,
+      );
+      expect((parts3.participants as unknown[]).length).toBe(3);
+
+      aliceWs.send({
+        type: "group_call.offer",
+        callId: "p7-call-1",
+        targetUserId: charlie.user.id,
+        sdp: "conf-offer",
+        sdpType: "offer",
+      });
+      const offer = await charlieWs.waitFor(
+        (f) => f.type === "group_call.offer" && f.callId === "p7-call-1",
+      );
+      expect(offer.fromUserId).toBe(alice.user.id);
+      expect(offer.sdp).toBe("conf-offer");
+
+      charlieWs.send({
+        type: "group_call.answer",
+        callId: "p7-call-1",
+        targetUserId: alice.user.id,
+        sdp: "conf-answer",
+        sdpType: "answer",
+      });
+      const answer = await aliceWs.waitFor(
+        (f) => f.type === "group_call.answer" && f.callId === "p7-call-1",
+      );
+      expect(answer.fromUserId).toBe(charlie.user.id);
+      expect(answer.sdp).toBe("conf-answer");
+
+      // All 3 leave -> group_call.ended broadcast.
+      aliceWs.send({ type: "group_call.leave", callId: "p7-call-1" });
+      bobWs.send({ type: "group_call.leave", callId: "p7-call-1" });
+      charlieWs.send({ type: "group_call.leave", callId: "p7-call-1" });
+      const ended = await charlieWs.waitFor(
+        (f) => f.type === "group_call.ended" && f.callId === "p7-call-1",
+      );
+      expect(ended.reason).toBe("empty");
+    } finally {
+      aliceWs.close();
+      bobWs.close();
+      charlieWs.close();
+      outsiderWs.close();
+    }
+  });
 });

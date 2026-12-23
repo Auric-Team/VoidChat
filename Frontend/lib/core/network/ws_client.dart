@@ -33,6 +33,12 @@ sealed class WsServerEvent {
         'call.offer' => WsCallOfferEvent.fromJson(decoded),
         'call.answer' => WsCallAnswerEvent.fromJson(decoded),
         'call.ice' => WsCallIceEvent.fromJson(decoded),
+        'call.video_upgrade_request' =>
+          WsCallVideoUpgradeRequestEvent.fromJson(decoded),
+        'call.video_upgrade_response' =>
+          WsCallVideoUpgradeResponseEvent.fromJson(decoded),
+        'call.promoted_to_conference' =>
+          WsCallPromotedToConferenceEvent.fromJson(decoded),
         'group_call.ring' => WsGroupCallRingEvent.fromJson(decoded),
         'group_call.participants' =>
           WsGroupCallParticipantsEvent.fromJson(decoded),
@@ -507,6 +513,70 @@ class WsCallIceEvent extends WsServerEvent {
       candidate: json['candidate'] as String,
       sdpMid: json['sdpMid'] as String?,
       sdpMLineIndex: (json['sdpMLineIndex'] as num?)?.toInt(),
+    );
+  }
+}
+
+class WsCallVideoUpgradeRequestEvent extends WsServerEvent {
+  const WsCallVideoUpgradeRequestEvent({
+    required this.callId,
+    required this.fromUserId,
+  });
+
+  final String callId;
+  final String fromUserId;
+
+  factory WsCallVideoUpgradeRequestEvent.fromJson(Map<String, dynamic> json) {
+    return WsCallVideoUpgradeRequestEvent(
+      callId: json['callId'] as String,
+      fromUserId: (json['fromUserId'] as String?) ?? '',
+    );
+  }
+}
+
+class WsCallVideoUpgradeResponseEvent extends WsServerEvent {
+  const WsCallVideoUpgradeResponseEvent({
+    required this.callId,
+    required this.fromUserId,
+    required this.accepted,
+  });
+
+  final String callId;
+  final String fromUserId;
+  final bool accepted;
+
+  factory WsCallVideoUpgradeResponseEvent.fromJson(Map<String, dynamic> json) {
+    return WsCallVideoUpgradeResponseEvent(
+      callId: json['callId'] as String,
+      fromUserId: (json['fromUserId'] as String?) ?? '',
+      accepted: json['accepted'] as bool? ?? false,
+    );
+  }
+}
+
+class WsCallPromotedToConferenceEvent extends WsServerEvent {
+  const WsCallPromotedToConferenceEvent({
+    required this.callId,
+    required this.conversationId,
+    required this.mediaType,
+    required this.participants,
+  });
+
+  final String callId;
+  final String conversationId;
+  final String mediaType;
+  final List<WsGroupCallParticipant> participants;
+
+  factory WsCallPromotedToConferenceEvent.fromJson(Map<String, dynamic> json) {
+    final rawList = (json['participants'] as List<dynamic>?) ?? const <dynamic>[];
+    return WsCallPromotedToConferenceEvent(
+      callId: json['callId'] as String,
+      conversationId: (json['conversationId'] as String?) ?? '',
+      mediaType: (json['mediaType'] as String?) ?? 'audio',
+      participants: rawList
+          .whereType<Map<String, dynamic>>()
+          .map(WsGroupCallParticipant.fromJson)
+          .toList(growable: false),
     );
   }
 }
@@ -1016,6 +1086,32 @@ class WsClient {
       'candidate': candidate,
       'sdpMid': ?sdpMid,
       'sdpMLineIndex': ?sdpMLineIndex,
+    });
+  }
+
+  bool sendCallVideoUpgradeRequest(String callId) {
+    return _sendJson(<String, dynamic>{
+      'type': 'call.video_upgrade_request',
+      'callId': callId,
+    });
+  }
+
+  bool sendCallVideoUpgradeResponse(String callId, {required bool accepted}) {
+    return _sendJson(<String, dynamic>{
+      'type': 'call.video_upgrade_response',
+      'callId': callId,
+      'accepted': accepted,
+    });
+  }
+
+  bool sendCallAddParticipant({
+    required String callId,
+    required String targetUserId,
+  }) {
+    return _sendJson(<String, dynamic>{
+      'type': 'call.add_participant',
+      'callId': callId,
+      'targetUserId': targetUserId,
     });
   }
 

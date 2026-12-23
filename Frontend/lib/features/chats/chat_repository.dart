@@ -1360,6 +1360,9 @@ class ChatRepository {
       case WsCallOfferEvent():
       case WsCallAnswerEvent():
       case WsCallIceEvent():
+      case WsCallVideoUpgradeRequestEvent():
+      case WsCallVideoUpgradeResponseEvent():
+      case WsCallPromotedToConferenceEvent():
         // Handled by CallController.
         break;
 

@@ -141,6 +141,10 @@ class GroupCallController extends Notifier<GroupCallState> {
   final Set<String> _remoteDescSet = <String>{};
   final Map<String, List<CallIceCandidateData>> _bufferedIce =
       <String, List<CallIceCandidateData>>{};
+  final Map<String, List<WsGroupCallOfferEvent>> _earlyOffersByCallId =
+      <String, List<WsGroupCallOfferEvent>>{};
+  final Map<String, List<WsGroupCallIceEvent>> _earlyIceByCallId =
+      <String, List<WsGroupCallIceEvent>>{};
 
   MediaStream? _sharedLocalStream;
   RTCVideoRenderer? _sharedLocalRenderer;
@@ -190,6 +194,110 @@ class GroupCallController extends Notifier<GroupCallState> {
   /// Displays an incoming group ring handed off from the native bridge.
   void showIncomingGroupRing(WsGroupCallRingEvent event) {
     _handleRing(event);
+  }
+
+  /// Seamlessly adopts a 1:1 call promoted mid-call to a conference room.
+  Future<void> adoptPromotedConference({
+    required String callId,
+    required String conversationId,
+    required String groupTitle,
+    required CallMediaType mediaType,
+    required List<WsGroupCallParticipant> participants,
+    Duration initialElapsed = Duration.zero,
+    bool initialMuted = false,
+    bool initialCameraOff = false,
+  }) async {
+    _endedTimer?.cancel();
+    _activeCallId = callId;
+    _joined = true;
+
+    final banners =
+        Map<String, GroupCallBannerInfo>.from(state.activeCallsByConversation);
+    banners[conversationId] = GroupCallBannerInfo(
+      callId: callId,
+      conversationId: conversationId,
+      groupTitle: groupTitle,
+      mediaType: mediaType,
+      participantCount: participants.length,
+    );
+
+    state = state.copyWith(
+      phase: GroupCallPhase.connected,
+      callId: callId,
+      conversationId: conversationId,
+      groupTitle: groupTitle,
+      mediaType: mediaType,
+      participants: participants,
+      activeCallsByConversation: banners,
+      isMuted: initialMuted,
+      isCameraOff: initialCameraOff,
+      isSpeakerOn: mediaType == CallMediaType.video,
+      elapsed: initialElapsed,
+      clearEndReason: true,
+    );
+
+    final bridge = ref.read(callNativeBridgeProvider);
+    unawaited(
+      bridge.enterActiveCallMode(
+        peerName: groupTitle,
+        mediaType: mediaType == CallMediaType.video ? 'video' : 'audio',
+      ),
+    );
+
+    _startElapsedTimerIfNeeded();
+    await _ensureSharedLocalMedia(mediaType);
+    _applyInitialMediaFlags(
+      muted: initialMuted,
+      cameraOff: initialCameraOff,
+    );
+    await _ensureIceServers();
+
+    final selfId = ref.read(authStateProvider).session?.userId ?? '';
+    for (final participant in participants) {
+      if (participant.userId == selfId) continue;
+      if (!_peerDrivers.containsKey(participant.userId)) {
+        final shouldOffer = selfId.compareTo(participant.userId) > 0;
+        await _createPeerConnection(
+          callId: callId,
+          peerUserId: participant.userId,
+          mediaType: mediaType,
+          sendOffer: shouldOffer,
+        );
+      }
+    }
+
+    await _drainEarlySignals(callId);
+  }
+
+  void _applyInitialMediaFlags({
+    required bool muted,
+    required bool cameraOff,
+  }) {
+    final stream = _sharedLocalStream;
+    if (stream == null) return;
+    if (muted) {
+      for (final track in stream.getAudioTracks()) {
+        track.enabled = false;
+      }
+    }
+    if (cameraOff) {
+      for (final track in stream.getVideoTracks()) {
+        track.enabled = false;
+      }
+      if (ref.mounted) {
+        state = state.copyWith(hasLocalVideo: false);
+      }
+    }
+  }
+
+  /// Invites an additional participant into the active group/conference call.
+  void inviteParticipant(String targetUserId) {
+    final callId = _activeCallId ?? state.callId;
+    if (callId == null || !state.isActive) return;
+    ref.read(wsClientProvider).sendCallAddParticipant(
+          callId: callId,
+          targetUserId: targetUserId,
+        );
   }
 
   Future<void> startGroupCall({
@@ -267,6 +375,7 @@ class GroupCallController extends Notifier<GroupCallState> {
     );
 
     await _ensureSharedLocalMedia(mediaType);
+    await _drainEarlySignals(callId);
 
     final ws = ref.read(wsClientProvider);
     if (!ws.isConnected) {
@@ -622,7 +731,14 @@ class GroupCallController extends Notifier<GroupCallState> {
   }
 
   Future<void> _handleOffer(WsGroupCallOfferEvent event) async {
-    if (!_joined || event.callId != _activeCallId) return;
+    if (!_joined || event.callId != _activeCallId) {
+      final list = _earlyOffersByCallId.putIfAbsent(
+        event.callId,
+        () => <WsGroupCallOfferEvent>[],
+      );
+      if (list.length < 16) list.add(event);
+      return;
+    }
     if (!_peerDrivers.containsKey(event.fromUserId)) {
       await _ensureIceServers();
       await _createPeerConnection(
@@ -667,7 +783,14 @@ class GroupCallController extends Notifier<GroupCallState> {
   }
 
   Future<void> _handleIce(WsGroupCallIceEvent event) async {
-    if (!_joined || event.callId != _activeCallId) return;
+    if (!_joined || event.callId != _activeCallId) {
+      final list = _earlyIceByCallId.putIfAbsent(
+        event.callId,
+        () => <WsGroupCallIceEvent>[],
+      );
+      if (list.length < 64) list.add(event);
+      return;
+    }
     final candidate = CallIceCandidateData(
       candidate: event.candidate,
       sdpMid: event.sdpMid,
@@ -698,7 +821,24 @@ class GroupCallController extends Notifier<GroupCallState> {
     }
   }
 
+  Future<void> _drainEarlySignals(String callId) async {
+    final offers = _earlyOffersByCallId.remove(callId);
+    if (offers != null) {
+      for (final offer in offers) {
+        await _handleOffer(offer);
+      }
+    }
+    final ices = _earlyIceByCallId.remove(callId);
+    if (ices != null) {
+      for (final ice in ices) {
+        await _handleIce(ice);
+      }
+    }
+  }
+
   void _handleEnded(WsGroupCallEndedEvent event) {
+    _earlyOffersByCallId.remove(event.callId);
+    _earlyIceByCallId.remove(event.callId);
     final banners =
         Map<String, GroupCallBannerInfo>.from(state.activeCallsByConversation)
           ..remove(event.conversationId);
@@ -736,6 +876,8 @@ class GroupCallController extends Notifier<GroupCallState> {
     _peerDrivers.clear();
     _remoteDescSet.clear();
     _bufferedIce.clear();
+    _earlyOffersByCallId.clear();
+    _earlyIceByCallId.clear();
     for (final driver in drivers) {
       await driver.dispose();
     }

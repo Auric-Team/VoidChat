@@ -183,6 +183,9 @@ class _FakeDriver implements WebRtcCallDriver {
   Future<void> setCameraOff(bool cameraOff) async => this.cameraOff = cameraOff;
 
   @override
+  Future<void> upgradeToVideo() async {}
+
+  @override
   Future<bool> switchCamera() async {
     frontCamera = !frontCamera;
     return frontCamera;

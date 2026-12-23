@@ -230,6 +230,21 @@ export function createWsHandlers(
             break;
           }
 
+          case "call.video_upgrade_request": {
+            callManager.handleVideoUpgradeRequest(ws, frame.callId);
+            break;
+          }
+
+          case "call.video_upgrade_response": {
+            callManager.handleVideoUpgradeResponse(ws, frame.callId, frame.accepted);
+            break;
+          }
+
+          case "call.add_participant": {
+            callManager.handleAddParticipant(ws, frame.callId, frame.targetUserId);
+            break;
+          }
+
           case "group_call.start": {
             callManager.handleGroupCallStart(ws, {
               conversationId: frame.conversationId,

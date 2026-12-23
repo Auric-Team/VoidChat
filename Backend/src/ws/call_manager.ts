@@ -46,6 +46,11 @@ export interface ActiveGroupCallSummary {
   participantCount: number;
 }
 
+interface GroupCallPendingInvite {
+  startedBy: CallCallerInfo;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 interface GroupCallRoom {
   callId: string;
   conversationId: string;
@@ -53,6 +58,9 @@ interface GroupCallRoom {
   mediaType: "audio" | "video";
   startedBy: CallCallerInfo;
   participants: Map<string, GroupCallParticipant>;
+  invitedUserIds: Set<string>;
+  pendingInvites: Map<string, GroupCallPendingInvite>;
+  isConference: boolean;
   createdAt: number;
 }
 
@@ -261,10 +269,27 @@ export class CallManager {
 
   handleUserConnected(ws: ServerWebSocket<WsData>): void {
     const activeCallId = this.userActiveCall.get(ws.data.userId);
-    if (!activeCallId) return;
-    const call = this.calls.get(activeCallId);
-    if (!call || call.state !== "ringing" || call.calleeUserId !== ws.data.userId) return;
-    this.hub.sendFrame(ws, this.buildIncomingFrame(call));
+    if (activeCallId) {
+      const call = this.calls.get(activeCallId);
+      if (call && call.state === "ringing" && call.calleeUserId === ws.data.userId) {
+        this.hub.sendFrame(ws, this.buildIncomingFrame(call));
+      }
+    }
+
+    // Replay any pending conference / add-participant ring within 45s TTL.
+    for (const room of this.groupCallsById.values()) {
+      const invite = room.pendingInvites.get(ws.data.userId);
+      if (!invite || room.participants.has(ws.data.userId)) continue;
+      this.hub.sendFrame(ws, {
+        type: "group_call.ring",
+        callId: room.callId,
+        conversationId: room.conversationId,
+        groupTitle: room.groupTitle,
+        mediaType: room.mediaType,
+        startedBy: invite.startedBy,
+        participants: Array.from(room.participants.values()),
+      });
+    }
   }
 
   handleAccept(ws: ServerWebSocket<WsData>, callId: string): void {
@@ -484,6 +509,292 @@ export class CallManager {
     });
   }
 
+  handleVideoUpgradeRequest(ws: ServerWebSocket<WsData>, callId: string): void {
+    const call = this.calls.get(callId);
+    if (!call || (call.callerUserId !== ws.data.userId && call.calleeUserId !== ws.data.userId)) {
+      this.hub.sendFrame(ws, {
+        type: "error",
+        code: "FORBIDDEN",
+        message: "Not a participant in this call",
+        ref: callId,
+      });
+      return;
+    }
+    if (call.state !== "active") {
+      this.hub.sendFrame(ws, {
+        type: "error",
+        code: "INVALID_STATE",
+        message: "Call must be active to upgrade to video",
+        ref: callId,
+      });
+      return;
+    }
+
+    const peerUserId = call.callerUserId === ws.data.userId ? call.calleeUserId : call.callerUserId;
+    this.hub.sendToUser(peerUserId, {
+      type: "call.video_upgrade_request",
+      callId: call.callId,
+      fromUserId: ws.data.userId,
+    });
+  }
+
+  handleVideoUpgradeResponse(
+    ws: ServerWebSocket<WsData>,
+    callId: string,
+    accepted: boolean,
+  ): void {
+    const call = this.calls.get(callId);
+    if (!call || (call.callerUserId !== ws.data.userId && call.calleeUserId !== ws.data.userId)) {
+      this.hub.sendFrame(ws, {
+        type: "error",
+        code: "FORBIDDEN",
+        message: "Not a participant in this call",
+        ref: callId,
+      });
+      return;
+    }
+    if (call.state !== "active") {
+      this.hub.sendFrame(ws, {
+        type: "error",
+        code: "INVALID_STATE",
+        message: "Call must be active to respond to video upgrade",
+        ref: callId,
+      });
+      return;
+    }
+
+    if (accepted) {
+      call.mediaType = "video";
+    }
+
+    const peerUserId = call.callerUserId === ws.data.userId ? call.calleeUserId : call.callerUserId;
+    this.hub.sendToUser(peerUserId, {
+      type: "call.video_upgrade_response",
+      callId: call.callId,
+      fromUserId: ws.data.userId,
+      accepted,
+    });
+  }
+
+  private scheduleConferenceInvite(
+    room: GroupCallRoom,
+    targetUserId: string,
+    startedBy: CallCallerInfo,
+  ): void {
+    const existing = room.pendingInvites.get(targetUserId);
+    if (existing) {
+      clearTimeout(existing.timer);
+    }
+    room.invitedUserIds.add(targetUserId);
+    const timer = setTimeout(() => {
+      room.pendingInvites.delete(targetUserId);
+    }, this.ringTimeoutMs);
+    if (typeof timer === "object" && "unref" in timer) {
+      timer.unref();
+    }
+    room.pendingInvites.set(targetUserId, { startedBy, timer });
+
+    this.hub.sendToUser(targetUserId, {
+      type: "group_call.ring",
+      callId: room.callId,
+      conversationId: room.conversationId,
+      groupTitle: room.isConference ? "Conference Call" : room.groupTitle,
+      mediaType: room.mediaType,
+      startedBy,
+      participants: Array.from(room.participants.values()),
+    });
+  }
+
+  private clearPendingInvite(room: GroupCallRoom, userId: string): void {
+    const pending = room.pendingInvites.get(userId);
+    if (pending) {
+      clearTimeout(pending.timer);
+      room.pendingInvites.delete(userId);
+    }
+  }
+
+  private clearAllPendingInvites(room: GroupCallRoom): void {
+    for (const pending of room.pendingInvites.values()) {
+      clearTimeout(pending.timer);
+    }
+    room.pendingInvites.clear();
+  }
+
+  private canAccessRoom(room: GroupCallRoom, userId: string): boolean {
+    if (room.participants.has(userId) || room.invitedUserIds.has(userId)) {
+      return true;
+    }
+    if (room.isConference) {
+      return false;
+    }
+    return this.isMember(room.conversationId, userId);
+  }
+
+  private getRoomNotifyIds(room: GroupCallRoom, extraUserId?: string): string[] {
+    const ids = new Set<string>(room.participants.keys());
+    if (room.isConference) {
+      for (const invitedId of room.invitedUserIds) {
+        ids.add(invitedId);
+      }
+    } else {
+      for (const memberId of this.getMemberIds(room.conversationId)) {
+        ids.add(memberId);
+      }
+    }
+    if (extraUserId) {
+      ids.add(extraUserId);
+    }
+    return Array.from(ids);
+  }
+
+  handleAddParticipant(
+    ws: ServerWebSocket<WsData>,
+    callId: string,
+    targetUserId: string,
+  ): void {
+    const actorUserId = ws.data.userId;
+    if (targetUserId === actorUserId) {
+      this.hub.sendFrame(ws, {
+        type: "error",
+        code: "INVALID_CALL",
+        message: "Cannot add yourself to the call",
+        ref: callId,
+      });
+      return;
+    }
+
+    const actorInfo = this.lookupUser(actorUserId);
+    const targetInfo = this.lookupUser(targetUserId);
+    if (!actorInfo || !targetInfo) {
+      this.hub.sendFrame(ws, {
+        type: "error",
+        code: "USER_NOT_FOUND",
+        message: "Target user not found",
+        ref: callId,
+      });
+      return;
+    }
+
+    if (this.isBlocked(actorUserId, targetUserId)) {
+      this.hub.sendFrame(ws, {
+        type: "error",
+        code: "BLOCKED",
+        message: "Cannot add a blocked user to the call",
+        ref: callId,
+      });
+      return;
+    }
+
+    // Case 1: Promote an active 1:1 call into a multi-party conference room.
+    const oneToOne = this.calls.get(callId);
+    if (oneToOne) {
+      if (oneToOne.callerUserId !== actorUserId && oneToOne.calleeUserId !== actorUserId) {
+        this.hub.sendFrame(ws, {
+          type: "error",
+          code: "FORBIDDEN",
+          message: "Not a participant in this call",
+          ref: callId,
+        });
+        return;
+      }
+      if (oneToOne.state !== "active") {
+        this.hub.sendFrame(ws, {
+          type: "error",
+          code: "INVALID_STATE",
+          message: "Call must be active before adding participants",
+          ref: callId,
+        });
+        return;
+      }
+      if (targetUserId === oneToOne.callerUserId || targetUserId === oneToOne.calleeUserId) {
+        this.hub.sendFrame(ws, {
+          type: "error",
+          code: "ALREADY_IN_CALL",
+          message: "User is already in this call",
+          ref: callId,
+        });
+        return;
+      }
+
+      const calleeInfo = this.lookupUser(oneToOne.calleeUserId);
+      if (!calleeInfo) {
+        this.hub.sendFrame(ws, {
+          type: "error",
+          code: "USER_NOT_FOUND",
+          message: "Existing call participant not found",
+          ref: callId,
+        });
+        return;
+      }
+
+      const confConversationId = oneToOne.conversationId ?? `conf_${oneToOne.callId}`;
+      const room: GroupCallRoom = {
+        callId: oneToOne.callId,
+        conversationId: confConversationId,
+        groupTitle: "Conference Call",
+        mediaType: oneToOne.mediaType,
+        startedBy: actorInfo,
+        participants: new Map([
+          [oneToOne.callerUserId, this.toParticipant(oneToOne.callerInfo)],
+          [oneToOne.calleeUserId, this.toParticipant(calleeInfo)],
+        ]),
+        invitedUserIds: new Set([targetUserId]),
+        pendingInvites: new Map(),
+        isConference: true,
+        createdAt: Date.now(),
+      };
+
+      this.removeCall(oneToOne);
+      this.groupCallsById.set(room.callId, room);
+      this.userActiveGroupCall.set(oneToOne.callerUserId, room.callId);
+      this.userActiveGroupCall.set(oneToOne.calleeUserId, room.callId);
+
+      const participantList = Array.from(room.participants.values());
+      this.hub.broadcastToUsers([oneToOne.callerUserId, oneToOne.calleeUserId], {
+        type: "call.promoted_to_conference",
+        callId: room.callId,
+        conversationId: room.conversationId,
+        mediaType: room.mediaType,
+        participants: participantList,
+      });
+
+      this.scheduleConferenceInvite(room, targetUserId, actorInfo);
+      return;
+    }
+
+    // Case 2: Invite a new user into an existing group or conference call.
+    const room = this.groupCallsById.get(callId);
+    if (!room) {
+      this.hub.sendFrame(ws, {
+        type: "error",
+        code: "CALL_NOT_FOUND",
+        message: "Active call not found",
+        ref: callId,
+      });
+      return;
+    }
+    if (!room.participants.has(actorUserId)) {
+      this.hub.sendFrame(ws, {
+        type: "error",
+        code: "FORBIDDEN",
+        message: "Not an active participant in this call",
+        ref: callId,
+      });
+      return;
+    }
+    if (room.participants.has(targetUserId)) {
+      this.hub.sendFrame(ws, {
+        type: "error",
+        code: "ALREADY_IN_CALL",
+        message: "User is already in this call",
+        ref: callId,
+      });
+      return;
+    }
+
+    this.scheduleConferenceInvite(room, targetUserId, actorInfo);
+  }
+
   private toParticipant(info: CallCallerInfo): GroupCallParticipant {
     return {
       userId: info.id,
@@ -564,6 +875,9 @@ export class CallManager {
       mediaType: input.mediaType,
       startedBy: callerInfo,
       participants: new Map([[userId, this.toParticipant(callerInfo)]]),
+      invitedUserIds: new Set(),
+      pendingInvites: new Map(),
+      isConference: false,
       createdAt: Date.now(),
     };
 
@@ -608,7 +922,7 @@ export class CallManager {
       });
       return;
     }
-    if (!this.isMember(room.conversationId, userId)) {
+    if (!this.canAccessRoom(room, userId)) {
       this.hub.sendFrame(ws, {
         type: "error",
         code: "FORBIDDEN",
@@ -626,11 +940,12 @@ export class CallManager {
     const userInfo = this.lookupUser(userId);
     if (!userInfo) return;
 
+    this.clearPendingInvite(room, userId);
     room.participants.set(userId, this.toParticipant(userInfo));
     this.userActiveGroupCall.set(userId, callId);
 
-    const memberIds = this.getMemberIds(room.conversationId);
-    this.hub.broadcastToUsers(memberIds, {
+    const notifyIds = this.getRoomNotifyIds(room);
+    this.hub.broadcastToUsers(notifyIds, {
       type: "group_call.participants",
       callId: room.callId,
       conversationId: room.conversationId,
@@ -654,10 +969,10 @@ export class CallManager {
     }
     if (!removed) return;
 
-    const memberIds = this.getMemberIds(room.conversationId);
-    const notifyIds = Array.from(new Set([...memberIds, userId]));
+    const notifyIds = this.getRoomNotifyIds(room, userId);
 
     if (room.participants.size === 0) {
+      this.clearAllPendingInvites(room);
       this.groupCallsById.delete(room.callId);
       if (this.groupCallByConv.get(room.conversationId) === room.callId) {
         this.groupCallByConv.delete(room.conversationId);
@@ -682,7 +997,7 @@ export class CallManager {
   handleGroupCallLeave(ws: ServerWebSocket<WsData>, callId: string): void {
     const room = this.groupCallsById.get(callId);
     if (!room) return;
-    if (!this.isMember(room.conversationId, ws.data.userId) && !room.participants.has(ws.data.userId)) {
+    if (!this.canAccessRoom(room, ws.data.userId)) {
       this.hub.sendFrame(ws, {
         type: "error",
         code: "FORBIDDEN",
@@ -703,7 +1018,7 @@ export class CallManager {
     const room = this.groupCallsById.get(callId);
     if (
       !room ||
-      !this.isMember(room.conversationId, ws.data.userId) ||
+      !this.canAccessRoom(room, ws.data.userId) ||
       !room.participants.has(ws.data.userId) ||
       !room.participants.has(targetUserId)
     ) {
@@ -807,6 +1122,9 @@ export class CallManager {
         clearTimeout(call.ringTimer);
         call.ringTimer = null;
       }
+    }
+    for (const room of this.groupCallsById.values()) {
+      this.clearAllPendingInvites(room);
     }
     this.calls.clear();
     this.userActiveCall.clear();

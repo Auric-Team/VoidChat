@@ -1155,72 +1155,6 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
     );
   }
 
-  void _showSafetyNumberSheet(LocalConversation conv) async {
-    final selfPub = await ref.read(e2eeServiceProvider).getIdentityPublicKey();
-    final peerPub = conv.peerIdentityPubKey;
-    if (!mounted || peerPub == null || peerPub.isEmpty) return;
-
-    final fingerprint = await ref
-        .read(e2eeServiceProvider)
-        .computeSafetyFingerprint(selfPub, peerPub);
-    if (!mounted) return;
-
-    final c = VoidColors.of(context);
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const VoidSheetHeader(
-              title: 'Verify encryption',
-              subtitle: 'Compare this safety number with your contact',
-            ),
-            Padding(
-              padding: const EdgeInsets.all(VoidSpacing.xl),
-              child: Container(
-                padding: const EdgeInsets.all(VoidSpacing.lg),
-                decoration: BoxDecoration(
-                  color: c.surface2,
-                  borderRadius: VoidRadii.mdAll,
-                  border: Border.all(color: c.borderStrong),
-                ),
-                child: Text(
-                  fingerprint,
-                  textAlign: TextAlign.center,
-                  style: VoidTypography.mono.copyWith(
-                    color: c.inkPrimary,
-                    fontSize: 15,
-                    height: 1.7,
-                  ),
-                ),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(
-                VoidSpacing.xl,
-                0,
-                VoidSpacing.xl,
-                VoidSpacing.xl,
-              ),
-              child: VoidButton(
-                label: 'Copy safety number',
-                variant: VoidButtonVariant.secondary,
-                icon: Icons.copy_rounded,
-                onPressed: () async {
-                  await Clipboard.setData(ClipboardData(text: fingerprint));
-                  if (ctx.mounted) Navigator.of(ctx).pop();
-                },
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   String _cleanReplyPreview(LocalMessage msg) {
     if (msg.deletedAt != null) return 'Message deleted';
     final effectiveKind = inferEffectiveMessageKind(msg.kind, msg.plaintext);
@@ -1502,14 +1436,6 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                       },
                     ),
                   ],
-                  if (!isGroup && conv?.peerIdentityPubKey != null)
-                    VoidIconButton(
-                      icon: Icons.verified_user_outlined,
-                      tooltip: 'Verify safety number',
-                      size: 36,
-                      iconSize: 18,
-                      onPressed: () => _showSafetyNumberSheet(conv!),
-                    ),
                   const SizedBox(width: VoidSpacing.xs),
                 ],
               ),
@@ -1949,12 +1875,33 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                       crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         if (!isEditing) ...[
-                          VoidIconButton(
-                            icon: Icons.add_rounded,
-                            tooltip: 'Attach',
-                            onPressed: _uploadingMedia ? null : _openAttachmentSheet,
+                          Material(
+                            color: c.surface2,
+                            shape: CircleBorder(
+                              side: BorderSide(color: c.borderStrong, width: 1),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: InkWell(
+                              onTap: _uploadingMedia
+                                  ? null
+                                  : _openAttachmentSheet,
+                              child: SizedBox(
+                                width: 38,
+                                height: 38,
+                                child: Tooltip(
+                                  message: 'Attach',
+                                  child: Icon(
+                                    Icons.add_rounded,
+                                    size: 20,
+                                    color: _uploadingMedia
+                                        ? c.inkMuted
+                                        : c.inkPrimary,
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
-                          const SizedBox(width: 2),
+                          const SizedBox(width: VoidSpacing.xs + 2),
                         ],
                         Expanded(
                           child: TextField(

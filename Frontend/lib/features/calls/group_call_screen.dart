@@ -12,6 +12,7 @@ import '../../app/theme/void_typography.dart';
 import '../../core/calls/group_call_service.dart';
 import '../../core/permissions/permission_service.dart';
 import '../chats/chat_models.dart';
+import 'add_to_call_sheet.dart';
 
 /// Pure OLED monochrome mesh Group Voice & Video Call overlay.
 class GroupCallScreen extends ConsumerWidget {
@@ -49,9 +50,9 @@ class GroupCallScreen extends ConsumerWidget {
     final isRinging = state.phase == GroupCallPhase.ringing;
     final title = state.groupTitle.isEmpty ? 'Group call' : state.groupTitle;
 
-    return Material(
-      color: Colors.black,
-      child: SafeArea(
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.symmetric(
             horizontal: VoidSpacing.lg,
@@ -238,9 +239,11 @@ class GroupCallScreen extends ConsumerWidget {
                     borderRadius: BorderRadius.circular(28),
                     border: Border.all(color: const Color(0xFF242424)),
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
                       if (state.isVideo) ...[
                         _GroupControlButton(
                           icon: state.isCameraOff
@@ -284,15 +287,37 @@ class GroupCallScreen extends ConsumerWidget {
                         size: 48,
                         onTap: () => unawaited(notifier.toggleMute()),
                       ),
-                      const SizedBox(width: VoidSpacing.md),
+                      const SizedBox(width: VoidSpacing.sm + 2),
+                      _GroupControlButton(
+                        icon: Icons.person_add_alt_1_outlined,
+                        bg: const Color(0xFF1F1F1F),
+                        fg: Colors.white,
+                        size: 46,
+                        onTap: () {
+                          final exclude = <String>{
+                            ?selfId,
+                            for (final p in state.participants) p.userId,
+                          };
+                          unawaited(
+                            showAddToCallSheet(
+                              context,
+                              excludeUserIds: exclude,
+                              onInvite: (userId, _) =>
+                                  notifier.inviteParticipant(userId),
+                            ),
+                          );
+                        },
+                      ),
+                      const SizedBox(width: VoidSpacing.sm + 2),
                       _GroupControlButton(
                         icon: Icons.call_end_rounded,
                         bg: VoidColors.dark.destructive,
                         fg: Colors.white,
-                        size: 48,
+                        size: 46,
                         onTap: () => unawaited(notifier.leaveGroupCall()),
                       ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
             ],

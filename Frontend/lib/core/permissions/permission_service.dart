@@ -7,9 +7,134 @@ import '../../app/theme/void_colors.dart';
 import '../../app/theme/void_components.dart';
 import '../../app/theme/void_typography.dart';
 
+/// Core runtime permission item returned by [VoidPermissionService.getMissingCorePermissions].
+enum VoidPermissionKind {
+  camera,
+  microphone,
+  notifications,
+  media,
+  location,
+}
+
+@immutable
+class VoidPermissionItem {
+  const VoidPermissionItem({
+    required this.kind,
+    required this.title,
+    required this.description,
+    required this.icon,
+  });
+
+  final VoidPermissionKind kind;
+  final String title;
+  final String description;
+  final IconData icon;
+}
+
 /// Handles runtime permission checks/requests with clean monochrome recovery
 /// dialogs that guide users to system Settings when access is denied.
 abstract final class VoidPermissionService {
+  /// Inspects core permissions WITHOUT triggering OS dialogs.
+  /// Returns only the permissions that are not yet granted/limited.
+  static Future<List<VoidPermissionItem>> getMissingCorePermissions() async {
+    final missing = <VoidPermissionItem>[];
+
+    if (!_isUsable(await Permission.camera.status)) {
+      missing.add(
+        const VoidPermissionItem(
+          kind: VoidPermissionKind.camera,
+          title: 'Camera',
+          description: 'Capture photos, videos, stories, and video calls.',
+          icon: Icons.camera_alt_outlined,
+        ),
+      );
+    }
+
+    if (!_isUsable(await Permission.microphone.status)) {
+      missing.add(
+        const VoidPermissionItem(
+          kind: VoidPermissionKind.microphone,
+          title: 'Microphone',
+          description: 'Record encrypted voice notes and join calls.',
+          icon: Icons.mic_none_rounded,
+        ),
+      );
+    }
+
+    if (Platform.isAndroid || Platform.isIOS) {
+      if (!_isUsable(await Permission.notification.status)) {
+        missing.add(
+          const VoidPermissionItem(
+            kind: VoidPermissionKind.notifications,
+            title: 'Notifications',
+            description: 'Ring for incoming calls even when VoidChat is closed.',
+            icon: Icons.notifications_none_rounded,
+          ),
+        );
+      }
+    }
+
+    final photosOk = _isUsable(await Permission.photos.status);
+    final storageOk = Platform.isAndroid
+        ? _isUsable(await Permission.storage.status)
+        : false;
+    if (!photosOk && !storageOk) {
+      missing.add(
+        const VoidPermissionItem(
+          kind: VoidPermissionKind.media,
+          title: 'Photos & Media',
+          description: 'Share images, videos, and files from your library.',
+          icon: Icons.photo_library_outlined,
+        ),
+      );
+    }
+
+    if (!_isUsable(await Permission.locationWhenInUse.status)) {
+      missing.add(
+        const VoidPermissionItem(
+          kind: VoidPermissionKind.location,
+          title: 'Location',
+          description: 'Share your current coordinates in encrypted chats.',
+          icon: Icons.location_on_outlined,
+        ),
+      );
+    }
+
+    return missing;
+  }
+
+  /// Requests only the ungranted permissions in [items].
+  static Future<void> requestMissingPermissions(
+    List<VoidPermissionItem> items,
+  ) async {
+    final toRequest = <Permission>[];
+    var wantsMedia = false;
+
+    for (final item in items) {
+      switch (item.kind) {
+        case VoidPermissionKind.camera:
+          toRequest.add(Permission.camera);
+        case VoidPermissionKind.microphone:
+          toRequest.add(Permission.microphone);
+        case VoidPermissionKind.notifications:
+          toRequest.add(Permission.notification);
+        case VoidPermissionKind.media:
+          wantsMedia = true;
+          toRequest.add(Permission.photos);
+        case VoidPermissionKind.location:
+          toRequest.add(Permission.locationWhenInUse);
+      }
+    }
+
+    if (toRequest.isEmpty) return;
+    final results = await toRequest.request();
+
+    if (wantsMedia &&
+        Platform.isAndroid &&
+        !_isUsable(results[Permission.photos] ?? PermissionStatus.denied)) {
+      await Permission.storage.request();
+    }
+  }
   static Future<bool> ensureCamera(BuildContext context) {
     return _ensureSingle(
       context,
