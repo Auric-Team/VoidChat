@@ -26,6 +26,8 @@ jobs:
   build-ios:
     runs-on: macos-latest
     timeout-minutes: 45
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -76,7 +78,8 @@ jobs:
           cp -R build/ios/iphoneos/Runner.app build/ipa_staging/Payload/Runner.app
           (cd build/ipa_staging && zip -r -9 "../${IPA_NAME}" Payload)
           mv "build/${IPA_NAME}" "${IPA_NAME}"
-          ls -lh "${IPA_NAME}"
+          cp "${IPA_NAME}" "VoidChat-ios.ipa"
+          ls -lh "${IPA_NAME}" "VoidChat-ios.ipa"
           echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
           echo "ipa_path=Frontend/${IPA_NAME}" >> "$GITHUB_OUTPUT"
 
@@ -86,6 +89,16 @@ jobs:
           name: ${{ steps.package.outputs.ipa_name }}
           path: ${{ steps.package.outputs.ipa_path }}
           retention-days: 30
+
+      - name: Publish GitHub Release (on ios-v* tags)
+        if: startsWith(github.ref, 'refs/tags/ios-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: VoidChat iOS ${{ steps.meta.outputs.build_name }}
+          generate_release_notes: true
+          files: |
+            ${{ steps.package.outputs.ipa_path }}
+            Frontend/VoidChat-ios.ipa
 
       - name: Deploy IPA to VPS (if VPS_SSH_KEY configured)
         env:
