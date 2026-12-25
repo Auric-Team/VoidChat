@@ -1,39 +1,71 @@
 import type { ServerWebSocket } from "bun";
 import type { WsData } from "../../ws/hub";
+import {
+  resolveBrainConfig,
+  type SkydiveBrainConfig,
+  SkydiveBrainSession,
+} from "./brain";
 
 const MAX_BACKPRESSURE_BYTES = 512 * 1024;
 const MAX_PENDING_FRAMES = 32;
+const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
 const SKYDIVE_MEDIA_SCREEN_FRAME = 1;
+
+function sanitizeWsCloseCode(rawCode: number): number {
+  if (
+    rawCode >= 1000 &&
+    rawCode <= 4999 &&
+    rawCode !== 1004 &&
+    rawCode !== 1005 &&
+    rawCode !== 1006 &&
+    rawCode !== 1015
+  ) {
+    return rawCode;
+  }
+  return rawCode === 1005 ? 1000 : 1011;
+}
 
 export interface SkydiveRelayOptions {
   brainUrl?: string;
   allowedUserIds?: string[];
   wsFactory?: (url: string) => WebSocket;
+  brain?: SkydiveBrainConfig;
 }
 
 interface ActiveRelaySession {
   userId: string;
   deviceId: string;
   clientWs: ServerWebSocket<WsData>;
-  upstream: WebSocket;
+  upstream: WebSocket | null;
+  brain: SkydiveBrainSession | null;
   pending: Array<string | Uint8Array>;
+  connectTimer: ReturnType<typeof setTimeout> | null;
   connectedAt: number;
 }
 
 /**
- * Authenticated, SSRF-safe single-controller WebSocket relay between a
- * VoidChat client and a server-configured Open Skydive Brain (`/v1/session`).
+ * Authenticated, SSRF-safe single-controller WebSocket endpoint for VoidChat
+ * Skydive (`/ws/skydive`).
+ *
+ * Priority order:
+ * 1. If server env `SKYDIVE_BRAIN_URL` (`ws://` or `wss://`) is set, relays
+ *    frames verbatim to that external Open Skydive Brain.
+ * 2. Otherwise runs the built-in in-process `SkydiveBrainSession`
+ *    (`builtin-llm` when a Gemini/OpenAI API key is set in env, else the
+ *    deterministic multi-step intent + AX-tree planner `builtin-planner`).
  *
  * Security invariants:
- * - Upstream URL comes strictly from server env (`SKYDIVE_BRAIN_URL`), never client input.
+ * - External upstream URL comes strictly from server config, never client input.
  * - Optional `SKYDIVE_ALLOWED_USER_IDS` allowlist gates access on shared servers.
- * - Single-controller mutex prevents two users from driving the same Brain simultaneously.
- * - Binary `screen_frame` frames (`kind === 1`) are dropped under upstream backpressure (>512 KB).
+ * - Single-controller mutex prevents two users from driving the same session.
+ * - Binary `screen_frame` frames (`kind === 1`) are dropped under upstream
+ *   backpressure (>512 KB) in external relay mode.
  */
 export class SkydiveRelayManager {
   private readonly brainUrl: string;
   private readonly allowedUsers: Set<string>;
   private readonly wsFactory: (url: string) => WebSocket;
+  private readonly brainConfig: SkydiveBrainConfig;
   private active: ActiveRelaySession | null = null;
 
   constructor(options: SkydiveRelayOptions = {}) {
@@ -42,12 +74,28 @@ export class SkydiveRelayManager {
       (options.allowedUserIds ?? []).map((id) => id.trim()).filter(Boolean),
     );
     this.wsFactory = options.wsFactory ?? ((url) => new WebSocket(url));
+    this.brainConfig = options.brain ?? {};
   }
 
-  isEnabled(): boolean {
+  private hasExternalBrain(): boolean {
     return (
       this.brainUrl.startsWith("ws://") || this.brainUrl.startsWith("wss://")
     );
+  }
+
+  isEnabled(): boolean {
+    // External WS relay when configured, otherwise built-in in-process Brain.
+    return true;
+  }
+
+  getMode(): "external-relay" | "builtin-llm" | "builtin-planner" {
+    if (this.hasExternalBrain()) return "external-relay";
+    return resolveBrainConfig(this.brainConfig).mode;
+  }
+
+  getProvider(): string {
+    if (this.hasExternalBrain()) return "external";
+    return resolveBrainConfig(this.brainConfig).provider;
   }
 
   isUserAllowed(userId: string): boolean {
@@ -69,6 +117,8 @@ export class SkydiveRelayManager {
       allowed: this.isUserAllowed(userId),
       busy: this.isBusy(userId),
       wsPath: "/ws/skydive",
+      mode: this.getMode(),
+      provider: this.getProvider(),
     };
   }
 
@@ -89,6 +139,49 @@ export class SkydiveRelayManager {
       }
     }
 
+    if (!this.hasExternalBrain()) {
+      this.openBuiltinSession(clientWs);
+      return;
+    }
+
+    this.openExternalRelay(clientWs);
+  }
+
+  private openBuiltinSession(clientWs: ServerWebSocket<WsData>): void {
+    const { userId, deviceId } = clientWs.data;
+    const session: ActiveRelaySession = {
+      userId,
+      deviceId,
+      clientWs,
+      upstream: null,
+      brain: null,
+      pending: [],
+      connectTimer: null,
+      connectedAt: Date.now(),
+    };
+    const brain = new SkydiveBrainSession(
+      {
+        sendText: (payload) => {
+          if (this.active !== session) return;
+          try {
+            clientWs.sendText(payload);
+          } catch {
+            this.teardownActive(1011, "client send failed");
+          }
+        },
+        close: (code = 1000, reason = "skydive brain closed") => {
+          if (this.active !== session) return;
+          this.teardownActive(sanitizeWsCloseCode(code), reason);
+        },
+      },
+      this.brainConfig,
+    );
+    session.brain = brain;
+    this.active = session;
+  }
+
+  private openExternalRelay(clientWs: ServerWebSocket<WsData>): void {
+    const { userId, deviceId } = clientWs.data;
     let upstream: WebSocket;
     try {
       upstream = this.wsFactory(this.brainUrl);
@@ -103,13 +196,27 @@ export class SkydiveRelayManager {
       deviceId,
       clientWs,
       upstream,
+      brain: null,
       pending: [],
+      connectTimer: null,
       connectedAt: Date.now(),
     };
     this.active = session;
 
+    session.connectTimer = setTimeout(() => {
+      if (this.active !== session) return;
+      if (upstream.readyState === WebSocket.CONNECTING) {
+        this.teardownActive(1011, "skydive brain connect timeout");
+      }
+    }, UPSTREAM_CONNECT_TIMEOUT_MS);
+    session.connectTimer.unref?.();
+
     upstream.onopen = () => {
       if (this.active !== session) return;
+      if (session.connectTimer) {
+        clearTimeout(session.connectTimer);
+        session.connectTimer = null;
+      }
       while (session.pending.length > 0 && upstream.readyState === WebSocket.OPEN) {
         const frame = session.pending.shift()!;
         try {
@@ -148,7 +255,11 @@ export class SkydiveRelayManager {
 
     upstream.onclose = (event) => {
       if (this.active !== session) return;
-      const code = event.code >= 1000 && event.code <= 4999 ? event.code : 1000;
+      if (session.connectTimer) {
+        clearTimeout(session.connectTimer);
+        session.connectTimer = null;
+      }
+      const code = sanitizeWsCloseCode(event.code);
       const reason = event.reason || "skydive brain closed";
       this.active = null;
       try {
@@ -168,7 +279,13 @@ export class SkydiveRelayManager {
       return;
     }
 
+    if (session.brain) {
+      session.brain.handleMessage(raw);
+      return;
+    }
+
     const upstream = session.upstream;
+    if (!upstream) return;
 
     if (typeof raw !== "string") {
       const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
@@ -225,17 +342,27 @@ export class SkydiveRelayManager {
     const session = this.active;
     if (!session) return;
     this.active = null;
+    if (session.connectTimer) {
+      clearTimeout(session.connectTimer);
+      session.connectTimer = null;
+    }
     session.pending.length = 0;
 
-    try {
-      if (
-        session.upstream.readyState === WebSocket.OPEN ||
-        session.upstream.readyState === WebSocket.CONNECTING
-      ) {
-        session.upstream.close(code, reason);
+    if (session.brain) {
+      session.brain.close();
+    }
+
+    if (session.upstream) {
+      try {
+        if (
+          session.upstream.readyState === WebSocket.OPEN ||
+          session.upstream.readyState === WebSocket.CONNECTING
+        ) {
+          session.upstream.close(code, reason);
+        }
+      } catch {
+        // Ignore upstream teardown errors.
       }
-    } catch {
-      // Ignore upstream teardown errors.
     }
 
     try {

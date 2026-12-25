@@ -9,6 +9,7 @@ process.env.JWT_REFRESH_SECRET =
 const { signAccessToken, verifyAccessToken } = await import("../src/middleware/auth");
 const { SkydiveRelayManager } = await import("../src/modules/skydive/relay");
 const { createSkydiveRoutes } = await import("../src/modules/skydive/routes");
+const { findSearchInputElement, parseIntentSteps } = await import("../src/modules/skydive/brain");
 const { Hono } = await import("hono");
 import type { WsData } from "../src/ws/hub";
 
@@ -162,6 +163,8 @@ describe("Skydive Backend Info & Authenticated WS Relay", () => {
     expect(body.allowed).toBe(true);
     expect(body.busy).toBe(false);
     expect(body.wsPath).toBe("/ws/skydive");
+    expect(body.mode).toBe("external-relay");
+    expect(body.provider).toBe("external");
     expect(JSON.stringify(body)).not.toContain("127.0.0.1");
   });
 
@@ -221,4 +224,533 @@ describe("Skydive Backend Info & Authenticated WS Relay", () => {
 
     aliceWs.close(1000, "done");
   });
+});
+
+describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
+  test("parseIntentSteps handles implicit chaining and 'and <verb>' without splitting query phrases", () => {
+    const steps = parseIntentSteps(
+      "open chrome search who is tony stark and close chrome and open whatsapp",
+    );
+    expect(steps.map((s) => s.kind)).toEqual(["open", "search", "close", "open"]);
+    expect(steps[0]?.app).toBe("Chrome");
+    expect(steps[1]?.query).toBe("who is tony stark");
+    expect(steps[2]?.app).toBe("Chrome");
+    expect(steps[3]?.app).toBe("WhatsApp");
+
+    const foodSteps = parseIntentSteps("search peanut butter and jelly recipes");
+    expect(foodSteps).toHaveLength(1);
+    expect(foodSteps[0]?.kind).toBe("search");
+    expect(foodSteps[0]?.query).toBe("peanut butter and jelly recipes");
+  });
+
+  test("findSearchInputElement prefers active url_bar over NTP search_box_text", () => {
+    const chosen = findSearchInputElement([
+      {
+        n: 1,
+        role: "text",
+        enabled: true,
+        x: 60,
+        y: 620,
+        w: 960,
+        h: 120,
+        id: "com.android.chrome:id/search_box_text",
+        placeholder: "Search or type URL",
+      },
+      {
+        n: 2,
+        role: "field",
+        enabled: true,
+        x: 100,
+        y: 120,
+        w: 840,
+        h: 100,
+        id: "com.android.chrome:id/url_bar",
+        placeholder: "Search or type web address",
+      },
+    ]);
+    expect(chosen?.n).toBe(2);
+  });
+
+  test(
+    "executes 'open chrome search who is tony stark and close chrome and open whatsapp' end-to-end over /ws/skydive",
+    async () => {
+      const builtinManager = new SkydiveRelayManager({});
+      const builtinApp = new Hono();
+      builtinApp.route("/api/skydive", createSkydiveRoutes(builtinManager));
+
+      const builtinServer = Bun.serve<WsData>({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req, srv) {
+          const url = new URL(req.url);
+          if (url.pathname === "/ws/skydive") {
+            const token = url.searchParams.get("token")?.trim() ?? "";
+            const auth = verifyAccessToken(token);
+            if (!auth) return new Response("unauthorized", { status: 401 });
+            if (
+              srv.upgrade(req, {
+                data: {
+                  channel: "skydive",
+                  userId: auth.userId,
+                  deviceId: auth.deviceId,
+                  mode: "foreground",
+                  connectedAt: Date.now(),
+                  lastPongAt: Date.now(),
+                  subscriptions: new Set<string>(),
+                },
+              })
+            ) {
+              return undefined;
+            }
+            return new Response("upgrade failed", { status: 400 });
+          }
+          return builtinApp.fetch(req);
+        },
+        websocket: {
+          maxPayloadLength: 2 * 1024 * 1024,
+          open(ws) {
+            builtinManager.open(ws);
+          },
+          message(ws, raw) {
+            builtinManager.message(ws, raw);
+          },
+          close(ws) {
+            builtinManager.close(ws);
+          },
+        },
+      });
+
+      try {
+        const infoRes = await fetch(`http://127.0.0.1:${builtinServer.port}/api/skydive/info`, {
+          headers: { Authorization: `Bearer ${aliceToken}` },
+        });
+        expect(infoRes.status).toBe(200);
+        const info = (await infoRes.json()) as Record<string, unknown>;
+        expect(info.relayEnabled).toBe(true);
+        expect(info.mode).toBe("builtin-planner");
+        expect(info.provider).toBe("builtin-planner");
+
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${builtinServer.port}/ws/skydive?token=${encodeURIComponent(aliceToken)}`,
+        );
+
+        const executedLines: string[] = [];
+        let createdSession = false;
+        let chromeSearchExpanded = false;
+        let taskDoneResolve: (() => void) | null = null;
+        const taskDone = new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`timed out; executed=${executedLines.join(" | ")}`)), 12_000);
+          taskDoneResolve = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+
+        await new Promise<void>((resolve, reject) => {
+          ws.onopen = () => resolve();
+          ws.onerror = () => reject(new Error("builtin ws open failed"));
+        });
+
+        ws.addEventListener("message", (ev) => {
+          const env = JSON.parse(String(ev.data)) as {
+            type: string;
+            data: Record<string, unknown>;
+          };
+
+          if (env.type === "session.created") {
+            createdSession = true;
+            expect(env.data.brain).toBe("voidchat-builtin-planner/1.0");
+            expect(env.data.provider).toBe("builtin-planner");
+            ws.send(
+              JSON.stringify({
+                type: "input.text.append",
+                data: {
+                  text: "open chrome search who is tony stark and close chrome and open whatsapp",
+                },
+              }),
+            );
+          } else if (env.type === "ax.query") {
+            const queryId = String(env.data.query_id ?? "");
+            const elements = chromeSearchExpanded
+              ? [
+                  {
+                    n: 2,
+                    role: "field",
+                    enabled: true,
+                    x: 80,
+                    y: 120,
+                    w: 900,
+                    h: 96,
+                    id: "com.android.chrome:id/url_bar",
+                    placeholder: "Search or type web address",
+                  },
+                ]
+              : [
+                  {
+                    n: 1,
+                    role: "text",
+                    enabled: true,
+                    x: 60,
+                    y: 620,
+                    w: 960,
+                    h: 120,
+                    id: "com.android.chrome:id/search_box_text",
+                    placeholder: "Search or type URL",
+                  },
+                ];
+            ws.send(
+              JSON.stringify({
+                type: "ax.result",
+                data: {
+                  query_id: queryId,
+                  app: "Chrome",
+                  frame: [1080, 2400],
+                  elements,
+                },
+              }),
+            );
+          } else if (env.type === "computer.commands") {
+            const cmds = (env.data.cmds as Array<{ cmd_id: string; line: string }>) ?? [];
+            const results = cmds.map((cmd) => {
+              executedLines.push(cmd.line);
+              if (cmd.line === "click #1") {
+                chromeSearchExpanded = true;
+              }
+              return { cmd_id: cmd.cmd_id, ok: true, at: Date.now() / 1000 };
+            });
+            ws.send(
+              JSON.stringify({
+                type: "computer.command.results",
+                data: { results },
+              }),
+            );
+          } else if (env.type === "task.updated" && env.data.state === "done") {
+            taskDoneResolve?.();
+          }
+        });
+
+        ws.send(
+          JSON.stringify({
+            type: "session.create",
+            data: {
+              mode: "drive",
+              modes: ["dry-run", "guide", "drive"],
+              displays: [{ id: 1, width_pt: 1080, height_pt: 2400, scale: 1.0, origin: [0, 0] }],
+            },
+          }),
+        );
+
+        await taskDone;
+        ws.close(1000, "done");
+
+        expect(createdSession).toBe(true);
+        expect(executedLines).toEqual([
+          'open "Chrome"',
+          "click #1",
+          'type #2 "who is tony stark"',
+          "press enter",
+          "press recents",
+          "drag 540 1488 540 288",
+          "press home",
+          'open "WhatsApp"',
+        ]);
+      } finally {
+        builtinManager.stop();
+        void builtinServer.stop(true);
+      }
+    },
+    15_000,
+  );
+
+  test("builtin-llm mode executes Gemini JSON plan and supports emergency stop via computer.input.nack", async () => {
+    let llmCalls = 0;
+    const mockFetch = (async () => {
+      llmCalls += 1;
+      const body =
+        llmCalls === 1
+          ? {
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          commands: ['open "Chrome"'],
+                          say: "Opening Chrome via LLM",
+                          done: false,
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }
+          : {
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          commands: [],
+                          say: "Chrome is open",
+                          done: true,
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const llmManager = new SkydiveRelayManager({
+      brain: {
+        llmApiKey: "AIza-fake-test-key",
+        llmProvider: "gemini",
+        fetchImpl: mockFetch,
+      },
+    });
+    const llmApp = new Hono();
+    llmApp.route("/api/skydive", createSkydiveRoutes(llmManager));
+    const llmServer = Bun.serve<WsData>({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        const url = new URL(req.url);
+        if (url.pathname === "/ws/skydive") {
+          const auth = verifyAccessToken(url.searchParams.get("token")?.trim() ?? "");
+          if (!auth) return new Response("unauthorized", { status: 401 });
+          if (
+            srv.upgrade(req, {
+              data: {
+                channel: "skydive",
+                userId: auth.userId,
+                deviceId: auth.deviceId,
+                mode: "foreground",
+                connectedAt: Date.now(),
+                lastPongAt: Date.now(),
+                subscriptions: new Set<string>(),
+              },
+            })
+          ) {
+            return undefined;
+          }
+        }
+        return llmApp.fetch(req);
+      },
+      websocket: {
+        open(ws) {
+          llmManager.open(ws);
+        },
+        message(ws, raw) {
+          llmManager.message(ws, raw);
+        },
+        close(ws) {
+          llmManager.close(ws);
+        },
+      },
+    });
+
+    try {
+      const infoRes = await fetch(`http://127.0.0.1:${llmServer.port}/api/skydive/info`, {
+        headers: { Authorization: `Bearer ${aliceToken}` },
+      });
+      const info = (await infoRes.json()) as Record<string, unknown>;
+      expect(info.relayEnabled).toBe(true);
+      expect(info.mode).toBe("builtin-llm");
+      expect(info.provider).toBe("gemini");
+
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${llmServer.port}/ws/skydive?token=${encodeURIComponent(aliceToken)}`,
+      );
+      const cmdsSeen: string[] = [];
+      let doneResolve: (() => void) | null = null;
+      const done = new Promise<void>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error("llm test timeout")), 8000);
+        doneResolve = () => {
+          clearTimeout(t);
+          resolve();
+        };
+      });
+
+      await new Promise<void>((resolve) => {
+        ws.onopen = () => resolve();
+      });
+
+      ws.addEventListener("message", (ev) => {
+        const env = JSON.parse(String(ev.data)) as {
+          type: string;
+          data: Record<string, unknown>;
+        };
+        if (env.type === "session.created") {
+          ws.send(JSON.stringify({ type: "input.text.append", data: { text: "open chrome" } }));
+        } else if (env.type === "ax.query") {
+          ws.send(
+            JSON.stringify({
+              type: "ax.result",
+              data: { query_id: env.data.query_id, app: "Chrome", frame: [1080, 2400], elements: [] },
+            }),
+          );
+        } else if (env.type === "computer.commands") {
+          const cmds = (env.data.cmds as Array<{ cmd_id: string; line: string }>) ?? [];
+          cmdsSeen.push(...cmds.map((c) => c.line));
+          ws.send(
+            JSON.stringify({
+              type: "computer.command.results",
+              data: { results: cmds.map((c) => ({ cmd_id: c.cmd_id, ok: true })) },
+            }),
+          );
+        } else if (env.type === "task.updated" && env.data.state === "done") {
+          doneResolve?.();
+        }
+      });
+
+      ws.send(JSON.stringify({ type: "session.create", data: { mode: "drive" } }));
+      await done;
+      expect(cmdsSeen).toEqual(['open "Chrome"']);
+      expect(llmCalls).toBe(2);
+
+      // Verify computer.input.nack stops cleanly.
+      const stopPromise = new Promise<string>((resolve) => {
+        ws.addEventListener("message", (ev) => {
+          const env = JSON.parse(String(ev.data)) as {
+            type: string;
+            data: Record<string, unknown>;
+          };
+          if (env.type === "computer.label.updated" && env.data.label === "Stopped") {
+            resolve("Stopped");
+          }
+        });
+      });
+      ws.send(JSON.stringify({ type: "computer.input.nack", data: { scope: "escape" } }));
+      expect(await stopPromise).toBe("Stopped");
+      ws.close(1000, "done");
+    } finally {
+      llmManager.stop();
+      void llmServer.stop(true);
+    }
+  });
+
+  test(
+    "search falls back to open_url in Chrome when AX tree has no search field so multi-step chain completes",
+    async () => {
+      const fbManager = new SkydiveRelayManager({});
+      const fbServer = Bun.serve<WsData>({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req, srv) {
+          const url = new URL(req.url);
+          if (url.pathname === "/ws/skydive") {
+            const auth = verifyAccessToken(url.searchParams.get("token")?.trim() ?? "");
+            if (!auth) return new Response("unauthorized", { status: 401 });
+            if (
+              srv.upgrade(req, {
+                data: {
+                  channel: "skydive",
+                  userId: auth.userId,
+                  deviceId: auth.deviceId,
+                  mode: "foreground",
+                  connectedAt: Date.now(),
+                  lastPongAt: Date.now(),
+                  subscriptions: new Set<string>(),
+                },
+              })
+            ) {
+              return undefined;
+            }
+          }
+          return new Response("not found", { status: 404 });
+        },
+        websocket: {
+          open(ws) {
+            fbManager.open(ws);
+          },
+          message(ws, raw) {
+            fbManager.message(ws, raw);
+          },
+          close(ws) {
+            fbManager.close(ws);
+          },
+        },
+      });
+
+      try {
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${fbServer.port}/ws/skydive?token=${encodeURIComponent(aliceToken)}`,
+        );
+        const cmds: string[] = [];
+        let doneResolve: (() => void) | null = null;
+        const done = new Promise<void>((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error(`fallback timeout: ${cmds.join(" | ")}`)), 12_000);
+          doneResolve = () => {
+            clearTimeout(t);
+            resolve();
+          };
+        });
+        await new Promise<void>((resolve) => {
+          ws.onopen = () => resolve();
+        });
+        ws.addEventListener("message", (ev) => {
+          const env = JSON.parse(String(ev.data)) as {
+            type: string;
+            data: Record<string, unknown>;
+          };
+          if (env.type === "session.created") {
+            ws.send(
+              JSON.stringify({
+                type: "input.text.append",
+                data: { text: "open chrome search tony stark and close chrome and open whatsapp" },
+              }),
+            );
+          } else if (env.type === "ax.query") {
+            ws.send(
+              JSON.stringify({
+                type: "ax.result",
+                data: { query_id: env.data.query_id, app: "Chrome", frame: [1080, 2400], elements: [] },
+              }),
+            );
+          } else if (env.type === "computer.commands") {
+            const list = (env.data.cmds as Array<{ cmd_id: string; line: string }>) ?? [];
+            cmds.push(...list.map((c) => c.line));
+            ws.send(
+              JSON.stringify({
+                type: "computer.command.results",
+                data: { results: list.map((c) => ({ cmd_id: c.cmd_id, ok: true })) },
+              }),
+            );
+          } else if (env.type === "task.updated" && env.data.state === "done") {
+            doneResolve?.();
+          }
+        });
+        ws.send(
+          JSON.stringify({
+            type: "session.create",
+            data: {
+              mode: "drive",
+              displays: [{ id: 1, width_pt: 1080, height_pt: 2400, scale: 1.0, origin: [0, 0] }],
+            },
+          }),
+        );
+        await done;
+        ws.close(1000, "done");
+        expect(cmds).toEqual([
+          'open "Chrome"',
+          'open_url "https://www.google.com/search?q=tony%20stark"',
+          "press recents",
+          "drag 540 1488 540 288",
+          "press home",
+          'open "WhatsApp"',
+        ]);
+      } finally {
+        fbManager.stop();
+        void fbServer.stop(true);
+      }
+    },
+    15_000,
+  );
 });

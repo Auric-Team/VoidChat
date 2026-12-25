@@ -3,7 +3,6 @@ package com.example.voidchat
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -11,6 +10,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -19,12 +19,14 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
  * Window A: Full-screen touch-transparent TYPE_ACCESSIBILITY_OVERLAY canvas.
- * Never steals focus, never dismisses the IME, and renders Open Skydive
- * `ink.draw` / `x-draw` annotations plus crisp tap ripples.
+ * Never steals focus, never dismisses the IME, and renders:
+ * - Subtle 1.5dp neutral #E5E5E5 hairline edge frame while driving
+ * - Open Skydive `ink.draw` annotations + crisp monochrome tap ripples
  */
 class SkydiveDrawCanvasView(context: Context) : View(context) {
     data class DrawMark(
@@ -45,9 +47,14 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
     )
 
     private val marks = mutableListOf<DrawMark>()
+    private var drivingFrameActive = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sweepRunnable = Runnable { pruneExpired() }
 
+    private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#E5E5E5")
+    }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -63,6 +70,12 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
 
     private fun dp(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
+
+    fun setDrivingFrameActive(active: Boolean) {
+        if (drivingFrameActive == active) return
+        drivingFrameActive = active
+        invalidate()
+    }
 
     fun upsertMark(mark: DrawMark) {
         marks.removeAll { it.id == mark.id }
@@ -89,9 +102,9 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
                 r = dp(20f),
                 label = null,
                 step = null,
-                color = Color.parseColor("#F5F5F5"),
-                strokeWidthPx = dp(2.2f),
-                expiresAtMs = System.currentTimeMillis() + 650L,
+                color = Color.parseColor("#E5E5E5"),
+                strokeWidthPx = dp(1.5f),
+                expiresAtMs = System.currentTimeMillis() + 600L,
             ),
         )
     }
@@ -124,29 +137,38 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (!drivingFrameActive && marks.isEmpty()) return
+
+        if (drivingFrameActive && width > 0 && height > 0) {
+            val strokePx = dp(1.5f).coerceAtLeast(1.5f)
+            val inset = strokePx / 2f
+            framePaint.strokeWidth = strokePx
+            canvas.drawRect(inset, inset, width - inset, height - inset, framePaint)
+        }
+
         if (marks.isEmpty()) return
         val now = System.currentTimeMillis()
 
         for (m in marks) {
             if (m.expiresAtMs != null && m.expiresAtMs <= now) continue
             strokePaint.color = m.color
-            strokePaint.strokeWidth = m.strokeWidthPx.coerceAtLeast(dp(2f))
+            strokePaint.strokeWidth = m.strokeWidthPx.coerceAtLeast(dp(1.5f))
             strokePaint.pathEffect = null
 
             when (m.shape) {
                 "ripple" -> {
-                    fillPaint.color = Color.argb(46, 245, 245, 245)
+                    fillPaint.color = Color.argb(30, 245, 245, 245)
                     canvas.drawCircle(m.x, m.y, m.r, fillPaint)
                     canvas.drawCircle(m.x, m.y, m.r, strokePaint)
-                    fillPaint.color = Color.parseColor("#22C55E")
-                    canvas.drawCircle(m.x, m.y, dp(3.5f), fillPaint)
+                    fillPaint.color = Color.parseColor("#F5F5F5")
+                    canvas.drawCircle(m.x, m.y, dp(3f), fillPaint)
                 }
 
                 "rect", "box", "highlight" -> {
                     val rect = RectF(m.x, m.y, m.x + m.w, m.y + m.h)
-                    val radius = dp(10f)
+                    val radius = dp(8f)
                     fillPaint.color = Color.argb(
-                        34,
+                        24,
                         Color.red(m.color),
                         Color.green(m.color),
                         Color.blue(m.color),
@@ -161,7 +183,7 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
                 "circle" -> {
                     val r = m.r.coerceAtLeast(dp(18f))
                     fillPaint.color = Color.argb(
-                        30,
+                        24,
                         Color.red(m.color),
                         Color.green(m.color),
                         Color.blue(m.color),
@@ -191,11 +213,11 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
                 }
 
                 "step" -> {
-                    val badgeR = dp(14f)
-                    fillPaint.color = Color.parseColor("#0C0C0C")
+                    val badgeR = dp(13f)
+                    fillPaint.color = Color.parseColor("#0A0A0A")
                     canvas.drawCircle(m.x, m.y, badgeR, fillPaint)
                     canvas.drawCircle(m.x, m.y, badgeR, strokePaint)
-                    textPaint.textSize = dp(12f)
+                    textPaint.textSize = dp(11.5f)
                     textPaint.textAlign = Paint.Align.CENTER
                     val num = (m.step ?: 1).toString()
                     val baseline = m.y - (textPaint.descent() + textPaint.ascent()) / 2f
@@ -243,32 +265,32 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
     private fun drawPillLabel(canvas: Canvas, x: Float, y: Float, text: String, accent: Int) {
         textPaint.textSize = dp(11.5f)
         textPaint.textAlign = Paint.Align.LEFT
+        val fm = textPaint.fontMetrics
+        val textH = fm.descent - fm.ascent
         val padH = dp(8f)
-        val padV = dp(5f)
+        val padV = dp(4.5f)
         val tw = textPaint.measureText(text)
-        val rect = RectF(
-            x.coerceIn(dp(8f), (width - tw - padH * 2 - dp(8f)).coerceAtLeast(dp(8f))),
-            y.coerceIn(dp(24f), (height - dp(36f)).coerceAtLeast(dp(24f))),
-            0f,
-            0f,
-        )
-        rect.right = rect.left + tw + padH * 2
-        rect.bottom = rect.top + textPaint.textSize + padV * 2
+        val pillW = tw + padH * 2
+        val pillH = textH + padV * 2
+        val left = x.coerceIn(dp(8f), (width - pillW - dp(8f)).coerceAtLeast(dp(8f)))
+        val top = y.coerceIn(dp(24f), (height - pillH - dp(12f)).coerceAtLeast(dp(24f)))
+        val rect = RectF(left, top, left + pillW, top + pillH)
 
-        fillPaint.color = Color.parseColor("#E60C0C0C")
+        fillPaint.color = Color.parseColor("#0A0A0A")
         canvas.drawRoundRect(rect, dp(999f), dp(999f), fillPaint)
         strokePaint.color = accent
-        strokePaint.strokeWidth = dp(1.2f)
+        strokePaint.strokeWidth = dp(1f).coerceAtLeast(1f)
         canvas.drawRoundRect(rect, dp(999f), dp(999f), strokePaint)
-        canvas.drawText(text, rect.left + padH, rect.bottom - padV - dp(1f), textPaint)
+        canvas.drawText(text, rect.left + padH, rect.top + padV - fm.ascent, textPaint)
     }
 
     private fun drawCardLabel(canvas: Canvas, x: Float, y: Float, text: String, accent: Int) {
         textPaint.textSize = dp(12.5f)
         textPaint.textAlign = Paint.Align.LEFT
+        val fm = textPaint.fontMetrics
+        val lineH = (fm.descent - fm.ascent) * 1.25f
         val lines = text.split("\n").take(6)
         val pad = dp(10f)
-        val lineH = textPaint.textSize * 1.35f
         val maxW = lines.maxOfOrNull { textPaint.measureText(it) } ?: dp(80f)
         val cardW = (maxW + pad * 2).coerceAtMost(width - dp(24f))
         val cardH = lines.size * lineH + pad * 2
@@ -276,14 +298,13 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
         val top = y.coerceIn(dp(32f), (height - cardH - dp(32f)).coerceAtLeast(dp(32f)))
         val rect = RectF(left, top, left + cardW, top + cardH)
 
-        fillPaint.color = Color.parseColor("#F00C0C0C")
-        canvas.drawRoundRect(rect, dp(12f), dp(12f), fillPaint)
+        fillPaint.color = Color.parseColor("#0A0A0A")
+        canvas.drawRoundRect(rect, dp(10f), dp(10f), fillPaint)
         strokePaint.color = accent
-        strokePaint.strokeWidth = dp(1.2f)
-        strokePaint.pathEffect = DashPathEffect(null, 0f)
-        canvas.drawRoundRect(rect, dp(12f), dp(12f), strokePaint)
+        strokePaint.strokeWidth = dp(1f).coerceAtLeast(1f)
+        canvas.drawRoundRect(rect, dp(10f), dp(10f), strokePaint)
 
-        var baseline = top + pad + textPaint.textSize
+        var baseline = top + pad - fm.ascent
         for (line in lines) {
             canvas.drawText(line, left + pad, baseline, textPaint)
             baseline += lineH
@@ -292,7 +313,7 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
 }
 
 /**
- * Window B: Compact draggable OLED monochrome Floating Orb/Pill + inline
+ * Window B: Compact draggable OLED monochrome Floating Status Pill + inline
  * fail-closed Safety Confirmation card (`TYPE_ACCESSIBILITY_OVERLAY`).
  */
 class SkydiveFloatingHudView(
@@ -319,31 +340,34 @@ class SkydiveFloatingHudView(
     private var moved = false
 
     private fun dp(v: Int): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics)
+            .roundToInt()
+
+    private fun strokePx(v: Int): Int = dp(v).coerceAtLeast(1)
 
     init {
         orientation = VERTICAL
         gravity = Gravity.END
 
-        // --- Compact monochrome status pill ---
+        // --- Compact monochrome OLED status pill ---
         val pill = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(8), dp(8), dp(8))
+            setPadding(dp(12), dp(7), dp(7), dp(7))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F20C0C0C"))
+                setColor(Color.parseColor("#0A0A0A"))
                 cornerRadius = dp(999).toFloat()
-                setStroke(dp(1), Color.parseColor("#333333"))
+                setStroke(strokePx(1), Color.parseColor("#262626"))
             }
         }
 
         dotView = View(context).apply {
-            layoutParams = LayoutParams(dp(8), dp(8)).apply {
+            layoutParams = LayoutParams(dp(6), dp(6)).apply {
                 marginEnd = dp(8)
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#22C55E"))
+                setColor(Color.parseColor("#F5F5F5"))
             }
         }
         pill.addView(dotView)
@@ -357,16 +381,18 @@ class SkydiveFloatingHudView(
         statusLabel = TextView(context).apply {
             text = "Skydive"
             setTextColor(Color.parseColor("#F5F5F5"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         detailLabel = TextView(context).apply {
             text = "Ready"
             setTextColor(Color.parseColor("#8E8E93"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             maxLines = 1
-            maxWidth = dp(156)
+            maxWidth = dp(148)
+            ellipsize = TextUtils.TruncateAt.END
         }
         textCol.addView(statusLabel)
         textCol.addView(detailLabel)
@@ -375,13 +401,14 @@ class SkydiveFloatingHudView(
         stopButton = TextView(context).apply {
             text = "STOP"
             setTextColor(Color.parseColor("#EF4444"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            letterSpacing = 0.04f
             setPadding(dp(10), dp(6), dp(10), dp(6))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1F0E0E"))
+                setColor(Color.parseColor("#141414"))
                 cornerRadius = dp(999).toFloat()
-                setStroke(dp(1), Color.parseColor("#66EF4444"))
+                setStroke(strokePx(1), Color.parseColor("#262626"))
             }
             setOnClickListener { onStopPressed() }
         }
@@ -430,22 +457,22 @@ class SkydiveFloatingHudView(
                 topMargin = dp(8)
             }
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F50C0C0C"))
-                cornerRadius = dp(14).toFloat()
-                setStroke(dp(1), Color.parseColor("#333333"))
+                setColor(Color.parseColor("#0A0A0A"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(strokePx(1), Color.parseColor("#262626"))
             }
         }
 
         confirmTitle = TextView(context).apply {
             text = "CONFIRM ACTION"
             setTextColor(Color.parseColor("#EF4444"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             letterSpacing = 0.08f
         }
         confirmSummary = TextView(context).apply {
             setTextColor(Color.parseColor("#F5F5F5"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(4)
                 bottomMargin = dp(10)
@@ -458,16 +485,16 @@ class SkydiveFloatingHudView(
         denyButton = TextView(context).apply {
             text = "Deny"
             setTextColor(Color.parseColor("#EF4444"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             setPadding(dp(14), dp(7), dp(14), dp(7))
             layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dp(8)
             }
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1F0E0E"))
+                setColor(Color.parseColor("#141414"))
                 cornerRadius = dp(8).toFloat()
-                setStroke(dp(1), Color.parseColor("#55EF4444"))
+                setStroke(strokePx(1), Color.parseColor("#262626"))
             }
             setOnClickListener {
                 val id = activeConfirmId ?: return@setOnClickListener
@@ -478,7 +505,7 @@ class SkydiveFloatingHudView(
         approveButton = TextView(context).apply {
             text = "Approve"
             setTextColor(Color.parseColor("#0A0A0A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             setPadding(dp(14), dp(7), dp(14), dp(7))
             background = GradientDrawable().apply {
@@ -504,7 +531,7 @@ class SkydiveFloatingHudView(
         statusLabel.text = status.ifBlank { "Skydive" }
         detailLabel.text = detail.ifBlank { if (active) "Running" else "Ready" }
         (dotView.background as? GradientDrawable)?.setColor(
-            Color.parseColor(if (active) "#22C55E" else "#8E8E93"),
+            Color.parseColor(if (active) "#F5F5F5" else "#555555"),
         )
     }
 

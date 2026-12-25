@@ -554,6 +554,7 @@ class ParsedSkydiveCommand {
     this.color,
     this.step,
     this.keep = false,
+    this.submit = false,
   });
 
   final String verb;
@@ -576,6 +577,7 @@ class ParsedSkydiveCommand {
   final String? color;
   final int? step;
   final bool keep;
+  final bool submit;
 
   bool get isDrawVerb => const <String>{
         'box',
@@ -606,6 +608,9 @@ class ParsedSkydiveCommand {
         'type',
         'press',
         'open',
+        'open_app',
+        'open_url',
+        'close_app',
         'back',
         'home',
         'recents',
@@ -628,6 +633,7 @@ class ParsedSkydiveCommand {
     String? markId;
     String? color;
     var keep = false;
+    var submit = false;
     int? elemN = fallbackElementN;
     final positional = <String>[];
     final quoted = <String>[];
@@ -641,6 +647,8 @@ class ParsedSkydiveCommand {
         color = tok.substring(6);
       } else if (tok == 'keep') {
         keep = true;
+      } else if (tok == 'submit' && verb == 'type') {
+        submit = true;
       } else if (tok.startsWith('#')) {
         final parsed = int.tryParse(tok.substring(1));
         if (parsed != null && parsed >= 1) {
@@ -687,6 +695,7 @@ class ParsedSkydiveCommand {
           rawLine: trimmed,
           elementN: elemN,
           text: quoted.isNotEmpty ? quoted.first : positional.join(' '),
+          submit: submit,
         ),
       'press' => ParsedSkydiveCommand(
           verb: 'press',
@@ -694,15 +703,29 @@ class ParsedSkydiveCommand {
           elementN: elemN,
           key: positional.isNotEmpty ? positional.join('+') : null,
         ),
-      'back' || 'home' || 'recents' => ParsedSkydiveCommand(
+      'back' ||
+      'home' ||
+      'recents' ||
+      'close_app' ||
+      'enter' ||
+      'return' ||
+      'search' ||
+      'go' ||
+      'submit' =>
+        ParsedSkydiveCommand(
           verb: 'press',
           rawLine: trimmed,
           key: verb,
         ),
-      'open' => ParsedSkydiveCommand(
+      'open' || 'open_app' => ParsedSkydiveCommand(
           verb: 'open',
           rawLine: trimmed,
           app: quoted.isNotEmpty ? quoted.first : positional.join(' '),
+        ),
+      'open_url' => ParsedSkydiveCommand(
+          verb: 'open_url',
+          rawLine: trimmed,
+          text: quoted.isNotEmpty ? quoted.first : positional.join(' '),
         ),
       'wait' => ParsedSkydiveCommand(
           verb: 'wait',

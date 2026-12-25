@@ -3,8 +3,11 @@ package com.example.voidchat
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -28,6 +31,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -120,11 +124,17 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString()
-        if (!pkg.isNullOrBlank() && pkg != packageName) {
-            lastFrontmostPackage = pkg
-        } else if (pkg == packageName) {
-            lastFrontmostPackage = pkg
+        if (pkg.isNullOrBlank()) return
+        val lower = pkg.lowercase()
+        if (lower == "com.android.systemui" ||
+            lower.contains("inputmethod") ||
+            lower.contains("honeyboard") ||
+            lower.contains("swiftkey") ||
+            lower == "android"
+        ) {
+            return
         }
+        lastFrontmostPackage = pkg
     }
 
     override fun onInterrupt() {
@@ -158,6 +168,10 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
     fun setDrivingMode(driving: Boolean) {
         isDriving = driving
         mainHandler.post {
+            if (driving) {
+                ensureOverlaysAttached()
+            }
+            drawCanvasView?.setDrivingFrameActive(driving)
             try {
                 val info = serviceInfo ?: return@post
                 info.flags = if (driving) {
@@ -174,6 +188,7 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
     fun triggerEmergencyStop(source: String) {
         setDrivingMode(false)
         mainHandler.post {
+            drawCanvasView?.setDrivingFrameActive(false)
             drawCanvasView?.clearAll()
             hudView?.hideConfirm()
             hudView?.updateStatus("Stopped", "Halted ($source)", false)
@@ -396,14 +411,74 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
 
     // --- Screen capture + AX tree + password blackout + optional SoM ---
 
+    private fun getActiveAppRoot(): AccessibilityNodeInfo? {
+        val direct = rootInActiveWindow
+        if (direct != null) {
+            val directPkg = direct.packageName?.toString()?.lowercase().orEmpty()
+            if (directPkg.isNotEmpty() && directPkg != "com.android.systemui") {
+                return direct
+            }
+        }
+        val windowList = try {
+            windows
+        } catch (_: Exception) {
+            null
+        } ?: return direct
+
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestLayer = Int.MIN_VALUE
+        for (win in windowList) {
+            try {
+                if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val candidate = win.root ?: continue
+                val layer = win.layer
+                if (win.isActive || bestNode == null || layer > bestLayer) {
+                    if (bestNode != null && bestNode !== direct) {
+                        bestNode.recycle()
+                    }
+                    bestNode = candidate
+                    bestLayer = if (win.isActive) Int.MAX_VALUE else layer
+                } else {
+                    candidate.recycle()
+                }
+            } finally {
+                try {
+                    win.recycle()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        if (bestNode != null) {
+            if (direct != null && direct !== bestNode) {
+                direct.recycle()
+            }
+            return bestNode
+        }
+        return direct
+    }
+
+    private fun <T> withActiveRoot(block: (AccessibilityNodeInfo?) -> T): T {
+        val root = getActiveAppRoot()
+        return try {
+            block(root)
+        } finally {
+            try {
+                root?.recycle()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun getAxSnapshot(): Map<String, Any?> {
         val (physW, physH) = getPhysicalScreenSize()
         val (elements, _) = collectElementsAndPasswords()
         replaceLastElements(elements)
-        val pkg = rootInActiveWindow?.packageName?.toString() ?: lastFrontmostPackage
+        val pkg = withActiveRoot { it?.packageName?.toString() } ?: lastFrontmostPackage
         return mapOf(
             "physWidth" to physW,
             "physHeight" to physH,
+            "frameWidth" to lastFrameW,
+            "frameHeight" to lastFrameH,
             "frontmostPackage" to pkg,
             "frontmostApp" to resolveAppLabel(pkg),
             "elements" to serializeElements(elements, physW, physH, lastFrameW, lastFrameH),
@@ -420,7 +495,7 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
             val (physW, physH) = getPhysicalScreenSize()
             val (elements, passwordRects) = collectElementsAndPasswords()
             replaceLastElements(elements)
-            val pkg = rootInActiveWindow?.packageName?.toString() ?: lastFrontmostPackage
+            val pkg = withActiveRoot { it?.packageName?.toString() } ?: lastFrontmostPackage
             val appLabel = resolveAppLabel(pkg)
 
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -476,8 +551,6 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
         jpegQuality: Int,
         callback: (Map<String, Any?>) -> Unit,
     ) {
-        val prevDrawVis = drawCanvasView?.visibility
-        val prevHudVis = hudView?.visibility
         drawCanvasView?.visibility = View.INVISIBLE
         hudView?.visibility = View.INVISIBLE
 
@@ -485,8 +558,8 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
         fun restoreVisibility() {
             if (restored.compareAndSet(false, true)) {
                 mainHandler.post {
-                    if (prevDrawVis != null) drawCanvasView?.visibility = prevDrawVis
-                    if (prevHudVis != null) hudView?.visibility = if (hudVisible) prevHudVis else View.GONE
+                    drawCanvasView?.visibility = View.VISIBLE
+                    hudView?.visibility = if (hudVisible) View.VISIBLE else View.GONE
                 }
             }
         }
@@ -628,13 +701,24 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
 
                         override fun onFailure(errorCode: Int) {
                             restoreVisibility()
+                            // Android API 34 defines ERROR_TAKE_SCREENSHOT_SECURE_WINDOW = 6.
+                            val isSecure = errorCode == 6
+                            val detail = when (errorCode) {
+                                1 -> "internal screenshot error"
+                                2 -> "accessibility access unavailable"
+                                3 -> "screenshot interval too short"
+                                4 -> "invalid display"
+                                5 -> "invalid window"
+                                6 -> "window marked FLAG_SECURE"
+                                else -> "takeScreenshot failed (code $errorCode)"
+                            }
                             mainHandler.post {
                                 callback(
                                     mapOf(
                                         "ok" to false,
-                                        "secureBlocked" to true,
+                                        "secureBlocked" to isSecure,
                                         "errorCode" to errorCode,
-                                        "error" to "takeScreenshot failed (code $errorCode)",
+                                        "error" to detail,
                                         "physWidth" to physW,
                                         "physHeight" to physH,
                                         "frontmostPackage" to pkg,
@@ -702,15 +786,15 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
         val sy = dstH.toFloat() / physH.toFloat()
         val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            color = Color.argb(180, 245, 245, 245)
-            strokeWidth = 1.6f
+            color = Color.argb(190, 229, 229, 229)
+            strokeWidth = 1.5f
         }
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(235, 10, 10, 10)
+            color = Color.parseColor("#0A0A0A")
         }
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#22C55E")
+            color = Color.parseColor("#F5F5F5")
             textSize = (min(dstW, dstH) * 0.022f).coerceIn(11f, 18f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         }
@@ -738,7 +822,7 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
     }
 
     private fun collectElementsAndPasswords(): Pair<List<IndexedElement>, List<Rect>> {
-        val root = rootInActiveWindow ?: return Pair(emptyList(), emptyList())
+        val root = getActiveAppRoot() ?: return Pair(emptyList(), emptyList())
         val (physW, physH) = getPhysicalScreenSize()
         val out = mutableListOf<IndexedElement>()
         val passwordRects = mutableListOf<Rect>()
@@ -969,21 +1053,36 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
                     // Open Skydive scroll convention: positive dy = scroll down (finger drags UP).
                     val dx = (args["dx"] as? Number)?.toFloat() ?: 0f
                     val dy = (args["dy"] as? Number)?.toFloat() ?: 400f
-                    val cx = physW * 0.5f
-                    val cy = physH * 0.52f
+                    val anchorX = (args["x"] as? Number)?.toFloat()
+                    val anchorY = (args["y"] as? Number)?.toFloat()
+                    val marginX = physW * 0.08f
+                    val marginY = physH * 0.12f
+                    val (cx, cy) = if (anchorX != null && anchorY != null) {
+                        val (mx, my) = mapPoint(anchorX, anchorY)
+                        Pair(
+                            mx.coerceIn(marginX, physW - marginX),
+                            my.coerceIn(marginY, physH - marginY),
+                        )
+                    } else {
+                        Pair(physW * 0.5f, physH * 0.52f)
+                    }
                     val swipeY = (physH * 0.24f).coerceIn(160f, 620f)
                     val swipeX = (physW * 0.30f).coerceIn(140f, 440f)
                     val (x1, y1, x2, y2) = if (kotlin.math.abs(dy) >= kotlin.math.abs(dx)) {
+                        val top = (cy - swipeY).coerceAtLeast(marginY)
+                        val bottom = (cy + swipeY).coerceAtMost(physH - marginY)
                         if (dy >= 0f) {
-                            listOf(cx, cy + swipeY, cx, cy - swipeY)
+                            listOf(cx, bottom, cx, top)
                         } else {
-                            listOf(cx, cy - swipeY, cx, cy + swipeY)
+                            listOf(cx, top, cx, bottom)
                         }
                     } else {
+                        val left = (cx - swipeX).coerceAtLeast(marginX)
+                        val right = (cx + swipeX).coerceAtMost(physW - marginX)
                         if (dx >= 0f) {
-                            listOf(cx + swipeX, cy, cx - swipeX, cy)
+                            listOf(right, cy, left, cy)
                         } else {
-                            listOf(cx - swipeX, cy, cx + swipeX, cy)
+                            listOf(left, cy, right, cy)
                         }
                     }
                     dispatchSwipe(x1, y1, x2, y2, 340L) { ok ->
@@ -1004,7 +1103,7 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
                     callback(mapOf("ok" to ok, "via" to "ax-press"))
                 }
 
-                "open" -> {
+                "open", "open_app" -> {
                     val appName = (args["app"] as? String)?.trim().orEmpty()
                     val launched = launchAppByName(appName)
                     if (launched != null) {
@@ -1012,6 +1111,23 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
                     } else {
                         callback(mapOf("ok" to false, "error" to "no_target_app", "detail" to "App '$appName' not found"))
                     }
+                }
+
+                "open_url" -> {
+                    val rawUrl = ((args["url"] as? String) ?: (args["app"] as? String) ?: (args["text"] as? String))
+                        ?.trim()
+                        .orEmpty()
+                    val launched = launchUrl(rawUrl)
+                    if (launched) {
+                        callback(mapOf("ok" to true, "via" to "ax-press", "launched" to rawUrl))
+                    } else {
+                        callback(mapOf("ok" to false, "error" to "bad_command", "detail" to "Could not open URL '$rawUrl'"))
+                    }
+                }
+
+                "close_app" -> {
+                    val ok = performGlobalAction(GLOBAL_ACTION_HOME)
+                    callback(mapOf("ok" to ok, "via" to "ax-press"))
                 }
 
                 "get_installed_apps" -> {
@@ -1065,6 +1181,57 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun findFirstEditableNode(root: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
+        if (root == null || depth > 24) return null
+        if (root.isEditable && !root.isPassword && root.isVisibleToUser) {
+            return AccessibilityNodeInfo.obtain(root)
+        }
+        val count = root.childCount
+        for (i in 0 until count) {
+            val child = root.getChild(i) ?: continue
+            val found = try {
+                findFirstEditableNode(child, depth + 1)
+            } finally {
+                child.recycle()
+            }
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun performImeEnter(target: AccessibilityNodeInfo?): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || target == null) return false
+        return try {
+            target.refresh()
+            target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun applyPasteFallback(target: AccessibilityNodeInfo, text: String): Boolean {
+        if (target.isPassword) return false
+        return try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            val previous = cm.primaryClip
+            cm.setPrimaryClip(ClipData.newPlainText("voidchat_skydive", text))
+            val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            mainHandler.postDelayed({
+                try {
+                    if (previous != null) {
+                        cm.setPrimaryClip(previous)
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        cm.clearPrimaryClip()
+                    }
+                } catch (_: Exception) {
+                }
+            }, 150L)
+            pasted
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun typeText(
         text: String,
         elemN: Int?,
@@ -1077,14 +1244,23 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
             val bundle = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
-            val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle)
+            val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle) ||
+                applyPasteFallback(target, text)
             if (ok && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 mainHandler.postDelayed({
-                    try {
-                        target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-                    } catch (_: Exception) {
+                    withActiveRoot { root ->
+                        val activeInput = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                        if (activeInput != null) {
+                            try {
+                                performImeEnter(activeInput)
+                            } finally {
+                                activeInput.recycle()
+                            }
+                        } else {
+                            performImeEnter(target)
+                        }
                     }
-                }, 80L)
+                }, 120L)
             }
             return ok
         }
@@ -1099,32 +1275,79 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
                         return
                     }
                 }
-                // Tap the field first to focus, then set text on focused input.
+                // Tap the field first to focus, then set text on focused input (or refreshed node).
                 dispatchTap(el.bounds.exactCenterX(), el.bounds.exactCenterY(), 50L) {
                     mainHandler.postDelayed({
-                        val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                        val ok = applySetText(focused)
-                        focused?.recycle()
+                        val ok = withActiveRoot { root ->
+                            val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                            if (focused != null) {
+                                try {
+                                    applySetText(focused)
+                                } finally {
+                                    focused.recycle()
+                                }
+                            } else if (node != null && try { node.refresh() } catch (_: Exception) { false }) {
+                                applySetText(node)
+                            } else {
+                                val fallbackEditable = findFirstEditableNode(root)
+                                if (fallbackEditable != null) {
+                                    try {
+                                        applySetText(fallbackEditable)
+                                    } finally {
+                                        fallbackEditable.recycle()
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                        }
                         callback(mapOf("ok" to ok, "via" to "ax-insert"))
-                    }, 180L)
+                    }, 220L)
                 }
                 return
             }
         }
 
-        val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (focused != null) {
-            val ok = applySetText(focused)
-            focused.recycle()
-            callback(mapOf("ok" to ok, "via" to "ax-insert"))
+        val focusedOk = withActiveRoot { root ->
+            val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focused != null) {
+                try {
+                    applySetText(focused)
+                } finally {
+                    focused.recycle()
+                }
+            } else {
+                null
+            }
+        }
+        if (focusedOk != null) {
+            callback(mapOf("ok" to focusedOk, "via" to "ax-insert"))
             return
         }
 
-        // Last resort: find first visible editable element in snapshot.
+        // Fallback: first visible editable element from snapshot.
         val firstEditable = lastElements.firstOrNull { it.editable }
         if (firstEditable?.node != null && try { firstEditable.node.refresh() } catch (_: Exception) { false }) {
             val ok = applySetText(firstEditable.node)
             callback(mapOf("ok" to ok, "via" to "ax-insert"))
+            return
+        }
+
+        // Final fallback: fresh editable scan across active window root.
+        val scannedEditableOk = withActiveRoot { root ->
+            val editable = findFirstEditableNode(root)
+            if (editable != null) {
+                try {
+                    applySetText(editable)
+                } finally {
+                    editable.recycle()
+                }
+            } else {
+                null
+            }
+        }
+        if (scannedEditableOk != null) {
+            callback(mapOf("ok" to scannedEditableOk, "via" to "ax-insert"))
             return
         }
 
@@ -1140,8 +1363,11 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
             "home", "super", "super_l", "cmd+h", "meta+h" ->
                 performGlobalAction(GLOBAL_ACTION_HOME)
 
-            "recents", "overview", "cmd+tab", "alt+tab" ->
+            "recents", "overview", "app_switcher", "cmd+tab", "alt+tab" ->
                 performGlobalAction(GLOBAL_ACTION_RECENTS)
+
+            "close_app" ->
+                performGlobalAction(GLOBAL_ACTION_HOME)
 
             "notifications", "notification_shade" ->
                 performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
@@ -1149,39 +1375,65 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
             "quick_settings" ->
                 performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
 
-            "return", "enter", "kp_enter" -> {
-                val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                val ok = if (focused != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-                } else {
-                    false
+            "return", "enter", "kp_enter", "search", "go", "done", "send", "submit" -> {
+                withActiveRoot { root ->
+                    val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    if (focused != null) {
+                        try {
+                            performImeEnter(focused)
+                        } finally {
+                            focused.recycle()
+                        }
+                    } else {
+                        val editable = findFirstEditableNode(root)
+                        if (editable != null) {
+                            try {
+                                performImeEnter(editable)
+                            } finally {
+                                editable.recycle()
+                            }
+                        } else {
+                            false
+                        }
+                    }
                 }
-                focused?.recycle()
-                ok
             }
 
             "ctrl+a", "cmd+a" -> {
-                val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                val len = focused?.text?.length ?: 0
-                val args = Bundle().apply {
-                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
-                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
+                withActiveRoot { root ->
+                    val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    if (focused == null) return@withActiveRoot false
+                    try {
+                        val len = focused.text?.length ?: 0
+                        val args = Bundle().apply {
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
+                        }
+                        focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
+                    } finally {
+                        focused.recycle()
+                    }
                 }
-                val ok = focused?.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args) ?: false
-                focused?.recycle()
-                ok
             }
 
             "backspace", "delete" -> {
-                val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                val cur = focused?.text?.toString().orEmpty()
-                val next = if (cur.isNotEmpty()) cur.dropLast(1) else ""
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next)
+                withActiveRoot { root ->
+                    val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    if (focused == null || focused.isPassword) {
+                        focused?.recycle()
+                        return@withActiveRoot false
+                    }
+                    try {
+                        val cur = focused.text?.toString().orEmpty()
+                        val next = if (cur.isNotEmpty()) cur.dropLast(1) else ""
+                        val args = Bundle().apply {
+                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next)
+                        }
+                        focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    } finally {
+                        focused.recycle()
+                    }
                 }
-                val ok = focused?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) ?: false
-                focused?.recycle()
-                ok
             }
 
             else -> false
@@ -1241,11 +1493,95 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
         if (!dispatched) done(false)
     }
 
+    private fun launchUrl(rawUrl: String): Boolean {
+        if (rawUrl.isEmpty()) return false
+        val uri = try {
+            Uri.parse(rawUrl)
+        } catch (_: Exception) {
+            return false
+        }
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme != "http" && scheme != "https") return false
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val chromePkg = "com.android.chrome"
+        if (packageManager.getLaunchIntentForPackage(chromePkg) != null) {
+            intent.setPackage(chromePkg)
+            try {
+                startActivity(intent)
+                return true
+            } catch (_: Exception) {
+                intent.setPackage(null)
+            }
+        }
+        return try {
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun launchAppByName(rawQuery: String): String? {
         val query = rawQuery.trim().lowercase()
         if (query.isEmpty()) return null
+        val normQuery = query.replace(Regex("[^a-z0-9]"), "")
 
         val pm = packageManager
+
+        // 1) Direct package name launch (e.g. com.android.chrome)
+        if (query.contains('.')) {
+            val directIntent = pm.getLaunchIntentForPackage(rawQuery.trim())
+            if (directIntent != null) {
+                directIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                return try {
+                    startActivity(directIntent)
+                    resolveAppLabel(rawQuery.trim()) ?: rawQuery.trim()
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+
+        // 2) Well-known Android package aliases for fast deterministic lookup
+        val knownAliases = mapOf(
+            "chrome" to listOf("com.android.chrome", "com.chrome.beta", "com.chrome.dev"),
+            "googlechrome" to listOf("com.android.chrome"),
+            "browser" to listOf("com.android.chrome", "org.mozilla.firefox", "com.brave.browser"),
+            "whatsapp" to listOf("com.whatsapp", "com.whatsapp.w4b"),
+            "instagram" to listOf("com.instagram.android"),
+            "insta" to listOf("com.instagram.android"),
+            "youtube" to listOf("com.google.android.youtube"),
+            "yt" to listOf("com.google.android.youtube"),
+            "settings" to listOf("com.android.settings"),
+            "gmail" to listOf("com.google.android.gm"),
+            "mail" to listOf("com.google.android.gm"),
+            "maps" to listOf("com.google.android.apps.maps"),
+            "googlemaps" to listOf("com.google.android.apps.maps"),
+            "playstore" to listOf("com.android.vending"),
+            "play" to listOf("com.android.vending"),
+            "phone" to listOf("com.google.android.dialer", "com.android.dialer", "com.samsung.android.dialer"),
+            "dialer" to listOf("com.google.android.dialer", "com.android.dialer", "com.samsung.android.dialer"),
+            "messages" to listOf("com.google.android.apps.messaging", "com.android.mms", "com.samsung.android.messaging"),
+            "sms" to listOf("com.google.android.apps.messaging", "com.android.mms"),
+            "clock" to listOf("com.google.android.deskclock", "com.android.deskclock", "com.sec.android.app.clockpackage"),
+            "alarm" to listOf("com.google.android.deskclock", "com.android.deskclock"),
+            "calculator" to listOf("com.google.android.calculator", "com.android.calculator2", "com.sec.android.app.popupcalculator"),
+            "calendar" to listOf("com.google.android.calendar", "com.samsung.android.calendar"),
+            "photos" to listOf("com.google.android.apps.photos"),
+            "gallery" to listOf("com.google.android.apps.photos", "com.sec.android.gallery3d", "com.miui.gallery"),
+            "files" to listOf("com.google.android.apps.nbu.files", "com.android.documentsui"),
+            "camera" to listOf("com.google.android.GoogleCamera", "com.android.camera", "com.sec.android.app.camera", "com.oneplus.camera"),
+            "spotify" to listOf("com.spotify.music"),
+            "telegram" to listOf("org.telegram.messenger"),
+            "discord" to listOf("com.discord"),
+            "reddit" to listOf("com.reddit.frontpage"),
+            "x" to listOf("com.twitter.android"),
+            "twitter" to listOf("com.twitter.android"),
+            "voidchat" to listOf(packageName),
+        )
+
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val activities = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0))
@@ -1254,27 +1590,42 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
             pm.queryIntentActivities(mainIntent, 0)
         }
 
-        // Exact label match -> prefix -> contains -> package match
         val candidates = activities.map { info ->
             val label = info.loadLabel(pm)?.toString()?.trim().orEmpty()
-            Triple(label, label.lowercase(), info.activityInfo.packageName)
+            val labelLower = label.lowercase()
+            val labelNorm = labelLower.replace(Regex("[^a-z0-9]"), "")
+            Quadruple(label, labelLower, labelNorm, info.activityInfo.packageName)
         }
 
-        val match = candidates.firstOrNull { it.second == query }
-            ?: candidates.firstOrNull { it.second.startsWith(query) }
-            ?: candidates.firstOrNull { it.second.contains(query) }
-            ?: candidates.firstOrNull { it.third.lowercase().contains(query) }
-            ?: return null
+        val aliasPkgs = knownAliases[normQuery].orEmpty()
+        val aliasMatch = aliasPkgs.firstNotNullOfOrNull { pkg ->
+            candidates.firstOrNull { it.pkg == pkg }
+        }
 
-        val launchIntent = pm.getLaunchIntentForPackage(match.third) ?: return null
+        val match = candidates.firstOrNull { it.lower == query || (normQuery.isNotEmpty() && it.norm == normQuery) }
+            ?: aliasMatch
+            ?: candidates.firstOrNull { it.lower.startsWith(query) || (normQuery.isNotEmpty() && it.norm.startsWith(normQuery)) }
+            ?: candidates.firstOrNull { it.lower.split(Regex("\\s+")).any { tok -> tok == query } }
+            ?: candidates.firstOrNull { it.lower.contains(query) || (normQuery.isNotEmpty() && it.norm.contains(normQuery)) }
+            ?: candidates.firstOrNull { it.pkg.lowercase().contains(query) }
+
+        val targetPkg = match?.pkg ?: aliasPkgs.firstOrNull { pm.getLaunchIntentForPackage(it) != null } ?: return null
+        val launchIntent = pm.getLaunchIntentForPackage(targetPkg) ?: return null
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         return try {
             startActivity(launchIntent)
-            match.first.ifEmpty { match.third }
+            match?.label?.ifEmpty { targetPkg } ?: (resolveAppLabel(targetPkg) ?: targetPkg)
         } catch (_: Exception) {
             null
         }
     }
+
+    private data class Quadruple(
+        val label: String,
+        val lower: String,
+        val norm: String,
+        val pkg: String,
+    )
 
     private fun listLaunchableAppNames(): List<String> {
         val pm = packageManager
@@ -1339,17 +1690,17 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
     }
 
     private fun parseColor(raw: String?): Int {
-        if (raw.isNullOrBlank()) return Color.parseColor("#F5F5F5")
+        if (raw.isNullOrBlank()) return Color.parseColor("#E5E5E5")
         val trimmed = raw.trim().lowercase()
         val named = when (trimmed) {
             "red" -> "#EF4444"
             "orange" -> "#F97316"
             "yellow" -> "#EAB308"
             "green", "mint" -> "#22C55E"
-            "teal", "cyan" -> "#06B6D4"
+            "teal", "cyan" -> "#E5E5E5"
             "blue" -> "#3B82F6"
-            "indigo", "purple" -> "#8B5CF6"
-            "pink" -> "#EC4899"
+            "indigo", "purple" -> "#E5E5E5"
+            "pink" -> "#E5E5E5"
             "gray", "grey" -> "#8E8E93"
             "black" -> "#0A0A0A"
             "white" -> "#F5F5F5"
@@ -1358,7 +1709,7 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
         return try {
             Color.parseColor(named)
         } catch (_: Exception) {
-            Color.parseColor("#F5F5F5")
+            Color.parseColor("#E5E5E5")
         }
     }
 

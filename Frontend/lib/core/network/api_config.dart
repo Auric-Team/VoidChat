@@ -19,6 +19,13 @@ abstract final class ApiConfig {
     return wsUri.toString();
   }
 
+  static String get skydiveWsUrl {
+    final uri = Uri.parse(baseUrl);
+    final wsScheme = uri.scheme == 'https' ? 'wss' : 'ws';
+    final wsUri = uri.replace(scheme: wsScheme, path: '/ws/skydive');
+    return wsUri.toString();
+  }
+
   static String mediaUrl(String mediaId) => '$baseUrl/api/media/$mediaId';
 
   static String resolveUrl(String raw) {

@@ -6,23 +6,23 @@ import 'package:flutter/services.dart';
 import '../../../app/theme/void_colors.dart';
 import '../../../core/skydive/skydive_controller.dart';
 
-/// Signature OLED monochrome geometric Bot Orb for VoidChat Skydive.
+/// Minimalist OLED monochrome geometric Skydive signal mark.
 ///
-/// Sits cleanly on the Chats homescreen:
-/// - Single tap activates / opens Skydive Studio.
-/// - Long-press activates immediate voice listening.
-/// - Subtle orbital ring pulse when active, listening, or awaiting approval.
+/// Architectural replacement for cartoonish robot faces/glow orbs:
+/// - Crisp 1px hairline circular frame
+/// - 3 centered vertical acoustic/command bars (subtle phase motion only when active/listening)
+/// - Functional corner status dot when connected, active, or awaiting confirmation.
 class VoidBotOrb extends StatefulWidget {
   const VoidBotOrb({
     super.key,
     required this.onTap,
     this.onLongPress,
-    this.size = 56,
+    this.size = 34,
     this.isConnected = false,
     this.isActive = false,
     this.isListening = false,
     this.needsAttention = false,
-    this.tooltip = 'Skydive Agent',
+    this.tooltip = 'Skydive',
   });
 
   final VoidCallback onTap;
@@ -50,7 +50,7 @@ class _VoidBotOrbState extends State<VoidBotOrb>
     super.initState();
     _pulse = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1800),
+      duration: const Duration(milliseconds: 1200),
     );
     if (_shouldAnimate) {
       _pulse.repeat();
@@ -77,11 +77,15 @@ class _VoidBotOrbState extends State<VoidBotOrb>
   @override
   Widget build(BuildContext context) {
     final c = VoidColors.of(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
-    final Color? statusDotColor = widget.needsAttention
+    final borderColor = widget.needsAttention
         ? c.destructive
-        : (widget.isListening || widget.isActive || widget.isConnected
+        : ((widget.isActive || widget.isListening)
+            ? c.inkPrimary
+            : c.borderStrong);
+    final barColor = widget.needsAttention ? c.destructive : c.inkPrimary;
+    final dotColor = widget.needsAttention
+        ? c.destructive
+        : ((widget.isActive || widget.isListening || widget.isConnected)
             ? c.online
             : null);
 
@@ -90,42 +94,74 @@ class _VoidBotOrbState extends State<VoidBotOrb>
       child: Semantics(
         button: true,
         label: widget.tooltip,
-        child: GestureDetector(
-          onTap: () {
-            HapticFeedback.mediumImpact();
-            widget.onTap();
-          },
-          onLongPress: widget.onLongPress == null
-              ? null
-              : () {
-                  HapticFeedback.heavyImpact();
-                  widget.onLongPress!();
-                },
-          child: SizedBox(
-            width: widget.size + 8,
-            height: widget.size + 8,
-            child: AnimatedBuilder(
-              animation: _pulse,
-              builder: (_, _) {
-                return CustomPaint(
-                  painter: _VoidBotOrbPainter(
-                    phase: _pulse.value,
-                    isAnimating: _shouldAnimate,
-                    isListening: widget.isListening,
-                    needsAttention: widget.needsAttention,
-                    isDark: isDark,
-                    coreColor: isDark ? c.surface1 : c.accent,
-                    ringColor: widget.needsAttention
-                        ? c.destructive
-                        : (widget.isActive || widget.isListening
-                            ? c.online
-                            : c.borderStrong),
-                    inkColor: isDark ? c.inkPrimary : c.accentInk,
-                    accentDotColor: statusDotColor,
-                    canvasColor: c.canvas,
+        child: Material(
+          color: c.surface2,
+          shape: CircleBorder(
+            side: BorderSide(color: borderColor, width: 1),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () {
+              HapticFeedback.selectionClick();
+              widget.onTap();
+            },
+            onLongPress: widget.onLongPress == null
+                ? null
+                : () {
+                    HapticFeedback.mediumImpact();
+                    widget.onLongPress!();
+                  },
+            child: SizedBox(
+              width: widget.size,
+              height: widget.size,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  AnimatedBuilder(
+                    animation: _pulse,
+                    builder: (_, _) {
+                      final t = _pulse.value * math.pi * 2;
+                      final unit = widget.size * 0.14;
+                      final h1 = _shouldAnimate
+                          ? unit * (1.2 + 0.9 * math.sin(t).abs())
+                          : unit * 1.4;
+                      final h2 = _shouldAnimate
+                          ? unit * (2.0 + 1.1 * math.sin(t + 1.1).abs())
+                          : unit * 2.5;
+                      final h3 = _shouldAnimate
+                          ? unit * (1.2 + 0.9 * math.sin(t + 2.2).abs())
+                          : unit * 1.4;
+                      final barW = (widget.size * 0.07).clamp(1.8, 3.0);
+                      final gap = (widget.size * 0.075).clamp(2.0, 4.0);
+
+                      return Row(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          _SignalBar(width: barW, height: h1, color: barColor),
+                          SizedBox(width: gap),
+                          _SignalBar(width: barW, height: h2, color: barColor),
+                          SizedBox(width: gap),
+                          _SignalBar(width: barW, height: h3, color: barColor),
+                        ],
+                      );
+                    },
                   ),
-                );
-              },
+                  if (dotColor != null && widget.size >= 30)
+                    Positioned(
+                      right: widget.size * 0.14,
+                      top: widget.size * 0.14,
+                      child: Container(
+                        width: (widget.size * 0.16).clamp(4.5, 6.5),
+                        height: (widget.size * 0.16).clamp(4.5, 6.5),
+                        decoration: BoxDecoration(
+                          color: dotColor,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
         ),
@@ -134,163 +170,31 @@ class _VoidBotOrbState extends State<VoidBotOrb>
   }
 }
 
-class _VoidBotOrbPainter extends CustomPainter {
-  const _VoidBotOrbPainter({
-    required this.phase,
-    required this.isAnimating,
-    required this.isListening,
-    required this.needsAttention,
-    required this.isDark,
-    required this.coreColor,
-    required this.ringColor,
-    required this.inkColor,
-    required this.accentDotColor,
-    required this.canvasColor,
+class _SignalBar extends StatelessWidget {
+  const _SignalBar({
+    required this.width,
+    required this.height,
+    required this.color,
   });
 
-  final double phase;
-  final bool isAnimating;
-  final bool isListening;
-  final bool needsAttention;
-  final bool isDark;
-  final Color coreColor;
-  final Color ringColor;
-  final Color inkColor;
-  final Color? accentDotColor;
-  final Color canvasColor;
+  final double width;
+  final double height;
+  final Color color;
 
   @override
-  void paint(Canvas canvas, Size size) {
-    final center = Offset(size.width / 2, size.height / 2);
-    final orbRadius = (math.min(size.width, size.height) - 8) / 2;
-
-    // 1. Subtle breathing radar halo when active/listening/needs attention.
-    if (isAnimating) {
-      final haloRadius = orbRadius + (phase * 6.5);
-      final haloAlpha = ((1.0 - phase) * 0.55).clamp(0.0, 1.0);
-      final haloPaint = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.25
-        ..color = ringColor.withValues(alpha: haloAlpha);
-      canvas.drawCircle(center, haloRadius, haloPaint);
-    }
-
-    // 2. Solid monochrome core circle.
-    final corePaint = Paint()
-      ..style = PaintingStyle.fill
-      ..color = coreColor;
-    canvas.drawCircle(center, orbRadius, corePaint);
-
-    // 3. Outer 1.25px crisp hairline ring.
-    final outerRing = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.35
-      ..color = ringColor;
-    canvas.drawCircle(center, orbRadius, outerRing);
-
-    // 4. Inner segmented orbital precision arc.
-    final arcPaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.0
-      ..strokeCap = StrokeCap.round
-      ..color = inkColor.withValues(alpha: 0.24);
-    final innerRect = Rect.fromCircle(center: center, radius: orbRadius * 0.78);
-    final spin = isAnimating ? phase * math.pi * 2 : 0.0;
-    canvas.drawArc(innerRect, spin - 0.6, 1.5, false, arcPaint);
-    canvas.drawArc(innerRect, spin + math.pi - 0.6, 1.5, false, arcPaint);
-
-    // 5. Minimalist geometric Bot Visor + Twin Aperture Eyes + Antenna Spark.
-    final visorW = orbRadius * 1.08;
-    final visorH = orbRadius * 0.66;
-    final visorRect = RRect.fromRectAndRadius(
-      Rect.fromCenter(
-        center: Offset(center.dx, center.dy + orbRadius * 0.06),
-        width: visorW,
-        height: visorH,
+  Widget build(BuildContext context) {
+    return Container(
+      width: width,
+      height: height,
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(width),
       ),
-      Radius.circular(visorH * 0.48),
     );
-    final visorStroke = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5
-      ..color = inkColor;
-    canvas.drawRRect(visorRect, visorStroke);
-
-    // Top antenna stem + dot
-    final stemBottom = visorRect.top;
-    final stemTop = visorRect.top - orbRadius * 0.22;
-    canvas.drawLine(
-      Offset(center.dx, stemBottom),
-      Offset(center.dx, stemTop),
-      Paint()
-        ..strokeWidth = 1.3
-        ..strokeCap = StrokeCap.round
-        ..color = inkColor.withValues(alpha: 0.85),
-    );
-    canvas.drawCircle(
-      Offset(center.dx, stemTop - 1.5),
-      orbRadius * 0.08,
-      Paint()..color = isListening ? ringColor : inkColor,
-    );
-
-    // Twin monochrome aperture eyes (elongate slightly when listening).
-    final eyeOffsetX = visorW * 0.22;
-    final eyeY = visorRect.center.dy;
-    final eyeW = orbRadius * 0.14;
-    final eyeH = isListening
-        ? orbRadius * (0.18 + 0.1 * math.sin(phase * math.pi * 2).abs())
-        : orbRadius * 0.20;
-    final eyePaint = Paint()
-      ..style = PaintingStyle.fill
-      ..color = needsAttention ? ringColor : inkColor;
-
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromCenter(
-          center: Offset(center.dx - eyeOffsetX, eyeY),
-          width: eyeW,
-          height: eyeH,
-        ),
-        Radius.circular(eyeW),
-      ),
-      eyePaint,
-    );
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromCenter(
-          center: Offset(center.dx + eyeOffsetX, eyeY),
-          width: eyeW,
-          height: eyeH,
-        ),
-        Radius.circular(eyeW),
-      ),
-      eyePaint,
-    );
-
-    // 6. Crisp functional status dot at top-right when connected/active.
-    if (accentDotColor != null) {
-      final dotPos = Offset(
-        center.dx + orbRadius * 0.72,
-        center.dy - orbRadius * 0.72,
-      );
-      canvas.drawCircle(dotPos, 5.2, Paint()..color = canvasColor);
-      canvas.drawCircle(dotPos, 3.6, Paint()..color = accentDotColor!);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _VoidBotOrbPainter old) {
-    return old.phase != phase ||
-        old.isAnimating != isAnimating ||
-        old.isListening != isListening ||
-        old.needsAttention != needsAttention ||
-        old.coreColor != coreColor ||
-        old.ringColor != ringColor ||
-        old.accentDotColor != accentDotColor;
   }
 }
 
-/// Touch-transparent in-app Guide/Draw overlay for iOS and non-Accessibility sessions.
+/// Touch-transparent in-app Guide/Draw overlay using restrained monochrome/functional hairlines.
 class SkydiveInAppOverlay extends StatelessWidget {
   const SkydiveInAppOverlay({
     super.key,
@@ -318,16 +222,13 @@ class _SkydiveInAppOverlayPainter extends CustomPainter {
   final List<SkydiveInAppMark> marks;
 
   Color _parseColor(String? raw) {
-    if (raw == null || raw.trim().isEmpty) return const Color(0xFF22C55E);
+    if (raw == null || raw.trim().isEmpty) return const Color(0xFFE5E5E5);
     final t = raw.trim().toLowerCase();
     return switch (t) {
       'red' => const Color(0xFFEF4444),
       'green' || 'mint' => const Color(0xFF22C55E),
-      'blue' => const Color(0xFF3B82F6),
-      'yellow' => const Color(0xFFEAB308),
-      'orange' => const Color(0xFFF97316),
       'white' => const Color(0xFFF5F5F5),
-      _ => _tryHex(t) ?? const Color(0xFF22C55E),
+      _ => _tryHex(t) ?? const Color(0xFFE5E5E5),
     };
   }
 
@@ -352,11 +253,11 @@ class _SkydiveInAppOverlayPainter extends CustomPainter {
       final color = _parseColor(m.colorHex);
       final stroke = Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.2
+        ..strokeWidth = 1.75
         ..color = color;
       final fill = Paint()
         ..style = PaintingStyle.fill
-        ..color = color.withValues(alpha: 0.14);
+        ..color = color.withValues(alpha: 0.08);
 
       switch (m.shape) {
         case 'rect':
@@ -364,7 +265,7 @@ class _SkydiveInAppOverlayPainter extends CustomPainter {
         case 'highlight':
           final rect = RRect.fromRectAndRadius(
             Rect.fromLTWH(m.x * sx, m.y * sy, m.w * sx, m.h * sy),
-            const Radius.circular(10),
+            const Radius.circular(8),
           );
           canvas.drawRRect(rect, fill);
           canvas.drawRRect(rect, stroke);
@@ -382,8 +283,13 @@ class _SkydiveInAppOverlayPainter extends CustomPainter {
           );
         default:
           final rect = RRect.fromRectAndRadius(
-            Rect.fromLTWH(m.x * sx, m.y * sy, math.max(m.w * sx, 80), math.max(m.h * sy, 40)),
-            const Radius.circular(10),
+            Rect.fromLTWH(
+              m.x * sx,
+              m.y * sy,
+              math.max(m.w * sx, 80),
+              math.max(m.h * sy, 40),
+            ),
+            const Radius.circular(8),
           );
           canvas.drawRRect(rect, fill);
           canvas.drawRRect(rect, stroke);

@@ -76,7 +76,7 @@ class VoidSkydiveForegroundService : Service() {
                 acquireBoundedWakeLock()
                 val notification = buildNotification(status, task)
                 startForegroundSafe(notification, voiceActive)
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
         return START_NOT_STICKY

@@ -45,16 +45,26 @@ class VoidSkydiveAudioPlayer {
     fun stop() {
         running.set(false)
         queue.clear()
-        worker?.interrupt()
-        worker = null
+        val currentTrack = track
+        track = null
         try {
-            track?.pause()
-            track?.flush()
-            track?.stop()
-            track?.release()
+            currentTrack?.pause()
+            currentTrack?.flush()
+            currentTrack?.stop()
         } catch (_: Exception) {
         }
-        track = null
+        val currentWorker = worker
+        worker = null
+        currentWorker?.interrupt()
+        try {
+            currentWorker?.join(250L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        try {
+            currentTrack?.release()
+        } catch (_: Exception) {
+        }
     }
 
     private fun ensureStarted() {

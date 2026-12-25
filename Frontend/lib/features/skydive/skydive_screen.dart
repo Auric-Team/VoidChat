@@ -3,17 +3,18 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../../app/theme/void_colors.dart';
 import '../../app/theme/void_components.dart';
 import '../../app/theme/void_typography.dart';
+import '../../core/permissions/permission_service.dart';
 import '../../core/skydive/skydive_controller.dart';
 import '../../core/skydive/skydive_protocol.dart';
 import 'skydive_sheets.dart';
 import 'widgets/void_bot_orb.dart';
 
-/// VoidChat Skydive Command Studio — minimal OLED monochrome control surface
-/// summoned from the Chats homescreen Bot Orb.
+/// Pure OLED monochrome VoidChat Skydive agent command console.
 class SkydiveScreen extends ConsumerStatefulWidget {
   const SkydiveScreen({
     super.key,
@@ -32,6 +33,9 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
   final _scrollCtrl = ScrollController();
   SkydiveController? _skydiveCtrl;
 
+  bool _micGranted = false;
+  bool _overlayGranted = false;
+
   @override
   void initState() {
     super.initState();
@@ -41,7 +45,10 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
       if (!mounted) return;
       final ctrl = _skydiveCtrl!;
       ctrl.setStudioForeground(true);
-      await ctrl.refreshNativeStatus();
+      await Future.wait(<Future<void>>[
+        ctrl.refreshNativeStatus(),
+        _refreshLocalPermissions(),
+      ]);
       if (!mounted) return;
       final current = ref.read(skydiveControllerProvider);
       if (!current.isConnected) {
@@ -68,9 +75,24 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
     if (state == AppLifecycleState.resumed) {
       ctrl.setStudioForeground(true);
       unawaited(ctrl.refreshNativeStatus());
+      unawaited(_refreshLocalPermissions());
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       ctrl.setStudioForeground(false);
+    }
+  }
+
+  Future<void> _refreshLocalPermissions() async {
+    try {
+      final mic = await Permission.microphone.status;
+      final overlay = await Permission.systemAlertWindow.status;
+      if (!mounted) return;
+      setState(() {
+        _micGranted = mic.isGranted || mic.isLimited;
+        _overlayGranted = overlay.isGranted;
+      });
+    } catch (_) {
+      // Desktop / test environments without permission channel.
     }
   }
 
@@ -78,7 +100,7 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
     final text = _promptCtrl.text.trim();
     if (text.isEmpty) return;
     _promptCtrl.clear();
-    HapticFeedback.lightImpact();
+    HapticFeedback.selectionClick();
     await ref.read(skydiveControllerProvider.notifier).sendPrompt(text);
     _scrollToBottom();
   }
@@ -139,14 +161,14 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
       _ => c.inkMuted,
     };
 
+    final relayMode = state.relayInfo?.mode ?? state.relayInfo?.provider;
     final subtitle = state.isConnected
-        ? '${state.brainLabel} · ${state.activeProvider ?? state.settings.engine.label}'
+        ? '${state.brainLabel} · ${relayMode ?? state.activeProvider ?? state.settings.engine.label}'
         : (state.connectionStatus == SkydiveConnectionStatus.connecting
             ? 'Connecting...'
-            : 'Offline · ${state.settings.engine.label}');
-
-    final needsAndroidAccessibility = state.nativeStatus.isAndroid &&
-        !state.nativeStatus.accessibilityConnected;
+            : (relayMode != null
+                ? 'Offline · $relayMode'
+                : 'Offline · ${state.settings.engine.label}'));
 
     return Scaffold(
       appBar: AppBar(
@@ -154,14 +176,14 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
         title: Row(
           children: [
             VoidBotOrb(
-              size: 28,
+              size: 30,
               isConnected: state.isConnected,
               isActive: state.isTaskActive,
               isListening: state.isRecordingVoice,
               needsAttention: state.pendingConfirm != null,
               onTap: () => unawaited(ctrl.connect()),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 10),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -192,7 +214,10 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: VoidTypography.micro.copyWith(
-                      color: c.inkSecondary,
+                      color: c.inkMuted,
+                      fontFeatures: const <FontFeature>[
+                        FontFeature.tabularFigures(),
+                      ],
                     ),
                   ),
                 ],
@@ -207,16 +232,16 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
                   ? Icons.picture_in_picture_alt_rounded
                   : Icons.picture_in_picture_alt_outlined,
               tooltip: state.hudPinned
-                  ? 'Hide floating orb over apps'
-                  : 'Pin floating orb over apps',
+                  ? 'Hide overlay bar'
+                  : 'Pin overlay bar',
               color: state.hudPinned ? c.online : c.inkSecondary,
               size: 36,
-              iconSize: 19,
+              iconSize: 18,
               onPressed: () => unawaited(ctrl.toggleHudPinned()),
             ),
           VoidIconButton(
             icon: Icons.terminal_rounded,
-            tooltip: 'Protocol trace',
+            tooltip: 'Trace',
             size: 36,
             iconSize: 18,
             onPressed: _openTrace,
@@ -225,14 +250,14 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
             icon: Icons.history_rounded,
             tooltip: 'History',
             size: 36,
-            iconSize: 19,
+            iconSize: 18,
             onPressed: _openHistory,
           ),
           VoidIconButton(
             icon: Icons.tune_rounded,
-            tooltip: 'Skydive settings',
+            tooltip: 'Settings',
             size: 36,
-            iconSize: 19,
+            iconSize: 18,
             onPressed: _openSettings,
           ),
           const SizedBox(width: VoidSpacing.xs),
@@ -240,48 +265,46 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
       ),
       body: Column(
         children: [
-          // --- 3-Mode Segmented Control: Dry-Run | Guide | Drive ---
+          // 3-Mode monochrome segmented switcher: Dry-Run | Guide | Drive
           Padding(
             padding: const EdgeInsets.fromLTRB(
               VoidSpacing.lg,
-              VoidSpacing.md,
+              VoidSpacing.sm + 2,
               VoidSpacing.lg,
               VoidSpacing.sm,
             ),
             child: Container(
-              padding: const EdgeInsets.all(4),
+              padding: const EdgeInsets.all(3),
               decoration: BoxDecoration(
                 color: c.surface1,
-                borderRadius: VoidRadii.mdAll,
+                borderRadius: VoidRadii.pillAll,
                 border: Border.all(color: c.border),
               ),
               child: Row(
                 children: SkydiveMode.values.map((m) {
                   final selected = state.settings.mode == m;
                   return Expanded(
-                    child: InkWell(
-                      borderRadius: VoidRadii.smAll,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
                       onTap: () {
                         HapticFeedback.selectionClick();
                         unawaited(ctrl.setMode(m));
                       },
-                      child: Container(
-                        height: 34,
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 140),
+                        height: 32,
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
-                          color: selected ? c.surface3 : Colors.transparent,
-                          borderRadius: VoidRadii.smAll,
-                          border: selected
-                              ? Border.all(color: c.borderStrong)
-                              : null,
+                          color: selected ? c.accent : Colors.transparent,
+                          borderRadius: VoidRadii.pillAll,
                         ),
                         child: Text(
                           m.label,
-                          style: VoidTypography.meta.copyWith(
-                            color: selected ? c.inkPrimary : c.inkSecondary,
+                          style: VoidTypography.micro.copyWith(
+                            color: selected ? c.accentInk : c.inkSecondary,
                             fontWeight:
-                                selected ? FontWeight.w600 : FontWeight.w500,
-                            fontSize: 13,
+                                selected ? FontWeight.w700 : FontWeight.w500,
+                            fontSize: 12,
                           ),
                         ),
                       ),
@@ -292,7 +315,63 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
             ),
           ),
 
-          // --- Connection Error Banner (if unreachable) ---
+          // Compact one-tap permission readiness strip (Android only)
+          if (state.nativeStatus.isAndroid)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                VoidSpacing.lg,
+                0,
+                VoidSpacing.lg,
+                VoidSpacing.sm,
+              ),
+              child: Wrap(
+                spacing: VoidSpacing.xs + 2,
+                runSpacing: VoidSpacing.xs,
+                children: [
+                  _ReadinessPill(
+                    label: 'Accessibility',
+                    granted: state.nativeStatus.accessibilityConnected,
+                    onTap: () => unawaited(
+                      ref
+                          .read(skydiveNativeBridgeProvider)
+                          .openAccessibilitySettings(),
+                    ),
+                  ),
+                  _ReadinessPill(
+                    label: 'Overlay',
+                    granted: state.nativeStatus.accessibilityConnected ||
+                        _overlayGranted,
+                    onTap: () async {
+                      await Permission.systemAlertWindow.request();
+                      await _refreshLocalPermissions();
+                    },
+                  ),
+                  _ReadinessPill(
+                    label: 'Mic',
+                    granted: _micGranted,
+                    onTap: () async {
+                      final ok =
+                          await VoidPermissionService.ensureMicrophone(context);
+                      if (mounted) setState(() => _micGranted = ok);
+                    },
+                  ),
+                  if (state.nativeStatus.supportsRestrictedSettingsHint &&
+                      !state.nativeStatus.accessibilityConnected)
+                    _ReadinessPill(
+                      label: 'App Info',
+                      granted: false,
+                      isActionOnly: true,
+                      onTap: () => unawaited(
+                        ref
+                            .read(skydiveNativeBridgeProvider)
+                            .openAppDetailsSettings(),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+
+          // Connection error strip
           if (state.lastError != null && state.lastError!.isNotEmpty)
             Padding(
               padding: const EdgeInsets.fromLTRB(
@@ -317,14 +396,14 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
                   children: [
                     Icon(
                       Icons.error_outline_rounded,
-                      size: 16,
+                      size: 15,
                       color: c.destructive,
                     ),
                     const SizedBox(width: VoidSpacing.sm),
                     Expanded(
                       child: Text(
                         state.lastError!,
-                        maxLines: 3,
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: VoidTypography.micro.copyWith(
                           color: c.inkPrimary,
@@ -346,62 +425,7 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
               ),
             ),
 
-          // --- 2-Step Android 13+ Restricted Settings / Accessibility Onboarding ---
-          if (needsAndroidAccessibility)
-            _AndroidPhoneControlCard(
-              supportsRestrictedHint:
-                  state.nativeStatus.supportsRestrictedSettingsHint,
-              onOpenAppDetails: () => unawaited(
-                ref
-                    .read(skydiveNativeBridgeProvider)
-                    .openAppDetailsSettings(),
-              ),
-              onOpenAccessibility: () => unawaited(
-                ref
-                    .read(skydiveNativeBridgeProvider)
-                    .openAccessibilitySettings(),
-              ),
-            )
-          else if (!state.nativeStatus.isAndroid)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(
-                VoidSpacing.lg,
-                0,
-                VoidSpacing.lg,
-                VoidSpacing.sm,
-              ),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: VoidSpacing.md,
-                  vertical: VoidSpacing.sm,
-                ),
-                decoration: BoxDecoration(
-                  color: c.surface1,
-                  borderRadius: VoidRadii.mdAll,
-                  border: Border.all(color: c.border),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.shield_outlined,
-                      size: 15,
-                      color: c.inkSecondary,
-                    ),
-                    const SizedBox(width: VoidSpacing.sm),
-                    Expanded(
-                      child: Text(
-                        'In-app VoidChat control & remote Open Skydive Brain companion ready.',
-                        style: VoidTypography.micro.copyWith(
-                          color: c.inkSecondary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-
-          // --- Interactive Safety Gate Confirmation Card ---
+          // Interactive Safety Gate Confirmation Card
           if (state.pendingConfirm != null)
             _SafetyConfirmCard(
               confirm: state.pendingConfirm!,
@@ -409,7 +433,7 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
               onApprove: () => unawaited(ctrl.replyToConfirm(true)),
             ),
 
-          // --- Latest Answer Card with Copy + E2EE Share to Chat ---
+          // Latest Answer Card
           if (state.latestAnswer != null && state.latestAnswer!.isNotEmpty)
             Padding(
               padding: const EdgeInsets.fromLTRB(
@@ -498,48 +522,37 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
               ),
             ),
 
-          // --- Main Transcript / Step Timeline ---
+          const VoidDivider(),
+
+          // Step-by-step action log (pure flat surface, zero gradients)
           Expanded(
             child: state.timeline.isEmpty
                 ? _SkydiveEmptyCanvas(
                     engine: state.settings.engine,
-                    mode: state.settings.mode,
+                    isConnected: state.isConnected,
                     onPickPrompt: (p) {
                       _promptCtrl.text = p;
                       unawaited(_submitPrompt());
                     },
                     onOpenSettings: _openSettings,
                   )
-                : ShaderMask(
-                    shaderCallback: (bounds) => const LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: <Color>[
-                        Colors.transparent,
-                        Colors.white,
-                        Colors.white,
-                      ],
-                      stops: <double>[0.0, 0.04, 1.0],
-                    ).createShader(bounds),
-                    blendMode: BlendMode.dstIn,
-                    child: ListView.separated(
-                      controller: _scrollCtrl,
-                      padding: const EdgeInsets.fromLTRB(
-                        VoidSpacing.lg,
-                        VoidSpacing.md,
-                        VoidSpacing.lg,
-                        VoidSpacing.lg,
-                      ),
-                      itemCount: state.timeline.length,
-                      separatorBuilder: (_, _) =>
-                          const SizedBox(height: VoidSpacing.sm),
-                      itemBuilder: (_, idx) =>
-                          _TimelineRow(entry: state.timeline[idx]),
+                : ListView.separated(
+                    controller: _scrollCtrl,
+                    padding: const EdgeInsets.fromLTRB(
+                      VoidSpacing.lg,
+                      VoidSpacing.md,
+                      VoidSpacing.lg,
+                      VoidSpacing.lg,
                     ),
+                    itemCount: state.timeline.length,
+                    separatorBuilder: (_, _) =>
+                        const SizedBox(height: VoidSpacing.sm),
+                    itemBuilder: (_, idx) =>
+                        _TimelineRow(entry: state.timeline[idx]),
                   ),
           ),
 
-          // --- Bottom Composer Dock (Voice PTT + Prompt + Send / STOP) ---
+          // Bottom command dock
           const VoidDivider(),
           SafeArea(
             top: false,
@@ -552,30 +565,42 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
               ),
               child: Row(
                 children: [
-                  VoidIconButton(
-                    icon: state.isRecordingVoice
-                        ? Icons.stop_rounded
-                        : Icons.mic_none_rounded,
-                    tooltip: state.isRecordingVoice
-                        ? 'Finish voice command'
-                        : 'Speak command',
-                    bordered: true,
-                    size: 42,
-                    iconSize: 20,
+                  Material(
                     color: state.isRecordingVoice
-                        ? c.destructive
-                        : c.inkPrimary,
-                    backgroundColor: state.isRecordingVoice
                         ? c.destructiveSurface
-                        : c.surface1,
-                    onPressed: () {
-                      HapticFeedback.mediumImpact();
-                      if (state.isRecordingVoice) {
-                        unawaited(ctrl.stopVoiceInput(sendEnd: true));
-                      } else {
-                        unawaited(ctrl.startVoiceInput());
-                      }
-                    },
+                        : c.surface2,
+                    shape: CircleBorder(
+                      side: BorderSide(
+                        color: state.isRecordingVoice
+                            ? c.destructive
+                            : c.borderStrong,
+                        width: 1,
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: () {
+                        HapticFeedback.mediumImpact();
+                        if (state.isRecordingVoice) {
+                          unawaited(ctrl.stopVoiceInput(sendEnd: true));
+                        } else {
+                          unawaited(ctrl.startVoiceInput());
+                        }
+                      },
+                      child: SizedBox(
+                        width: 40,
+                        height: 40,
+                        child: Icon(
+                          state.isRecordingVoice
+                              ? Icons.stop_rounded
+                              : Icons.mic_none_rounded,
+                          size: 19,
+                          color: state.isRecordingVoice
+                              ? c.destructive
+                              : c.inkPrimary,
+                        ),
+                      ),
+                    ),
                   ),
                   const SizedBox(width: VoidSpacing.sm),
                   Expanded(
@@ -583,11 +608,11 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
                       controller: _promptCtrl,
                       hint: state.isRecordingVoice
                           ? 'Listening...'
-                          : 'Ask Skydive...',
+                          : 'Command Skydive...',
                       textInputAction: TextInputAction.send,
                       onSubmitted: (_) => unawaited(_submitPrompt()),
                       suffix: IconButton(
-                        tooltip: 'Capture current screen',
+                        tooltip: 'Capture screen',
                         icon: Icon(
                           Icons.screenshot_outlined,
                           size: 18,
@@ -601,8 +626,8 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
                               SnackBar(
                                 content: Text(
                                   ok
-                                      ? 'Screen captured & sent to Skydive'
-                                      : 'Screen capture unavailable on this screen',
+                                      ? 'Screen captured'
+                                      : 'Screen capture unavailable',
                                 ),
                               ),
                             );
@@ -614,11 +639,10 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
                   const SizedBox(width: VoidSpacing.sm),
                   if (state.isTaskActive)
                     SizedBox(
-                      height: 42,
+                      height: 40,
                       child: Material(
                         color: c.destructiveSurface,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: VoidRadii.mdAll,
+                        shape: StadiumBorder(
                           side: BorderSide(
                             color: c.destructive.withValues(alpha: 0.65),
                           ),
@@ -634,7 +658,7 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
                             child: Row(
                               children: [
                                 Icon(
-                                  Icons.stop_circle_outlined,
+                                  Icons.stop_rounded,
                                   size: 16,
                                   color: c.destructive,
                                 ),
@@ -656,8 +680,8 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
                     VoidIconButton(
                       icon: Icons.arrow_upward_rounded,
                       tooltip: 'Send command',
-                      size: 42,
-                      iconSize: 20,
+                      size: 40,
+                      iconSize: 19,
                       color: c.accentInk,
                       backgroundColor: c.accent,
                       onPressed: () => unawaited(_submitPrompt()),
@@ -672,87 +696,58 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
   }
 }
 
-class _AndroidPhoneControlCard extends StatelessWidget {
-  const _AndroidPhoneControlCard({
-    required this.supportsRestrictedHint,
-    required this.onOpenAppDetails,
-    required this.onOpenAccessibility,
+class _ReadinessPill extends StatelessWidget {
+  const _ReadinessPill({
+    required this.label,
+    required this.granted,
+    required this.onTap,
+    this.isActionOnly = false,
   });
 
-  final bool supportsRestrictedHint;
-  final VoidCallback onOpenAppDetails;
-  final VoidCallback onOpenAccessibility;
+  final String label;
+  final bool granted;
+  final VoidCallback onTap;
+  final bool isActionOnly;
 
   @override
   Widget build(BuildContext context) {
     final c = VoidColors.of(context);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        VoidSpacing.lg,
-        0,
-        VoidSpacing.lg,
-        VoidSpacing.sm,
-      ),
+    return InkWell(
+      borderRadius: VoidRadii.pillAll,
+      onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.all(VoidSpacing.md),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
         decoration: BoxDecoration(
           color: c.surface1,
-          borderRadius: VoidRadii.mdAll,
-          border: Border.all(color: c.borderStrong),
+          borderRadius: VoidRadii.pillAll,
+          border: Border.all(
+            color: granted ? c.border : c.borderStrong,
+          ),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Row(
-              children: [
-                Icon(Icons.accessibility_new_rounded,
-                    size: 16, color: c.inkPrimary),
-                const SizedBox(width: VoidSpacing.sm),
-                Expanded(
-                  child: Text(
-                    'Enable full phone control',
-                    style: VoidTypography.meta.copyWith(
-                      color: c.inkPrimary,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+            if (!isActionOnly) ...[
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: granted ? c.online : c.inkMuted,
+                  shape: BoxShape.circle,
                 ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Text(
-              supportsRestrictedHint
-                  ? '1. If sideloaded, open App Info → ⋮ → Allow restricted settings.\n2. Enable VoidChat Skydive Agent in Accessibility.'
-                  : 'Enable VoidChat Skydive Agent in Accessibility to see and control any app on your phone.',
-              style: VoidTypography.micro.copyWith(
-                color: c.inkSecondary,
-                height: 1.4,
               ),
-            ),
-            const SizedBox(height: VoidSpacing.sm + 2),
-            Row(
-              children: [
-                if (supportsRestrictedHint) ...[
-                  Expanded(
-                    child: VoidButton(
-                      label: '1. App Info',
-                      variant: VoidButtonVariant.secondary,
-                      compact: true,
-                      onPressed: onOpenAppDetails,
-                    ),
-                  ),
-                  const SizedBox(width: VoidSpacing.sm),
-                ],
-                Expanded(
-                  child: VoidButton(
-                    label: supportsRestrictedHint
-                        ? '2. Accessibility'
-                        : 'Enable Accessibility',
-                    compact: true,
-                    onPressed: onOpenAccessibility,
-                  ),
-                ),
-              ],
+              const SizedBox(width: 6),
+            ] else ...[
+              Icon(Icons.settings_outlined, size: 12, color: c.inkSecondary),
+              const SizedBox(width: 4),
+            ],
+            Text(
+              label,
+              style: VoidTypography.micro.copyWith(
+                color: granted ? c.inkSecondary : c.inkPrimary,
+                fontSize: 11,
+                fontWeight: granted ? FontWeight.w500 : FontWeight.w600,
+              ),
             ),
           ],
         ),
@@ -838,7 +833,7 @@ class _SafetyConfirmCard extends StatelessWidget {
               borderRadius: VoidRadii.pillAll,
               child: LinearProgressIndicator(
                 value: progress,
-                minHeight: 3,
+                minHeight: 2.5,
                 backgroundColor: c.surface3,
                 valueColor: AlwaysStoppedAnimation<Color>(c.destructive),
               ),
@@ -892,7 +887,7 @@ class _TimelineRow extends StatelessWidget {
           ),
           decoration: BoxDecoration(
             color: c.bubbleOutgoing,
-            borderRadius: BorderRadius.circular(VoidRadii.lg),
+            borderRadius: BorderRadius.circular(14),
           ),
           child: Text(
             entry.title,
@@ -919,8 +914,8 @@ class _TimelineRow extends StatelessWidget {
               : (entry.outcome == 'confirm' ? c.inkPrimary : c.online),
         ),
       'error' => (Icons.error_outline_rounded, c.destructive),
-      'say' => (Icons.auto_awesome_outlined, c.inkPrimary),
-      _ => (Icons.info_outline_rounded, c.inkSecondary),
+      'say' => (Icons.chat_bubble_outline_rounded, c.inkPrimary),
+      _ => (Icons.terminal_rounded, c.inkSecondary),
     };
 
     return Container(
@@ -938,7 +933,7 @@ class _TimelineRow extends StatelessWidget {
         children: [
           Padding(
             padding: const EdgeInsets.only(top: 2),
-            child: Icon(icon, size: 16, color: iconColor),
+            child: Icon(icon, size: 15, color: iconColor),
           ),
           const SizedBox(width: VoidSpacing.sm + 2),
           Expanded(
@@ -974,13 +969,13 @@ class _TimelineRow extends StatelessWidget {
 class _SkydiveEmptyCanvas extends StatelessWidget {
   const _SkydiveEmptyCanvas({
     required this.engine,
-    required this.mode,
+    required this.isConnected,
     required this.onPickPrompt,
     required this.onOpenSettings,
   });
 
   final SkydiveEngineKind engine;
-  final SkydiveMode mode;
+  final bool isConnected;
   final ValueChanged<String> onPickPrompt;
   final VoidCallback onOpenSettings;
 
@@ -988,8 +983,8 @@ class _SkydiveEmptyCanvas extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = VoidColors.of(context);
     const prompts = <String>[
+      'Open Chrome',
       'Open Settings',
-      'Show me a dry run',
       'Scroll down',
       'Send a test message (safety gate)',
     ];
@@ -997,29 +992,28 @@ class _SkydiveEmptyCanvas extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.symmetric(
         horizontal: VoidSpacing.xl,
-        vertical: VoidSpacing.xl,
+        vertical: VoidSpacing.xxl,
       ),
       children: [
         Center(
           child: VoidBotOrb(
-            size: 68,
-            isConnected: true,
+            size: 52,
+            isConnected: isConnected,
             onTap: onOpenSettings,
           ),
         ),
         const SizedBox(height: VoidSpacing.lg),
         Text(
-          'Say it. Your phone does it.',
+          'Command console',
           textAlign: TextAlign.center,
           style: VoidTypography.title.copyWith(color: c.inkPrimary),
         ),
         const SizedBox(height: VoidSpacing.xs + 2),
         Text(
-          'Powered by Open Skydive · ${engine.label}\n'
-          'Passwords & recovery keys are automatically masked. Press Volume Down anytime in Drive mode to stop.',
+          '${engine.label} · Passwords masked · Volume Down stops Drive mode',
           textAlign: TextAlign.center,
           style: VoidTypography.micro.copyWith(
-            color: c.inkSecondary,
+            color: c.inkMuted,
             height: 1.45,
           ),
         ),
@@ -1052,17 +1046,6 @@ class _SkydiveEmptyCanvas extends StatelessWidget {
               ),
             );
           }).toList(growable: false),
-        ),
-        const SizedBox(height: VoidSpacing.xl),
-        Center(
-          child: VoidButton(
-            label: 'Configure Brain or API Key',
-            variant: VoidButtonVariant.secondary,
-            icon: Icons.tune_rounded,
-            expanded: false,
-            compact: true,
-            onPressed: onOpenSettings,
-          ),
         ),
       ],
     );

@@ -138,6 +138,26 @@ class SkydiveCaptureResult {
   final String? error;
 }
 
+class SkydiveAxSnapshot {
+  const SkydiveAxSnapshot({
+    this.elements = const <SkydiveAxElement>[],
+    this.physWidth = 1080,
+    this.physHeight = 2400,
+    this.frameWidth = 0,
+    this.frameHeight = 0,
+    this.frontmostPackage,
+    this.frontmostApp,
+  });
+
+  final List<SkydiveAxElement> elements;
+  final int physWidth;
+  final int physHeight;
+  final int frameWidth;
+  final int frameHeight;
+  final String? frontmostPackage;
+  final String? frontmostApp;
+}
+
 class SkydiveNativeEvent {
   const SkydiveNativeEvent({
     required this.event,
@@ -344,18 +364,34 @@ class SkydiveNativeBridge {
     }
   }
 
-  Future<List<SkydiveAxElement>> getAxElements() async {
-    if (!_isAndroid) return const <SkydiveAxElement>[];
+  Future<SkydiveAxSnapshot> getAxSnapshot() async {
+    if (!_isAndroid) return const SkydiveAxSnapshot();
     try {
-      final raw = await _channel.invokeMapMethod<String, dynamic>('getAxSnapshot');
-      final elementsRaw = (raw?['elements'] as List<dynamic>?) ?? const [];
-      return elementsRaw
+      final raw =
+          await _channel.invokeMapMethod<String, dynamic>('getAxSnapshot');
+      if (raw == null) return const SkydiveAxSnapshot();
+      final elementsRaw = (raw['elements'] as List<dynamic>?) ?? const [];
+      final elements = elementsRaw
           .whereType<Map<Object?, Object?>>()
           .map(SkydiveAxElement.fromMap)
           .toList(growable: false);
+      return SkydiveAxSnapshot(
+        elements: elements,
+        physWidth: (raw['physWidth'] as num?)?.toInt() ?? 1080,
+        physHeight: (raw['physHeight'] as num?)?.toInt() ?? 2400,
+        frameWidth: (raw['frameWidth'] as num?)?.toInt() ?? 0,
+        frameHeight: (raw['frameHeight'] as num?)?.toInt() ?? 0,
+        frontmostPackage: raw['frontmostPackage'] as String?,
+        frontmostApp: raw['frontmostApp'] as String?,
+      );
     } catch (_) {
-      return const <SkydiveAxElement>[];
+      return const SkydiveAxSnapshot();
     }
+  }
+
+  Future<List<SkydiveAxElement>> getAxElements() async {
+    final snapshot = await getAxSnapshot();
+    return snapshot.elements;
   }
 
   Future<Map<String, dynamic>> executeNativeAction(

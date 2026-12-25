@@ -4,10 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../app/providers.dart';
 import '../../app/theme/void_colors.dart';
 import '../../app/theme/void_components.dart';
 import '../../app/theme/void_typography.dart';
-import '../../core/network/api_config.dart';
 import '../../core/skydive/skydive_controller.dart';
 import '../../core/skydive/skydive_protocol.dart';
 import '../chats/chat_repository.dart';
@@ -52,11 +52,7 @@ class _SkydiveSettingsSheetState extends ConsumerState<SkydiveSettingsSheet> {
     super.dispose();
   }
 
-  String _backendRelayUrl() {
-    final uri = Uri.parse(ApiConfig.baseUrl);
-    final wsScheme = uri.scheme == 'https' ? 'wss' : 'ws';
-    return uri.replace(scheme: wsScheme, path: '/ws/skydive').toString();
-  }
+  String _backendRelayUrl() => SkydiveSettings.defaultBrainUrl;
 
   Future<void> _save({bool reconnect = true}) async {
     final updated = _draft.copyWith(
@@ -104,11 +100,11 @@ class _SkydiveSettingsSheetState extends ConsumerState<SkydiveSettingsSheet> {
                       final selected = _draft.engine == engine;
                       final subtitle = switch (engine) {
                         SkydiveEngineKind.openSkydiveBrain =>
-                          'Protocol v1 WebSocket (/v1/session) — connects to open-skydive Python Brain',
+                          'Auto-connects to VoidChat Relay (built-in Brain or external URL)',
                         SkydiveEngineKind.standaloneByok =>
-                          'Direct multimodal phone agent using your own API key (stored in Keystore/Keychain)',
+                          'Direct multimodal phone agent using your own API key (Keystore/Keychain)',
                         SkydiveEngineKind.demoDryRun =>
-                          'Zero-config dry-run simulator to preview overlays & safety confirmations',
+                          'Offline dry-run simulator to preview overlays & safety confirmations',
                       };
                       return Padding(
                         padding: const EdgeInsets.only(bottom: VoidSpacing.sm),
@@ -170,8 +166,8 @@ class _SkydiveSettingsSheetState extends ConsumerState<SkydiveSettingsSheet> {
                       const SizedBox(height: VoidSpacing.sm),
                       VoidTextField(
                         controller: _brainUrlCtrl,
-                        label: 'WebSocket URL',
-                        hint: 'ws://127.0.0.1:8765/v1/session',
+                        label: 'WebSocket URL (leave empty for VoidChat Relay)',
+                        hint: SkydiveSettings.defaultBrainUrl,
                         keyboardType: TextInputType.url,
                       ),
                       const SizedBox(height: VoidSpacing.sm),
@@ -180,18 +176,18 @@ class _SkydiveSettingsSheetState extends ConsumerState<SkydiveSettingsSheet> {
                         runSpacing: VoidSpacing.xs,
                         children: [
                           _PresetChip(
+                            label: 'VoidChat Relay (Default)',
+                            onTap: () => _brainUrlCtrl.text = _backendRelayUrl(),
+                          ),
+                          _PresetChip(
                             label: 'Local / ADB Reverse',
                             onTap: () => _brainUrlCtrl.text =
                                 'ws://127.0.0.1:8765/v1/session',
                           ),
                           _PresetChip(
-                            label: 'Emulator Host (10.0.2.2)',
+                            label: 'Emulator (10.0.2.2)',
                             onTap: () => _brainUrlCtrl.text =
                                 'ws://10.0.2.2:8765/v1/session',
-                          ),
-                          _PresetChip(
-                            label: 'VoidChat Relay',
-                            onTap: () => _brainUrlCtrl.text = _backendRelayUrl(),
                           ),
                         ],
                       ),
@@ -340,7 +336,7 @@ class _SkydiveSettingsSheetState extends ConsumerState<SkydiveSettingsSheet> {
                     const SizedBox(height: VoidSpacing.xl),
                     VoidButton(
                       label: 'Save & Connect',
-                      icon: Icons.bolt_rounded,
+                      icon: Icons.check_rounded,
                       onPressed: () => unawaited(_save(reconnect: true)),
                     ),
                     const SizedBox(height: VoidSpacing.lg),
@@ -540,6 +536,7 @@ class SkydiveShareToChatSheet extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final c = VoidColors.of(context);
     final convsAsync = ref.watch(conversationsStreamProvider);
+    final authHeaders = ref.watch(authHeadersProvider).asData?.value;
 
     return SafeArea(
       top: false,
@@ -585,11 +582,16 @@ class SkydiveShareToChatSheet extends ConsumerWidget {
                           : (conv.peerDisplayName ??
                               conv.peerUsername ??
                               'Direct message');
+                      final avatarUrl =
+                          conv.type == 'group' ? conv.avatarUrl : conv.peerAvatarUrl;
                       return ListTile(
                         leading: VoidAvatar(
                           displayName: title,
+                          imageUrl: avatarUrl,
+                          httpHeaders: authHeaders,
                           size: 38,
                           isGroup: conv.type == 'group',
+                          showOnlineIndicator: false,
                         ),
                         title: Text(title),
                         trailing: Icon(

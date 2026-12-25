@@ -224,6 +224,13 @@ void main() {
 
     testWidgets('SkydiveScreen runs Dry-Run + interactive Safety Gate Confirm flow', (tester) async {
       final vault = InMemoryKeyVault();
+      await vault.write(
+        'voidchat.skydive.settings.v1',
+        jsonEncode(<String, dynamic>{
+          'engine': SkydiveEngineKind.demoDryRun.id,
+          'mode': 'dry-run',
+        }),
+      );
 
       await tester.pumpWidget(
         ProviderScope(

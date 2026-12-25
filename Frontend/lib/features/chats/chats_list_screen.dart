@@ -50,17 +50,6 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
     final skydive = ref.watch(skydiveControllerProvider);
 
     return Scaffold(
-      floatingActionButton: VoidBotOrb(
-        key: const ValueKey<String>('void_homescreen_bot_orb'),
-        size: 56,
-        isConnected: skydive.isConnected,
-        isActive: skydive.isTaskActive,
-        isListening: skydive.isRecordingVoice,
-        needsAttention: skydive.pendingConfirm != null,
-        tooltip: 'Void Skydive Agent (hold for voice)',
-        onTap: () => context.push('/skydive'),
-        onLongPress: () => context.push('/skydive?voice=1'),
-      ),
       appBar: AppBar(
         title: Row(
           children: [
@@ -79,6 +68,20 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
           ],
         ),
         actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: VoidSpacing.xs + 2),
+            child: VoidBotOrb(
+              key: const ValueKey<String>('void_homescreen_bot_orb'),
+              size: 34,
+              isConnected: skydive.isConnected,
+              isActive: skydive.isTaskActive,
+              isListening: skydive.isRecordingVoice,
+              needsAttention: skydive.pendingConfirm != null,
+              tooltip: 'Skydive Agent (hold for voice)',
+              onTap: () => context.push('/skydive'),
+              onLongPress: () => context.push('/skydive?voice=1'),
+            ),
+          ),
           Padding(
             padding: const EdgeInsets.only(right: VoidSpacing.xs + 2),
             child: Material(

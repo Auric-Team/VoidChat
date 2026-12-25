@@ -8,12 +8,46 @@ import 'package:record/record.dart';
 
 import '../../app/providers.dart';
 import '../../app/router.dart';
+import '../network/api_config.dart';
 import 'skydive_bridge.dart';
 import 'skydive_protocol.dart';
 import 'skydive_safety.dart';
 import 'skydive_transport.dart';
 
 enum SkydiveConnectionStatus { disconnected, connecting, connected, error }
+
+@immutable
+class SkydiveRelayInfo {
+  const SkydiveRelayInfo({
+    required this.protocolVersion,
+    required this.relayEnabled,
+    required this.allowed,
+    required this.busy,
+    this.wsPath = '/ws/skydive',
+    this.mode,
+    this.provider,
+  });
+
+  final int protocolVersion;
+  final bool relayEnabled;
+  final bool allowed;
+  final bool busy;
+  final String wsPath;
+  final String? mode;
+  final String? provider;
+
+  factory SkydiveRelayInfo.fromJson(Map<String, dynamic> json) {
+    return SkydiveRelayInfo(
+      protocolVersion: (json['protocolVersion'] as num?)?.toInt() ?? 1,
+      relayEnabled: json['relayEnabled'] as bool? ?? false,
+      allowed: json['allowed'] as bool? ?? false,
+      busy: json['busy'] as bool? ?? false,
+      wsPath: (json['wsPath'] as String?) ?? '/ws/skydive',
+      mode: json['mode'] as String?,
+      provider: json['provider'] as String?,
+    );
+  }
+}
 
 @immutable
 class SkydiveTimelineEntry {
@@ -149,9 +183,9 @@ class SkydiveHistoryItem {
 @immutable
 class SkydiveSettings {
   const SkydiveSettings({
-    this.engine = SkydiveEngineKind.demoDryRun,
+    this.engine = SkydiveEngineKind.openSkydiveBrain,
     this.mode = SkydiveMode.dryRun,
-    this.brainUrl = 'ws://127.0.0.1:8765/v1/session',
+    this.brainUrl = '',
     this.wirePlatform = 'linux',
     this.driveConsent = false,
     this.confirmations = true,
@@ -165,6 +199,10 @@ class SkydiveSettings {
     this.byokBaseUrl = '',
     this.memory = '',
   });
+
+  static const String _legacyLocalBrainUrl = 'ws://127.0.0.1:8765/v1/session';
+
+  static String get defaultBrainUrl => ApiConfig.skydiveWsUrl;
 
   final SkydiveEngineKind engine;
   final SkydiveMode mode;
@@ -181,6 +219,16 @@ class SkydiveSettings {
   final String byokApiKey;
   final String byokBaseUrl;
   final String memory;
+
+  /// Effective WebSocket URL, defaulting cleanly to VoidChat's live relay
+  /// (`ApiConfig.skydiveWsUrl`, e.g. `ws://82.41.67.10:1111/ws/skydive`).
+  String get resolvedBrainUrl {
+    final trimmed = brainUrl.trim();
+    if (trimmed.isEmpty || trimmed == _legacyLocalBrainUrl) {
+      return ApiConfig.skydiveWsUrl;
+    }
+    return trimmed;
+  }
 
   SkydiveSettings copyWith({
     SkydiveEngineKind? engine,
@@ -238,10 +286,11 @@ class SkydiveSettings {
 
   factory SkydiveSettings.fromJson(Map<String, dynamic> json) {
     final provider = SkydiveByokProvider.fromId(json['byokProvider'] as String?);
+    final rawUrl = (json['brainUrl'] as String?)?.trim() ?? '';
     return SkydiveSettings(
       engine: SkydiveEngineKind.fromId(json['engine'] as String?),
       mode: SkydiveMode.fromWire(json['mode'] as String?),
-      brainUrl: (json['brainUrl'] as String?) ?? 'ws://127.0.0.1:8765/v1/session',
+      brainUrl: rawUrl == _legacyLocalBrainUrl ? '' : rawUrl,
       wirePlatform: (json['wirePlatform'] as String?) ?? 'linux',
       driveConsent: json['driveConsent'] as bool? ?? false,
       confirmations: json['confirmations'] as bool? ?? true,
@@ -263,6 +312,7 @@ class SkydiveState {
   const SkydiveState({
     this.settings = const SkydiveSettings(),
     this.nativeStatus = SkydiveNativeStatus.unsupported,
+    this.relayInfo,
     this.connectionStatus = SkydiveConnectionStatus.disconnected,
     this.brainLabel = 'Idle',
     this.brainVersion,
@@ -285,6 +335,7 @@ class SkydiveState {
 
   final SkydiveSettings settings;
   final SkydiveNativeStatus nativeStatus;
+  final SkydiveRelayInfo? relayInfo;
   final SkydiveConnectionStatus connectionStatus;
   final String brainLabel;
   final String? brainVersion;
@@ -315,6 +366,7 @@ class SkydiveState {
   SkydiveState copyWith({
     SkydiveSettings? settings,
     SkydiveNativeStatus? nativeStatus,
+    SkydiveRelayInfo? relayInfo,
     SkydiveConnectionStatus? connectionStatus,
     String? brainLabel,
     String? brainVersion,
@@ -340,6 +392,7 @@ class SkydiveState {
     return SkydiveState(
       settings: settings ?? this.settings,
       nativeStatus: nativeStatus ?? this.nativeStatus,
+      relayInfo: relayInfo ?? this.relayInfo,
       connectionStatus: connectionStatus ?? this.connectionStatus,
       brainLabel: brainLabel ?? this.brainLabel,
       brainVersion: brainVersion ?? this.brainVersion,
@@ -493,6 +546,26 @@ class SkydiveController extends Notifier<SkydiveState> {
       nativeStatus: status,
       history: loadedHistory,
     );
+    unawaited(checkRelayStatus());
+  }
+
+  Future<SkydiveRelayInfo?> checkRelayStatus() async {
+    try {
+      final token = await ref.read(tokenStoreProvider).getAccessToken();
+      if (token == null || token.isEmpty) return null;
+      final res = await ref.read(apiClientProvider).raw.get<Map<String, dynamic>>(
+        '/api/skydive/info',
+      );
+      final data = res.data;
+      if (data == null) return null;
+      final info = SkydiveRelayInfo.fromJson(data);
+      if (ref.mounted) {
+        state = state.copyWith(relayInfo: info);
+      }
+      return info;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> refreshNativeStatus() async {
@@ -551,12 +624,47 @@ class SkydiveController extends Notifier<SkydiveState> {
     _transportSub = transport.events.listen(_onTransportEvent);
 
     final token = await ref.read(tokenStoreProvider).getAccessToken();
+    final targetBrainUrl = s.resolvedBrainUrl;
+    final isVoidChatRelay = targetBrainUrl.contains('/ws/skydive');
+
+    if (s.engine == SkydiveEngineKind.openSkydiveBrain && isVoidChatRelay) {
+      final info = await checkRelayStatus();
+      if (!ref.mounted) return;
+      if (info != null) {
+        if (!info.relayEnabled) {
+          state = state.copyWith(
+            connectionStatus: SkydiveConnectionStatus.error,
+            brainLabel: 'Unavailable',
+            lastError:
+                'Skydive relay is not enabled on the server. Switch to Direct Model (BYOK) or Dry-Run.',
+          );
+          return;
+        }
+        if (!info.allowed) {
+          state = state.copyWith(
+            connectionStatus: SkydiveConnectionStatus.error,
+            brainLabel: 'Restricted',
+            lastError: 'This account is not allowed to use the Skydive relay.',
+          );
+          return;
+        }
+        if (info.busy) {
+          state = state.copyWith(
+            connectionStatus: SkydiveConnectionStatus.error,
+            brainLabel: 'Busy',
+            lastError: 'Skydive Brain is busy with another active session.',
+          );
+          return;
+        }
+      }
+    }
+
     try {
       await transport.connect(
         SkydiveSessionConfig(
           engine: s.engine,
           mode: s.mode,
-          brainUrl: s.brainUrl,
+          brainUrl: targetBrainUrl,
           wirePlatform: s.wirePlatform,
           displayWidth: _lastFrameW,
           displayHeight: _lastFrameH,
@@ -944,7 +1052,9 @@ class SkydiveController extends Notifier<SkydiveState> {
           unawaited(
             ref.read(skydiveNativeBridgeProvider).showHud(
                   status: event.label,
-                  detail: state.activeTaskTitle ?? state.settings.mode.label,
+                  detail: event.detail ??
+                      state.activeTaskTitle ??
+                      state.settings.mode.label,
                   active: event.label == 'Thinking' || event.label == 'Working',
                 ),
           );
@@ -1099,17 +1209,29 @@ class SkydiveController extends Notifier<SkydiveState> {
   }
 
   Future<void> _replyAxQuery(String queryId) async {
-    final elements = await ref.read(skydiveNativeBridgeProvider).getAxElements();
+    final snapshot =
+        await ref.read(skydiveNativeBridgeProvider).getAxSnapshot();
     if (!ref.mounted) return;
-    if (elements.isNotEmpty) {
-      state = state.copyWith(lastElements: elements);
+    if (snapshot.frameWidth > 0 && snapshot.frameHeight > 0) {
+      _lastFrameW = snapshot.frameWidth;
+      _lastFrameH = snapshot.frameHeight;
+    }
+    if (snapshot.frontmostApp != null && snapshot.frontmostApp!.isNotEmpty) {
+      _lastFrontmostApp = snapshot.frontmostApp;
+    }
+    if (snapshot.frontmostPackage != null &&
+        snapshot.frontmostPackage!.isNotEmpty) {
+      _lastFrontmostPackage = snapshot.frontmostPackage;
+    }
+    if (snapshot.elements.isNotEmpty) {
+      state = state.copyWith(lastElements: snapshot.elements);
     }
     await _transport?.sendAxResult(
       queryId: queryId,
-      elements: elements,
+      elements: snapshot.elements,
       frameWidth: _lastFrameW,
       frameHeight: _lastFrameH,
-      app: _lastFrontmostApp,
+      app: snapshot.frontmostApp ?? _lastFrontmostApp,
     );
   }
 
@@ -1322,6 +1444,8 @@ class SkydiveController extends Notifier<SkydiveState> {
       if (parsed.dx != null) 'dx': parsed.dx,
       if (parsed.dy != null) 'dy': parsed.dy,
       if (parsed.text != null) 'text': parsed.text,
+      if (parsed.verb == 'open_url' && parsed.text != null) 'url': parsed.text,
+      if (parsed.verb == 'type' && parsed.submit) 'submit': true,
       if (parsed.key != null) 'key': parsed.key,
       if (parsed.app != null) 'app': parsed.app,
     };
