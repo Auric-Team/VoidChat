@@ -103,7 +103,10 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
   Future<void> _submitPrompt([String? preset]) async {
     final text = (preset ?? _promptCtrl.text).trim();
     if (text.isEmpty) return;
-    _promptCtrl.clear();
+    _promptCtrl.value = const TextEditingValue(
+      text: '',
+      selection: TextSelection.collapsed(offset: 0),
+    );
     HapticFeedback.selectionClick();
     await ref.read(skydiveControllerProvider.notifier).sendPrompt(text);
     _scrollToBottom();
@@ -629,6 +632,7 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
         iconSize: 19,
         color: c.accentInk,
         backgroundColor: c.accent,
+        canRequestFocus: false,
         onPressed: () => unawaited(_submitPrompt()),
       );
     } else {
@@ -640,68 +644,73 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
         color: c.inkPrimary,
         backgroundColor: c.surface2,
         bordered: true,
+        canRequestFocus: false,
         onPressed: () => unawaited(_toggleLiveVoice(ctrl, state)),
       );
     }
 
-    return Container(
-      decoration: BoxDecoration(
-        color: c.canvas,
-        border: Border(top: BorderSide(color: c.border)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(
-            VoidSpacing.md,
-            VoidSpacing.xs + 2,
-            VoidSpacing.md,
-            VoidSpacing.sm,
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _promptCtrl,
-                  focusNode: _focusNode,
-                  minLines: 1,
-                  maxLines: 4,
-                  textInputAction: TextInputAction.send,
-                  textCapitalization: TextCapitalization.sentences,
-                  onSubmitted: (_) => unawaited(_submitPrompt()),
-                  onTapOutside: (_) => _dismissKeyboard(),
-                  cursorColor: c.inkPrimary,
-                  style: VoidTypography.body.copyWith(color: c.inkPrimary),
-                  decoration: InputDecoration(
-                    hintText: state.isRecordingVoice
-                        ? 'Listening...'
-                        : 'Ask Void Agent...',
-                    isDense: true,
-                    filled: true,
-                    fillColor: c.surface2,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: VoidSpacing.lg,
-                      vertical: 11,
-                    ),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(22),
-                      borderSide: BorderSide(color: c.border),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(22),
-                      borderSide: BorderSide(color: c.border),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(22),
-                      borderSide: BorderSide(color: c.borderStrong),
+    return TextFieldTapRegion(
+      key: const ValueKey<String>('skydive_composer_region'),
+      child: Container(
+        decoration: BoxDecoration(
+          color: c.canvas,
+          border: Border(top: BorderSide(color: c.border)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(
+              VoidSpacing.md,
+              VoidSpacing.xs + 2,
+              VoidSpacing.md,
+              VoidSpacing.sm,
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(
+                  child: TextField(
+                    key: const ValueKey<String>('skydive_composer_text_field'),
+                    controller: _promptCtrl,
+                    focusNode: _focusNode,
+                    minLines: 1,
+                    maxLines: 4,
+                    textInputAction: TextInputAction.send,
+                    textCapitalization: TextCapitalization.sentences,
+                    onSubmitted: (_) => unawaited(_submitPrompt()),
+                    onTapOutside: (_) => _dismissKeyboard(),
+                    cursorColor: c.inkPrimary,
+                    style: VoidTypography.body.copyWith(color: c.inkPrimary),
+                    decoration: InputDecoration(
+                      hintText: state.isRecordingVoice
+                          ? 'Listening...'
+                          : 'Ask Void Agent...',
+                      isDense: true,
+                      filled: true,
+                      fillColor: c.surface2,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: VoidSpacing.lg,
+                        vertical: 11,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(22),
+                        borderSide: BorderSide(color: c.border),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(22),
+                        borderSide: BorderSide(color: c.border),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(22),
+                        borderSide: BorderSide(color: c.borderStrong),
+                      ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: VoidSpacing.xs + 2),
-              trailingAction,
-            ],
+                const SizedBox(width: VoidSpacing.xs + 2),
+                trailingAction,
+              ],
+            ),
           ),
         ),
       ),

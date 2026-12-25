@@ -376,6 +376,7 @@ class VoidIconButton extends StatelessWidget {
     this.iconSize = 20,
     this.color,
     this.backgroundColor,
+    this.canRequestFocus = true,
   });
 
   final IconData icon;
@@ -386,6 +387,7 @@ class VoidIconButton extends StatelessWidget {
   final double iconSize;
   final Color? color;
   final Color? backgroundColor;
+  final bool canRequestFocus;
 
   @override
   Widget build(BuildContext context) {
@@ -405,6 +407,7 @@ class VoidIconButton extends StatelessWidget {
         ),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
+          canRequestFocus: canRequestFocus,
           onTap: enabled
               ? () {
                   HapticFeedback.selectionClick();

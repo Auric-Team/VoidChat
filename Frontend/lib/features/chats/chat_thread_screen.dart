@@ -543,13 +543,21 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
     }
   }
 
+  void _dismissComposerKeyboard() {
+    _composerFocusNode.unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
+  }
+
   Future<void> _submitComposer() async {
     final text = _textController.text.trim();
     if (text.isEmpty || _sending) return;
 
     final editTarget = _editingTarget;
     final replyId = _replyTarget?.id;
-    _textController.clear();
+    _textController.value = const TextEditingValue(
+      text: '',
+      selection: TextSelection.collapsed(offset: 0),
+    );
     _typingStopTimer?.cancel();
     if (_isTypingSent) {
       _isTypingSent = false;
@@ -620,6 +628,7 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
 
   Future<void> _openAttachmentSheet() async {
     if (_uploadingMedia) return;
+    _dismissComposerKeyboard();
     final kind = await showVoidAttachmentSheet(context);
     if (kind == null || !mounted) return;
 
@@ -768,6 +777,7 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
 
   Future<void> _openGifSheet() async {
     if (_uploadingMedia) return;
+    _dismissComposerKeyboard();
     final gif = await showVoidGifSheet(context);
     if (gif == null || !mounted) return;
     final replyId = _replyTarget?.id;
@@ -800,6 +810,7 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
 
   Future<void> _startRecording() async {
     if (_isRecording || _uploadingMedia) return;
+    _dismissComposerKeyboard();
     final allowed = await VoidPermissionService.ensureMicrophone(context);
     if (!allowed || !mounted) return;
 
@@ -1926,202 +1937,216 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
     final isEditing = _editingTarget != null;
     final showCapsule = _replyTarget != null || _editingTarget != null;
 
-    return Container(
-      decoration: BoxDecoration(
-        color: c.canvas,
-        border: Border(top: BorderSide(color: c.border)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (showCapsule)
-              VoidComposerContextCapsule(
-                isEditing: isEditing,
-                senderLabel: isEditing
-                    ? 'Editing message'
-                    : _senderNameFor(_replyTarget!, selfId, conv),
-                previewText: isEditing
-                    ? (_editingTarget!.plaintext ?? '')
-                    : _cleanReplyPreview(_replyTarget!),
-                kind: isEditing ? 'text' : _replyTarget!.kind,
-                onDismiss: _clearComposerMode,
-              ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(
-                VoidSpacing.sm,
-                VoidSpacing.xs + 2,
-                VoidSpacing.sm,
-                VoidSpacing.sm,
-              ),
-              child: _isRecording
-                  ? Row(
-                      children: [
-                        VoidIconButton(
-                          icon: Icons.delete_outline_rounded,
-                          color: c.destructive,
-                          tooltip: 'Cancel recording',
-                          onPressed: () =>
-                              unawaited(_stopAndSendRecording(cancel: true)),
-                        ),
-                        const SizedBox(width: VoidSpacing.xs),
-                        Container(
-                          width: 8,
-                          height: 8,
-                          decoration: BoxDecoration(
+    return TextFieldTapRegion(
+      key: const ValueKey<String>('chat_composer_region'),
+      child: Container(
+        decoration: BoxDecoration(
+          color: c.canvas,
+          border: Border(top: BorderSide(color: c.border)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (showCapsule)
+                VoidComposerContextCapsule(
+                  key: const ValueKey<String>('chat_composer_capsule'),
+                  isEditing: isEditing,
+                  senderLabel: isEditing
+                      ? 'Editing message'
+                      : _senderNameFor(_replyTarget!, selfId, conv),
+                  previewText: isEditing
+                      ? (_editingTarget!.plaintext ?? '')
+                      : _cleanReplyPreview(_replyTarget!),
+                  kind: isEditing ? 'text' : _replyTarget!.kind,
+                  onDismiss: _clearComposerMode,
+                ),
+              Padding(
+                key: const ValueKey<String>('chat_composer_bar'),
+                padding: const EdgeInsets.fromLTRB(
+                  VoidSpacing.sm,
+                  VoidSpacing.xs + 2,
+                  VoidSpacing.sm,
+                  VoidSpacing.sm,
+                ),
+                child: _isRecording
+                    ? Row(
+                        children: [
+                          VoidIconButton(
+                            icon: Icons.delete_outline_rounded,
                             color: c.destructive,
-                            shape: BoxShape.circle,
+                            tooltip: 'Cancel recording',
+                            onPressed: () =>
+                                unawaited(_stopAndSendRecording(cancel: true)),
                           ),
-                        ),
-                        const SizedBox(width: VoidSpacing.sm),
-                        Text(
-                          'Recording  ${ChatTimeFormat.formatDuration(_recordDuration)}',
-                          style: VoidTypography.meta.copyWith(color: c.inkPrimary),
-                        ),
-                        const Spacer(),
-                        VoidIconButton(
-                          icon: Icons.arrow_upward_rounded,
-                          backgroundColor: c.accent,
-                          color: c.accentInk,
-                          tooltip: 'Send voice note',
-                          onPressed: () => unawaited(_stopAndSendRecording()),
-                        ),
-                      ],
-                    )
-                  : Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        if (!isEditing) ...[
-                          Material(
-                            color: c.surface2,
-                            shape: CircleBorder(
-                              side: BorderSide(color: c.borderStrong, width: 1),
+                          const SizedBox(width: VoidSpacing.xs),
+                          Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(
+                              color: c.destructive,
+                              shape: BoxShape.circle,
                             ),
-                            clipBehavior: Clip.antiAlias,
-                            child: InkWell(
-                              onTap: _uploadingMedia
-                                  ? null
-                                  : _openAttachmentSheet,
-                              child: SizedBox(
-                                width: 38,
-                                height: 38,
-                                child: Tooltip(
-                                  message: 'Attach',
-                                  child: Icon(
-                                    Icons.add_rounded,
-                                    size: 20,
-                                    color: _uploadingMedia
-                                        ? c.inkMuted
-                                        : c.inkPrimary,
+                          ),
+                          const SizedBox(width: VoidSpacing.sm),
+                          Text(
+                            'Recording  ${ChatTimeFormat.formatDuration(_recordDuration)}',
+                            style:
+                                VoidTypography.meta.copyWith(color: c.inkPrimary),
+                          ),
+                          const Spacer(),
+                          VoidIconButton(
+                            icon: Icons.arrow_upward_rounded,
+                            backgroundColor: c.accent,
+                            color: c.accentInk,
+                            tooltip: 'Send voice note',
+                            onPressed: () => unawaited(_stopAndSendRecording()),
+                          ),
+                        ],
+                      )
+                    : Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          if (!isEditing) ...[
+                            Material(
+                              color: c.surface2,
+                              shape: CircleBorder(
+                                side: BorderSide(color: c.borderStrong, width: 1),
+                              ),
+                              clipBehavior: Clip.antiAlias,
+                              child: InkWell(
+                                canRequestFocus: false,
+                                onTap: _uploadingMedia
+                                    ? null
+                                    : _openAttachmentSheet,
+                                child: SizedBox(
+                                  width: 38,
+                                  height: 38,
+                                  child: Tooltip(
+                                    message: 'Attach',
+                                    child: Icon(
+                                      Icons.add_rounded,
+                                      size: 20,
+                                      color: _uploadingMedia
+                                          ? c.inkMuted
+                                          : c.inkPrimary,
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: VoidSpacing.xs + 2),
-                        ],
-                        Expanded(
-                          child: TextField(
-                            controller: _textController,
-                            focusNode: _composerFocusNode,
-                            minLines: 1,
-                            maxLines: 5,
-                            textCapitalization: TextCapitalization.sentences,
-                            onChanged: _onComposerChanged,
-                            onTapOutside: (_) {
-                              _composerFocusNode.unfocus();
-                              FocusManager.instance.primaryFocus?.unfocus();
-                            },
-                            cursorColor: c.inkPrimary,
-                            style: VoidTypography.body.copyWith(color: c.inkPrimary),
-                            decoration: InputDecoration(
-                              hintText: isEditing ? 'Edit message' : 'Message',
-                              isDense: true,
-                              filled: true,
-                              fillColor: c.surface2,
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: VoidSpacing.lg,
-                                vertical: 11,
+                            const SizedBox(width: VoidSpacing.xs + 2),
+                          ],
+                          Expanded(
+                            key: const ValueKey<String>('chat_composer_input'),
+                            child: TextField(
+                              key: const ValueKey<String>(
+                                'chat_composer_text_field',
                               ),
-                              suffixIcon: isEditing
-                                  ? null
-                                  : Padding(
-                                      padding: const EdgeInsets.only(right: 6),
-                                      child: GestureDetector(
-                                        onTap: _uploadingMedia
-                                            ? null
-                                            : () => unawaited(_openGifSheet()),
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 7,
-                                            vertical: 3,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: c.surface1,
-                                            borderRadius:
-                                                BorderRadius.circular(6),
-                                            border: Border.all(
-                                              color: c.borderStrong,
+                              controller: _textController,
+                              focusNode: _composerFocusNode,
+                              minLines: 1,
+                              maxLines: 5,
+                              textCapitalization: TextCapitalization.sentences,
+                              onChanged: _onComposerChanged,
+                              onTapOutside: (_) => _dismissComposerKeyboard(),
+                              cursorColor: c.inkPrimary,
+                              style: VoidTypography.body
+                                  .copyWith(color: c.inkPrimary),
+                              decoration: InputDecoration(
+                                hintText: isEditing ? 'Edit message' : 'Message',
+                                isDense: true,
+                                filled: true,
+                                fillColor: c.surface2,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: VoidSpacing.lg,
+                                  vertical: 11,
+                                ),
+                                suffixIcon: isEditing
+                                    ? null
+                                    : Padding(
+                                        padding:
+                                            const EdgeInsets.only(right: 6),
+                                        child: GestureDetector(
+                                          onTap: _uploadingMedia
+                                              ? null
+                                              : () => unawaited(_openGifSheet()),
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 7,
+                                              vertical: 3,
                                             ),
-                                          ),
-                                          child: Text(
-                                            'GIF',
-                                            style: VoidTypography.micro.copyWith(
-                                              color: c.inkPrimary,
-                                              fontSize: 9,
-                                              fontWeight: FontWeight.w700,
-                                              letterSpacing: 0.5,
+                                            decoration: BoxDecoration(
+                                              color: c.surface1,
+                                              borderRadius:
+                                                  BorderRadius.circular(6),
+                                              border: Border.all(
+                                                color: c.borderStrong,
+                                              ),
+                                            ),
+                                            child: Text(
+                                              'GIF',
+                                              style:
+                                                  VoidTypography.micro.copyWith(
+                                                color: c.inkPrimary,
+                                                fontSize: 9,
+                                                fontWeight: FontWeight.w700,
+                                                letterSpacing: 0.5,
+                                              ),
                                             ),
                                           ),
                                         ),
                                       ),
-                                    ),
-                              suffixIconConstraints: const BoxConstraints(
-                                minWidth: 0,
-                                minHeight: 0,
-                              ),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(22),
-                                borderSide: BorderSide(color: c.border),
-                              ),
-                              enabledBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(22),
-                                borderSide: BorderSide(color: c.border),
-                              ),
-                              focusedBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(22),
-                                borderSide: BorderSide(color: c.borderStrong),
+                                suffixIconConstraints: const BoxConstraints(
+                                  minWidth: 0,
+                                  minHeight: 0,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(22),
+                                  borderSide: BorderSide(color: c.border),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(22),
+                                  borderSide: BorderSide(color: c.border),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(22),
+                                  borderSide: BorderSide(color: c.borderStrong),
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: VoidSpacing.xs),
-                        if (hasText)
-                          VoidIconButton(
-                            icon: isEditing
-                                ? Icons.check_rounded
-                                : Icons.arrow_upward_rounded,
-                            backgroundColor: c.accent,
-                            color: c.accentInk,
-                            tooltip: isEditing ? 'Save edit' : 'Send',
-                            onPressed: _sending ? null : _submitComposer,
-                          )
-                        else
-                          GestureDetector(
-                            onLongPressStart: (_) => unawaited(_startRecording()),
-                            onLongPressEnd: (_) =>
-                                unawaited(_stopAndSendRecording()),
-                            child: VoidIconButton(
-                              icon: Icons.mic_none_rounded,
-                              tooltip: 'Tap or hold to record voice note',
-                              onPressed: () => unawaited(_startRecording()),
+                          const SizedBox(width: VoidSpacing.xs),
+                          if (hasText)
+                            VoidIconButton(
+                              icon: isEditing
+                                  ? Icons.check_rounded
+                                  : Icons.arrow_upward_rounded,
+                              backgroundColor: c.accent,
+                              color: c.accentInk,
+                              tooltip: isEditing ? 'Save edit' : 'Send',
+                              canRequestFocus: false,
+                              onPressed: _sending ? null : _submitComposer,
+                            )
+                          else
+                            GestureDetector(
+                              onLongPressStart: (_) =>
+                                  unawaited(_startRecording()),
+                              onLongPressEnd: (_) =>
+                                  unawaited(_stopAndSendRecording()),
+                              child: VoidIconButton(
+                                icon: Icons.mic_none_rounded,
+                                tooltip: 'Tap or hold to record voice note',
+                                canRequestFocus: false,
+                                onPressed: () => unawaited(_startRecording()),
+                              ),
                             ),
-                          ),
-                      ],
-                    ),
-            ),
-          ],
+                        ],
+                      ),
+              ),
+            ],
+          ),
         ),
       ),
     );
