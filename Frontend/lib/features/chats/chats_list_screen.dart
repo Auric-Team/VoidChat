@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -23,12 +24,22 @@ class ChatsListScreen extends ConsumerStatefulWidget {
 
 class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
   final _searchController = TextEditingController();
+  final _searchFocusNode = FocusNode();
   String _query = '';
 
   @override
   void dispose() {
     _searchController.dispose();
+    _searchFocusNode.dispose();
     super.dispose();
+  }
+
+  void _dismissKeyboard() {
+    _searchFocusNode.unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
+    SystemChannels.textInput.invokeMethod<void>('TextInput.hide').catchError(
+      (_) {},
+    );
   }
 
   Future<void> _refresh() async {
@@ -78,8 +89,14 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
               isListening: skydive.isRecordingVoice,
               needsAttention: skydive.pendingConfirm != null,
               tooltip: 'Void Agent (hold for voice)',
-              onTap: () => context.push('/skydive'),
-              onLongPress: () => context.push('/skydive?voice=1'),
+              onTap: () {
+                _dismissKeyboard();
+                context.push('/skydive');
+              },
+              onLongPress: () {
+                _dismissKeyboard();
+                context.push('/skydive?voice=1');
+              },
             ),
           ),
           Padding(
@@ -91,7 +108,10 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
               ),
               clipBehavior: Clip.antiAlias,
               child: InkWell(
-                onTap: () => context.push('/calls/history'),
+                onTap: () {
+                  _dismissKeyboard();
+                  context.push('/calls/history');
+                },
                 child: SizedBox(
                   width: 34,
                   height: 34,
@@ -116,7 +136,10 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
               ),
               clipBehavior: Clip.antiAlias,
               child: InkWell(
-                onTap: () => context.push('/new-chat'),
+                onTap: () {
+                  _dismissKeyboard();
+                  context.push('/new-chat');
+                },
                 child: SizedBox(
                   height: 34,
                   child: Padding(
@@ -172,20 +195,27 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
               VoidSpacing.lg,
               VoidSpacing.sm,
             ),
-            child: VoidTextField(
-              controller: _searchController,
-              hint: 'Search conversations',
-              prefixIcon: Icons.search_rounded,
-              onChanged: (value) => setState(() => _query = value.trim().toLowerCase()),
-              suffix: _query.isNotEmpty
-                  ? IconButton(
-                      icon: Icon(Icons.close_rounded, size: 18, color: c.inkMuted),
-                      onPressed: () {
-                        _searchController.clear();
-                        setState(() => _query = '');
-                      },
-                    )
-                  : null,
+            child: TapRegion(
+              onTapOutside: (_) => _dismissKeyboard(),
+              child: VoidTextField(
+                controller: _searchController,
+                focusNode: _searchFocusNode,
+                hint: 'Search conversations',
+                prefixIcon: Icons.search_rounded,
+                onChanged: (value) =>
+                    setState(() => _query = value.trim().toLowerCase()),
+                suffix: _query.isNotEmpty
+                    ? IconButton(
+                        icon: Icon(Icons.close_rounded,
+                            size: 18, color: c.inkMuted),
+                        onPressed: () {
+                          _searchController.clear();
+                          setState(() => _query = '');
+                          _dismissKeyboard();
+                        },
+                      )
+                    : null,
+              ),
             ),
           ),
           Expanded(
@@ -255,7 +285,10 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
                                 : 'Try a different name or handle.',
                             actionLabel: _query.isEmpty ? 'New chat' : null,
                             onAction: _query.isEmpty
-                                ? () => context.push('/new-chat')
+                                ? () {
+                                    _dismissKeyboard();
+                                    context.push('/new-chat');
+                                  }
                                 : null,
                           ),
                         ),
@@ -285,7 +318,10 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
                         isTyping: isTyping,
                         showHandle: showHandle,
                         httpHeaders: authHeaders,
-                        onTap: () => context.push('/chat/${conv.id}'),
+                        onTap: () {
+                          _dismissKeyboard();
+                          context.push('/chat/${conv.id}');
+                        },
                       );
                     },
                   ),

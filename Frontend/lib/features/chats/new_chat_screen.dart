@@ -213,7 +213,7 @@ class _NewChatScreenState extends ConsumerState<NewChatScreen> {
               controller: _searchController,
               hint: 'Search by @username',
               prefixIcon: Icons.search_rounded,
-              autofocus: !_groupMode,
+              autofocus: false,
               enabled: !_creating,
               onChanged: _onQueryChanged,
             ),

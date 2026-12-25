@@ -228,7 +228,7 @@ class SkydiveSettings {
     this.brainUrl = '',
     this.wirePlatform = 'linux',
     this.driveConsent = true,
-    this.confirmations = true,
+    this.confirmations = false,
     this.confirmEveryAction = false,
     this.checkSteps = false,
     this.drawEnabled = true,
@@ -240,7 +240,7 @@ class SkydiveSettings {
     this.memory = '',
   });
 
-  static const int currentSchemaVersion = 2;
+  static const int currentSchemaVersion = 3;
   static const String _legacyLocalBrainUrl = 'ws://127.0.0.1:8765/v1/session';
 
   static String get defaultBrainUrl => ApiConfig.skydiveWsUrl;
@@ -331,7 +331,7 @@ class SkydiveSettings {
     final rawUrl = (json['brainUrl'] as String?)?.trim() ?? '';
     final schemaVersion = (json['schemaVersion'] as num?)?.toInt() ?? 1;
     final rawEngine = SkydiveEngineKind.fromId(json['engine'] as String?);
-    final isLegacyDryRun = schemaVersion < currentSchemaVersion &&
+    final isLegacyDryRun = schemaVersion < 2 &&
         rawEngine == SkydiveEngineKind.demoDryRun &&
         (rawUrl.isEmpty || rawUrl == _legacyLocalBrainUrl);
     final engine =
@@ -341,13 +341,18 @@ class SkydiveSettings {
         : SkydiveMode.fromWire(json['mode'] as String?);
     final driveConsent =
         isLegacyDryRun ? true : (json['driveConsent'] as bool? ?? true);
+    // Schema v3: default confirmations off so explicit user commands don't loop
+    // on "CONFIRM ACTION: click Send" (users can re-enable in Settings).
+    final confirmations = schemaVersion < 3
+        ? false
+        : (json['confirmations'] as bool? ?? false);
     return SkydiveSettings(
       engine: engine,
       mode: mode,
       brainUrl: rawUrl == _legacyLocalBrainUrl ? '' : rawUrl,
       wirePlatform: (json['wirePlatform'] as String?) ?? 'linux',
       driveConsent: driveConsent,
-      confirmations: json['confirmations'] as bool? ?? true,
+      confirmations: confirmations,
       confirmEveryAction: json['confirmEveryAction'] as bool? ?? false,
       checkSteps: json['checkSteps'] as bool? ?? false,
       drawEnabled: json['drawEnabled'] as bool? ?? true,
@@ -521,6 +526,7 @@ class SkydiveController extends Notifier<SkydiveState> {
   String? _lastFrontmostPackage;
   String? _activeAssistantEntryId;
   DateTime? _lastFrameSentAt;
+  final Set<String> _approvedTaskSignatures = <String>{};
   bool _studioForeground = false;
 
   /// Called by [SkydiveScreen] so native system overlays never duplicate or
@@ -782,6 +788,7 @@ class SkydiveController extends Notifier<SkydiveState> {
     _confirmTicker?.cancel();
     _localConfirmCompleter?.complete(false);
     _localConfirmCompleter = null;
+    _approvedTaskSignatures.clear();
 
     await stopVoiceInput(sendEnd: false);
     await _transportSub?.cancel();
@@ -833,6 +840,7 @@ class SkydiveController extends Notifier<SkydiveState> {
     }
 
     _safetyGate.resetTask();
+    _approvedTaskSignatures.clear();
     _activeAssistantEntryId = null;
     _appendTimeline(
       SkydiveTimelineEntry(
@@ -1012,6 +1020,7 @@ class SkydiveController extends Notifier<SkydiveState> {
     _confirmTicker?.cancel();
     _localConfirmCompleter?.complete(false);
     _localConfirmCompleter = null;
+    _approvedTaskSignatures.clear();
 
     await stopVoiceInput(sendEnd: false);
     await _transport?.sendInputNack(scope: 'escape');
@@ -1393,12 +1402,13 @@ class SkydiveController extends Notifier<SkydiveState> {
               .where((e) => e.n == parsed.elementN)
               .firstOrNull
           : null;
+      final targetLabel = targetEl?.displayText ?? parsed.text;
       final verdict = _safetyGate.evaluate(
         command: parsed,
         mode: mode,
         confirmationsEnabled: state.settings.confirmations,
         confirmEveryAction: state.settings.confirmEveryAction,
-        targetElementLabel: targetEl?.displayText,
+        targetElementLabel: targetLabel,
         frontmostApp: _lastFrontmostApp,
         frontmostPackage: _lastFrontmostPackage,
         currentVoidChatRoute: _currentVoidChatRoute(),
@@ -1423,22 +1433,33 @@ class SkydiveController extends Notifier<SkydiveState> {
       }
 
       if (verdict.kind == SkydiveSafetyVerdictKind.confirm) {
-        final approved = await _awaitLocalConfirm(
-          cmdId: wireCmd.cmdId,
-          summary: targetEl != null
-              ? '${parsed.verb} "${targetEl.displayText}"'
-              : wireCmd.line,
-          risk: verdict.risk,
-          reason: verdict.reason,
-        );
-        if (!approved) {
-          results.add(<String, dynamic>{
-            'cmd_id': wireCmd.cmdId,
-            'ok': false,
-            'at': SkydiveProtocol.nowSeconds(),
-            'error': 'element_disabled',
-          });
-          continue;
+        final approvalKey =
+            '${parsed.verb}|${(targetLabel ?? wireCmd.line).trim().toLowerCase()}';
+        final alreadyApproved = _approvedTaskSignatures.contains(approvalKey) ||
+            (!state.settings.confirmEveryAction &&
+                _approvedTaskSignatures.contains('__task_approved__'));
+        if (!alreadyApproved) {
+          final approved = await _awaitLocalConfirm(
+            cmdId: wireCmd.cmdId,
+            summary: targetLabel != null && targetLabel.isNotEmpty
+                ? '${parsed.verb} "$targetLabel"'
+                : wireCmd.line,
+            risk: verdict.risk,
+            reason: verdict.reason,
+          );
+          if (!approved) {
+            results.add(<String, dynamic>{
+              'cmd_id': wireCmd.cmdId,
+              'ok': false,
+              'at': SkydiveProtocol.nowSeconds(),
+              'error': 'element_disabled',
+            });
+            continue;
+          }
+          _approvedTaskSignatures.add(approvalKey);
+          if (!state.settings.confirmEveryAction) {
+            _approvedTaskSignatures.add('__task_approved__');
+          }
         }
       }
 

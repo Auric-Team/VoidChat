@@ -1259,6 +1259,11 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
     return PopScope(
       canPop: !_isSelecting,
       onPopInvokedWithResult: (didPop, _) {
+        _composerFocusNode.unfocus();
+        FocusManager.instance.primaryFocus?.unfocus();
+        SystemChannels.textInput.invokeMethod<void>('TextInput.hide').catchError(
+          (_) {},
+        );
         if (!didPop && _isSelecting) {
           _clearSelection();
         }
@@ -2024,6 +2029,10 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                             maxLines: 5,
                             textCapitalization: TextCapitalization.sentences,
                             onChanged: _onComposerChanged,
+                            onTapOutside: (_) {
+                              _composerFocusNode.unfocus();
+                              FocusManager.instance.primaryFocus?.unfocus();
+                            },
                             cursorColor: c.inkPrimary,
                             style: VoidTypography.body.copyWith(color: c.inkPrimary),
                             decoration: InputDecoration(

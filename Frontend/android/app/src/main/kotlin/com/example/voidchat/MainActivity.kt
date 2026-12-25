@@ -8,12 +8,19 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.inputmethod.InputMethodManager
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -33,6 +40,7 @@ class MainActivity : FlutterActivity() {
 
     private var callsChannel: MethodChannel? = null
     private var endCallReceiverRegistered = false
+    private var wasStopped = false
     private val skydiveAudioPlayer = VoidSkydiveAudioPlayer()
     private var skydiveEventSink: EventChannel.EventSink? = null
 
@@ -46,6 +54,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureEdgeToEdge()
         handleCallLaunchIntent(intent, notifyChannel = false)
         val filter = IntentFilter(VoidCallService.ACTION_END_ACTIVE_CALL_UI)
         ContextCompat.registerReceiver(
@@ -55,6 +64,69 @@ class MainActivity : FlutterActivity() {
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         endCallReceiverRegistered = true
+    }
+
+    override fun onStop() {
+        wasStopped = true
+        // Prevent Samsung/Android 16-17 HoneyBoard ghost IME insets (`mInputShown=true`,
+        // `NO_SURFACE`) when returning from Recents or another app.
+        clearGhostIme()
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        configureEdgeToEdge()
+        if (wasStopped) {
+            wasStopped = false
+            clearGhostIme()
+        }
+        window.decorView.post {
+            ViewCompat.requestApplyInsets(window.decorView)
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            window.decorView.post {
+                ViewCompat.requestApplyInsets(window.decorView)
+            }
+        }
+    }
+
+    private fun configureEdgeToEdge() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = Color.TRANSPARENT
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !isNight
+        controller.isAppearanceLightNavigationBars = !isNight
+    }
+
+    private fun clearGhostIme() {
+        try {
+            WindowInsetsControllerCompat(window, window.decorView)
+                .hide(WindowInsetsCompat.Type.ime())
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            window.decorView.windowToken?.let { token ->
+                imm?.hideSoftInputFromWindow(token, 0)
+            }
+            window.decorView.clearFocus()
+            window.decorView.post {
+                ViewCompat.requestApplyInsets(window.decorView)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     override fun onDestroy() {

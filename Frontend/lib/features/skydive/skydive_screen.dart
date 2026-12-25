@@ -36,6 +36,15 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
   final Set<String> _expandedStepEntryIds = <String>{};
   SkydiveController? _skydiveCtrl;
   bool _hasText = false;
+  bool _nativeStatusChecked = false;
+
+  void _dismissKeyboard() {
+    _focusNode.unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
+    SystemChannels.textInput.invokeMethod<void>('TextInput.hide').catchError(
+      (_) {},
+    );
+  }
 
   @override
   void initState() {
@@ -49,6 +58,7 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
       ctrl.setStudioForeground(true);
       await ctrl.refreshNativeStatus();
       if (!mounted) return;
+      setState(() => _nativeStatusChecked = true);
       final current = ref.read(skydiveControllerProvider);
       if (!current.isConnected) {
         await ctrl.connect();
@@ -111,6 +121,7 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
   }
 
   void _openSettings() {
+    _dismissKeyboard();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -221,8 +232,9 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
       },
     );
 
-    final needsAccessibility =
-        state.nativeStatus.isAndroid && !state.nativeStatus.accessibilityConnected;
+    final needsAccessibility = _nativeStatusChecked &&
+        state.nativeStatus.isAndroid &&
+        !state.nativeStatus.accessibilityConnected;
     final visibleEntries = state.timeline
         .where((e) => !(e.kind == 'safety' && e.outcome == 'allow'))
         .toList(growable: false);
@@ -236,7 +248,11 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
         (showPendingBubble ? 1 : 0) +
         (state.pendingConfirm != null ? 1 : 0);
 
-    return Scaffold(
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        _dismissKeyboard();
+      },
+      child: Scaffold(
       appBar: AppBar(
         titleSpacing: 4,
         title: Row(
@@ -444,6 +460,7 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
           _buildComposer(c, state, ctrl),
         ],
       ),
+      ),
     );
   }
 
@@ -533,6 +550,7 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
                   textInputAction: TextInputAction.send,
                   textCapitalization: TextCapitalization.sentences,
                   onSubmitted: (_) => unawaited(_submitPrompt()),
+                  onTapOutside: (_) => _dismissKeyboard(),
                   cursorColor: c.inkPrimary,
                   style: VoidTypography.body.copyWith(color: c.inkPrimary),
                   decoration: InputDecoration(

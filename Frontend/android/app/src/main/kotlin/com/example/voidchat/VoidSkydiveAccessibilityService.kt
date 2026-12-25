@@ -310,7 +310,9 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
     private fun ensureOverlaysAttached() {
         val wm = windowManager ?: return
         if (drawCanvasView == null) {
-            val canvasView = SkydiveDrawCanvasView(this)
+            val canvasView = SkydiveDrawCanvasView(this).apply {
+                syncVisibility()
+            }
             val drawLp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -564,7 +566,7 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
         fun restoreVisibility() {
             if (restored.compareAndSet(false, true)) {
                 mainHandler.post {
-                    drawCanvasView?.visibility = View.VISIBLE
+                    drawCanvasView?.syncVisibility()
                     hudView?.visibility = if (hudVisible) View.VISIBLE else View.GONE
                 }
             }
@@ -984,14 +986,19 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
                     }
                     val x = (args["x"] as? Number)?.toFloat()
                     val y = (args["y"] as? Number)?.toFloat()
-                    if (x == null || y == null) {
-                        callback(mapOf("ok" to false, "error" to "bad_command", "detail" to "Missing click coordinates"))
+                    if (x != null && y != null) {
+                        val (px, py) = mapPoint(x, y)
+                        dispatchTap(px, py, 50L) { ok ->
+                            callback(mapOf("ok" to ok, "via" to "hid-events"))
+                        }
                         return@post
                     }
-                    val (px, py) = mapPoint(x, y)
-                    dispatchTap(px, py, 50L) { ok ->
-                        callback(mapOf("ok" to ok, "via" to "hid-events"))
+                    val label = (args["text"] as? String)?.trim().orEmpty()
+                    if (label.isNotEmpty()) {
+                        clickElementByLabel(label, isLongClick = false, callback)
+                        return@post
                     }
+                    callback(mapOf("ok" to false, "error" to "bad_command", "detail" to "Missing click target"))
                 }
 
                 "double" -> {
@@ -1025,14 +1032,19 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
                     }
                     val x = (args["x"] as? Number)?.toFloat()
                     val y = (args["y"] as? Number)?.toFloat()
-                    if (x == null || y == null) {
-                        callback(mapOf("ok" to false, "error" to "bad_command", "detail" to "Missing long_click coordinates"))
+                    if (x != null && y != null) {
+                        val (px, py) = mapPoint(x, y)
+                        dispatchTap(px, py, 650L) { ok ->
+                            callback(mapOf("ok" to ok, "via" to "hid-events"))
+                        }
                         return@post
                     }
-                    val (px, py) = mapPoint(x, y)
-                    dispatchTap(px, py, 650L) { ok ->
-                        callback(mapOf("ok" to ok, "via" to "hid-events"))
+                    val label = (args["text"] as? String)?.trim().orEmpty()
+                    if (label.isNotEmpty()) {
+                        clickElementByLabel(label, isLongClick = true, callback)
+                        return@post
                     }
+                    callback(mapOf("ok" to false, "error" to "bad_command", "detail" to "Missing long_click target"))
                 }
 
                 "drag", "swipe" -> {
@@ -1222,6 +1234,136 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
         }
 
         dispatchTap(cx, cy, 650L) { ok ->
+            callback(mapOf("ok" to ok, "via" to "hid-events"))
+        }
+    }
+
+    private fun clickElementByLabel(
+        rawLabel: String,
+        isLongClick: Boolean,
+        callback: (Map<String, Any?>) -> Unit,
+    ) {
+        val needle = rawLabel.trim().lowercase()
+        if (needle.isEmpty()) {
+            callback(mapOf("ok" to false, "error" to "bad_command", "detail" to "Empty label"))
+            return
+        }
+
+        val (targetBounds, performedAction) = withActiveRoot { root ->
+            if (root == null) return@withActiveRoot Pair(null, false)
+            var bestNode: AccessibilityNodeInfo? = null
+            var bestScore = 0
+            val bestBounds = Rect()
+
+            fun consider(node: AccessibilityNodeInfo, score: Int) {
+                if (score <= bestScore) return
+                val bounds = Rect()
+                node.getBoundsInScreen(bounds)
+                if (bounds.isEmpty || !node.isVisibleToUser) return
+                bestNode?.recycle()
+                bestNode = AccessibilityNodeInfo.obtain(node)
+                bestScore = score
+                bestBounds.set(bounds)
+            }
+
+            fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+                if (node == null || depth > 28 || node.isPassword) return
+                if (node.isVisibleToUser) {
+                    val text = node.text?.toString()?.trim()?.lowercase().orEmpty()
+                    val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+                    val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        node.hintText?.toString()?.trim()?.lowercase().orEmpty()
+                    } else {
+                        ""
+                    }
+                    val isInteractive = if (isLongClick) node.isLongClickable else node.isClickable
+                    val interactiveBonus = if (isInteractive) 5 else 0
+                    for (candidate in listOf(text, desc, hint)) {
+                        if (candidate.isEmpty()) continue
+                        val score = when {
+                            candidate == needle -> 100 + interactiveBonus
+                            candidate.startsWith(needle) -> 70 + interactiveBonus
+                            candidate.contains(needle) -> 50 + interactiveBonus
+                            else -> 0
+                        }
+                        if (score > 0) consider(node, score)
+                    }
+                }
+                val count = node.childCount
+                for (i in 0 until count) {
+                    val child = node.getChild(i) ?: continue
+                    try {
+                        walk(child, depth + 1)
+                    } finally {
+                        child.recycle()
+                    }
+                }
+            }
+
+            walk(root, 0)
+            val matched = bestNode ?: return@withActiveRoot Pair(null, false)
+            try {
+                // Walk up to the nearest clickable / long-clickable ancestor for native widgets.
+                var actionable: AccessibilityNodeInfo? = AccessibilityNodeInfo.obtain(matched)
+                var hops = 0
+                while (actionable != null && hops < 4) {
+                    val okCap = if (isLongClick) actionable.isLongClickable else actionable.isClickable
+                    if (okCap) break
+                    val parent = actionable.parent
+                    actionable.recycle()
+                    actionable = parent
+                    hops += 1
+                }
+                val targetNode = actionable ?: AccessibilityNodeInfo.obtain(matched)
+                try {
+                    val cls = targetNode.className?.toString().orEmpty()
+                    val isNative = (cls.startsWith("android.widget.") || cls.startsWith("androidx.")) &&
+                        !cls.contains("WebView", ignoreCase = true)
+                    val targetBoundsOut = Rect().also { targetNode.getBoundsInScreen(it) }
+                    val finalBounds = if (!targetBoundsOut.isEmpty) targetBoundsOut else bestBounds
+                    if (isNative) {
+                        val actionId = if (isLongClick) {
+                            AccessibilityNodeInfo.ACTION_LONG_CLICK
+                        } else {
+                            AccessibilityNodeInfo.ACTION_CLICK
+                        }
+                        val ok = try {
+                            targetNode.performAction(actionId)
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (ok) {
+                            return@withActiveRoot Pair(finalBounds, true)
+                        }
+                    }
+                    Pair(finalBounds, false)
+                } finally {
+                    targetNode.recycle()
+                }
+            } finally {
+                matched.recycle()
+            }
+        }
+
+        if (targetBounds == null || targetBounds.isEmpty) {
+            callback(
+                mapOf(
+                    "ok" to false,
+                    "error" to "stale_target",
+                    "detail" to "Element \"$rawLabel\" not found on screen",
+                ),
+            )
+            return
+        }
+
+        val cx = targetBounds.exactCenterX()
+        val cy = targetBounds.exactCenterY()
+        if (performedAction) {
+            drawCanvasView?.showTapRipple(cx, cy)
+            callback(mapOf("ok" to true, "via" to "ax-press"))
+            return
+        }
+        dispatchTap(cx, cy, if (isLongClick) 650L else 50L) { ok ->
             callback(mapOf("ok" to ok, "via" to "hid-events"))
         }
     }

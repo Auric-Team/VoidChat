@@ -68,12 +68,24 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     }
 
+    init {
+        visibility = View.GONE
+    }
+
     private fun dp(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
+
+    fun syncVisibility() {
+        val next = if (drivingFrameActive || marks.isNotEmpty()) View.VISIBLE else View.GONE
+        if (visibility != next) {
+            visibility = next
+        }
+    }
 
     fun setDrivingFrameActive(active: Boolean) {
         if (drivingFrameActive == active) return
         drivingFrameActive = active
+        syncVisibility()
         invalidate()
     }
 
@@ -83,6 +95,7 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
         while (marks.size > 24) {
             marks.removeAt(0)
         }
+        syncVisibility()
         invalidate()
         scheduleSweep()
     }
@@ -111,12 +124,14 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
 
     fun eraseById(id: String) {
         marks.removeAll { it.id == id }
+        syncVisibility()
         invalidate()
     }
 
     fun clearAll() {
         marks.clear()
         mainHandler.removeCallbacks(sweepRunnable)
+        syncVisibility()
         invalidate()
     }
 
@@ -131,7 +146,10 @@ class SkydiveDrawCanvasView(context: Context) : View(context) {
     private fun pruneExpired() {
         val now = System.currentTimeMillis()
         val changed = marks.removeAll { it.expiresAtMs != null && it.expiresAtMs <= now }
-        if (changed) invalidate()
+        if (changed) {
+            syncVisibility()
+            invalidate()
+        }
         scheduleSweep()
     }
 

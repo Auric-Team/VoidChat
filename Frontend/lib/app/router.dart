@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -40,6 +41,35 @@ class _RouterRefreshListenable extends ChangeNotifier {
   }
 }
 
+void _clearRouteFocus() {
+  FocusManager.instance.primaryFocus?.unfocus();
+  SystemChannels.textInput.invokeMethod<void>('TextInput.hide').catchError(
+    (_) {},
+  );
+}
+
+class _VoidFocusCleanupObserver extends NavigatorObserver {
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    _clearRouteFocus();
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    _clearRouteFocus();
+  }
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
+    _clearRouteFocus();
+  }
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    _clearRouteFocus();
+  }
+}
+
 final routerProvider = Provider<GoRouter>((ref) {
   final refreshListenable = _RouterRefreshListenable(ref);
   ref.onDispose(refreshListenable.dispose);
@@ -47,6 +77,7 @@ final routerProvider = Provider<GoRouter>((ref) {
   return GoRouter(
     initialLocation: '/chats',
     refreshListenable: refreshListenable,
+    observers: <NavigatorObserver>[_VoidFocusCleanupObserver()],
     redirect: (context, state) {
       final auth = ref.read(authStateProvider);
       final pendingRecovery = ref.read(pendingRecoveryKeyProvider);
@@ -208,6 +239,7 @@ class _VoidShellScaffold extends ConsumerWidget {
     ];
 
     return Scaffold(
+      resizeToAvoidBottomInset: false,
       body: navigationShell,
       bottomNavigationBar: Container(
         decoration: BoxDecoration(
@@ -216,6 +248,7 @@ class _VoidShellScaffold extends ConsumerWidget {
         ),
         child: SafeArea(
           top: false,
+          maintainBottomViewPadding: true,
           child: SizedBox(
             height: 60,
             child: Row(
@@ -225,6 +258,7 @@ class _VoidShellScaffold extends ConsumerWidget {
                 return Expanded(
                   child: InkWell(
                     onTap: () {
+                      _clearRouteFocus();
                       ref.read(activeTabIndexProvider.notifier).setIndex(index);
                       navigationShell.goBranch(
                         index,

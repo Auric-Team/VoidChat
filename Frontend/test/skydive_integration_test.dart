@@ -101,6 +101,36 @@ void main() {
       expect(boxDraw.text, equals('Tap here'));
       expect(boxDraw.color, equals('green'));
       expect(boxDraw.keep, isTrue);
+
+      final clickLabel = ParsedSkydiveCommand.parse('click "Send"');
+      expect(clickLabel.verb, equals('click'));
+      expect(clickLabel.elementN, isNull);
+      expect(clickLabel.x, isNull);
+      expect(clickLabel.text, equals('Send'));
+
+      final longClickLabel = ParsedSkydiveCommand.parse('long_click "Settings"');
+      expect(longClickLabel.verb, equals('long_press'));
+      expect(longClickLabel.elementN, isNull);
+      expect(longClickLabel.text, equals('Settings'));
+    });
+
+    test('SkydiveSettings defaults confirmations off and migrates schema v2 -> v3', () {
+      const defaults = SkydiveSettings();
+      expect(defaults.confirmations, isFalse);
+      final migrated = SkydiveSettings.fromJson(const <String, dynamic>{
+        'schemaVersion': 2,
+        'engine': 'brain',
+        'mode': 'drive',
+        'confirmations': true,
+      });
+      expect(migrated.confirmations, isFalse);
+      final optedIn = SkydiveSettings.fromJson(const <String, dynamic>{
+        'schemaVersion': 3,
+        'engine': 'brain',
+        'mode': 'drive',
+        'confirmations': true,
+      });
+      expect(optedIn.confirmations, isTrue);
     });
   });
 
@@ -235,6 +265,7 @@ void main() {
             'schemaVersion': SkydiveSettings.currentSchemaVersion,
             'engine': SkydiveEngineKind.demoDryRun.id,
             'mode': 'dry-run',
+            'confirmations': true,
           }),
         );
 

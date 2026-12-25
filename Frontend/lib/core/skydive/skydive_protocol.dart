@@ -689,6 +689,11 @@ class ParsedSkydiveCommand {
           elementN: elemN,
           x: numAt(0),
           y: numAt(1),
+          text: (elemN == null && numAt(0) == null)
+              ? (quoted.isNotEmpty
+                  ? quoted.first
+                  : (positional.isNotEmpty ? positional.join(' ') : null))
+              : null,
         ),
       'drag' || 'swipe' => ParsedSkydiveCommand(
           verb: 'drag',
