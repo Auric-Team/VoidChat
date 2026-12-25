@@ -21,8 +21,11 @@ const {
   buildProviderRequest,
   findRecentsCardElement,
   findSearchInputElement,
+  getModelCooldownUntil,
   isLikelyPhoneTaskOrScreenQuery,
   parseIntentSteps,
+  parseRetryDelayMs,
+  resetModelCooldowns,
   SkydiveBrainSession,
   wrapPcm16AsWav,
 } = await import("../src/modules/skydive/brain");
@@ -1384,6 +1387,184 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
     } finally {
       session.close();
       void liveServer.stop(true);
+    }
+  });
+
+  test("Gemini 429 cooldown fails over instantly to fallback model #2 and skips cooled primary on next turn", async () => {
+    resetModelCooldowns();
+    expect(parseRetryDelayMs("15", "", 60_000)).toBe(15_000);
+    expect(parseRetryDelayMs(null, '{"error":{"details":[{"retryDelay":"30s"}]}}', 60_000)).toBe(30_000);
+    expect(parseRetryDelayMs(null, "Please retry in 12.5s", 60_000)).toBe(12_500);
+
+    const calledModels: string[] = [];
+    const mockFetch = (async (url: string) => {
+      const m = url.match(/\/models\/([^:]+):generateContent/);
+      const model = decodeURIComponent(m?.[1] ?? "unknown");
+      calledModels.push(model);
+
+      if (model === "gemini-primary-test") {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 429,
+              status: "RESOURCE_EXHAUSTED",
+              details: [{ retryDelay: "30s" }],
+            },
+          }),
+          { status: 429, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      thought: "Handled by fallback",
+                      status: "Ready",
+                      commands: [],
+                      done: true,
+                      finalReply: `OK from ${model}`,
+                      askUser: null,
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const says: string[] = [];
+    let doneCount = 0;
+    let resolveDone: (() => void) | null = null;
+    const allDone = new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("failover timeout")), 5000);
+      resolveDone = () => {
+        clearTimeout(t);
+        resolve();
+      };
+    });
+
+    const session = new SkydiveBrainSession(
+      {
+        sendText(payload) {
+          const env = JSON.parse(payload) as { type: string; data: Record<string, unknown> };
+          if (env.type === "say") says.push(String(env.data.text ?? ""));
+          if (env.type === "task.updated" && env.data.state === "done") {
+            doneCount += 1;
+            if (doneCount === 1) {
+              session.handleMessage(JSON.stringify({ type: "input.text.append", data: { text: "hey again" } }));
+            } else {
+              resolveDone?.();
+            }
+          }
+        },
+      },
+      {
+        llmApiKey: "fake-gemini-key",
+        llmProvider: "gemini",
+        llmModel: "gemini-primary-test",
+        llmFallbackModels: ["gemini-primary-test", "gemini-fallback-test"],
+        fetchImpl: mockFetch,
+      },
+    );
+
+    try {
+      session.handleMessage(JSON.stringify({ type: "session.create", data: { mode: "drive" } }));
+      session.handleMessage(JSON.stringify({ type: "input.text.append", data: { text: "hey" } }));
+      await allDone;
+
+      expect(calledModels).toEqual([
+        "gemini-primary-test",
+        "gemini-fallback-test",
+        "gemini-fallback-test",
+      ]);
+      expect(getModelCooldownUntil("gemini-primary-test")).toBeGreaterThan(Date.now());
+      expect(says).toEqual(["OK from gemini-fallback-test", "OK from gemini-fallback-test"]);
+    } finally {
+      session.close();
+      resetModelCooldowns();
+    }
+  });
+
+  test("all models returning 429 fall back gracefully with zero raw HTTP 429 failure", async () => {
+    resetModelCooldowns();
+    const mockFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 429,
+            status: "RESOURCE_EXHAUSTED",
+            details: [{ retryDelay: "45s" }],
+          },
+        }),
+        { status: 429, headers: { "Content-Type": "application/json" } },
+      )) as unknown as typeof fetch;
+
+    const says: string[] = [];
+    const cmds: string[] = [];
+    let resolvedCount = 0;
+    let resolveBoth: (() => void) | null = null;
+    const bothDone = new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("all-429 timeout")), 5000);
+      resolveBoth = () => {
+        clearTimeout(t);
+        resolve();
+      };
+    });
+
+    const session = new SkydiveBrainSession(
+      {
+        sendText(payload) {
+          const env = JSON.parse(payload) as { type: string; data: Record<string, unknown> };
+          if (env.type === "say") says.push(String(env.data.text ?? ""));
+          if (env.type === "computer.commands") {
+            const list = (env.data.cmds as Array<{ cmd_id: string; line: string }>) ?? [];
+            cmds.push(...list.map((c) => c.line));
+            session.handleMessage(
+              JSON.stringify({
+                type: "computer.command.results",
+                data: { results: list.map((c) => ({ cmd_id: c.cmd_id, ok: true })) },
+              }),
+            );
+          }
+          if (env.type === "task.updated" && (env.data.state === "done" || env.data.state === "stopped")) {
+            resolvedCount += 1;
+            if (resolvedCount === 1) {
+              session.handleMessage(JSON.stringify({ type: "input.text.append", data: { text: "open settings" } }));
+            } else {
+              resolveBoth?.();
+            }
+          }
+        },
+      },
+      {
+        llmApiKey: "fake-gemini-key",
+        llmProvider: "gemini",
+        llmModel: "gemini-all429-a",
+        llmFallbackModels: ["gemini-all429-a", "gemini-all429-b"],
+        fetchImpl: mockFetch,
+      },
+    );
+
+    try {
+      session.handleMessage(JSON.stringify({ type: "session.create", data: { mode: "drive" } }));
+      session.handleMessage(JSON.stringify({ type: "input.text.append", data: { text: "tell me a joke" } }));
+      await bothDone;
+
+      expect(says[0]).toBe("Rate limit reached momentarily — try again in a few seconds.");
+      expect(says.join(" ")).not.toContain("HTTP 429");
+      expect(says.join(" ")).not.toContain("Task failed:");
+      expect(cmds).toEqual(['open "Settings"']);
+    } finally {
+      session.close();
+      resetModelCooldowns();
     }
   });
 });

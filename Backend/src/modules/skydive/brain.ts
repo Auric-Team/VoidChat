@@ -9,7 +9,71 @@ const CMD_RESULT_TIMEOUT_MS = 15_000;
 const AX_REFRESH_TIMEOUT_MS = 1_600;
 const LLM_MAX_STEPS = 30;
 const LLM_TIMEOUT_MS = 45_000;
+const GEMINI_ATTEMPT_TIMEOUT_MS = 12_000;
+const MAX_COOLDOWN_WAIT_MS = 8_000;
+const DEFAULT_429_COOLDOWN_MS = 60_000;
+const DEFAULT_503_COOLDOWN_MS = 30_000;
+const DEFAULT_404_COOLDOWN_MS = 300_000;
 const WAIT_MIN_MS = 200;
+
+export const GEMINI_FALLBACK_MODELS: readonly string[] = [
+  "gemini-3-flash-preview",
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-flash-lite-latest",
+  "gemini-3.8-flash",
+];
+
+// Process-wide per-model rate-limit cooldown timestamps (epoch ms).
+const modelCooldownUntil = new Map<string, number>();
+
+export function resetModelCooldowns(): void {
+  modelCooldownUntil.clear();
+}
+
+export function getModelCooldownUntil(model: string): number {
+  return modelCooldownUntil.get(model) ?? 0;
+}
+
+export class SkydiveRateLimitError extends Error {
+  constructor(message = "Rate limit reached momentarily — try again in a few seconds.") {
+    super(message);
+    this.name = "SkydiveRateLimitError";
+  }
+}
+
+export function parseRetryDelayMs(
+  retryAfterHeader: string | null,
+  bodyText: string,
+  fallbackMs: number,
+): number {
+  const clamp = (ms: number) => Math.max(1_000, Math.min(300_000, Math.round(ms)));
+  if (retryAfterHeader) {
+    const trimmed = retryAfterHeader.trim();
+    const numericSec = Number.parseFloat(trimmed);
+    if (Number.isFinite(numericSec) && numericSec > 0) {
+      return clamp(numericSec * 1_000);
+    }
+    const asDate = Date.parse(trimmed);
+    if (Number.isFinite(asDate) && asDate > Date.now()) {
+      return clamp(asDate - Date.now());
+    }
+  }
+  const jsonDelayMatch = bodyText.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (jsonDelayMatch) {
+    const sec = Number.parseFloat(jsonDelayMatch[1] ?? "");
+    if (Number.isFinite(sec) && sec > 0) return clamp(sec * 1_000);
+  }
+  const textDelayMatch = bodyText.match(/retry\s+in\s+(\d+(?:\.\d+)?)\s*(ms|s)/i);
+  if (textDelayMatch) {
+    const val = Number.parseFloat(textDelayMatch[1] ?? "");
+    const unit = (textDelayMatch[2] ?? "s").toLowerCase();
+    if (Number.isFinite(val) && val > 0) {
+      return clamp(unit === "ms" ? val : val * 1_000);
+    }
+  }
+  return clamp(fallbackMs);
+}
 const WAIT_MAX_MS = 5_000;
 const MAX_HISTORY_ITEMS = 24;
 const MAX_CHAT_HISTORY_ENTRIES = 20;
@@ -31,6 +95,7 @@ export interface SkydiveBrainConfig {
   llmApiKey?: string;
   llmProvider?: SkydiveLlmProvider;
   llmModel?: string;
+  llmFallbackModels?: string[];
   llmBaseUrl?: string;
   liveModel?: string;
   fetchImpl?: typeof fetch;
@@ -42,6 +107,7 @@ export interface ResolvedBrainConfig {
   provider: SkydiveBrainProvider;
   apiKey: string;
   model: string;
+  fallbackModels: string[];
   baseUrl: string;
   liveModel: string;
   fetchImpl: typeof fetch;
@@ -193,7 +259,7 @@ const AUTONOMOUS_SYSTEM_PROMPT = [
   "- close_app (safely returns home without killing VoidChat)",
   "- wait 800 (server-side pause in ms, 200..5000)",
   "Rules:",
-  "- Execute 1 to 2 minimal commands per turn, then observe the updated AX tree + screenshot before deciding the next step.",
+  "- Execute 1 to 3 minimal safe sequential commands per turn (e.g. click then type submit), then observe the updated AX tree + screenshot before deciding the next step.",,
   "- Never invent #N IDs not listed in the current AX elements table. For unlabeled icons/canvas items, use click x y from the screenshot.",
   "- To close another app on Android Recents safely: press recents, read the updated AX tree, and swipe ONLY that app's card column (never VoidChat!). If unsure, use close_app.",
   "- If a previous command returned FAILED, adapt immediately (scroll, try alternate #N, pixel click, press back, or open_url).",
@@ -398,6 +464,7 @@ export function resolveBrainConfig(overrides: SkydiveBrainConfig = {}): Resolved
       provider: "builtin-planner",
       apiKey: "",
       model: "deterministic-v1",
+      fallbackModels: [],
       baseUrl: "",
       liveModel,
       fetchImpl,
@@ -406,12 +473,26 @@ export function resolveBrainConfig(overrides: SkydiveBrainConfig = {}): Resolved
   }
 
   const model = explicitModel || envSkydiveModel || DEFAULT_MODELS[provider];
+  const envFallbacks = (process.env.SKYDIVE_LLM_FALLBACK_MODELS ?? "")
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+  const baseFallbacks =
+    overrides.llmFallbackModels && overrides.llmFallbackModels.length > 0
+      ? overrides.llmFallbackModels
+      : envFallbacks.length > 0
+        ? envFallbacks
+        : provider === "gemini"
+          ? [...GEMINI_FALLBACK_MODELS]
+          : [];
+  const fallbackModels = Array.from(new Set([model, ...baseFallbacks].filter(Boolean)));
 
   return {
     mode: "builtin-llm",
     provider,
     apiKey,
     model,
+    fallbackModels,
     baseUrl,
     liveModel,
     fetchImpl,
@@ -925,7 +1006,7 @@ export function findRecentsCardElement(
 function formatAxTable(elements: AxElement[]): string {
   if (elements.length === 0) return "(no accessibility elements)";
   return elements
-    .slice(0, 100)
+    .slice(0, 80)
     .map((el) => {
       const text = elementTextCandidates(el).slice(0, 2).join(" | ");
       return `#${el.n} [${el.role}] "${text}" (${el.x},${el.y},${el.w}x${el.h})`;
@@ -1611,6 +1692,15 @@ export class SkydiveBrainSession {
       await this.runDeterministicPlan(taskId, goal, isAborted);
     } catch (err) {
       if (isAborted()) return;
+      if (err instanceof SkydiveRateLimitError) {
+        const msg = err.message;
+        this.pushChatHistory("assistant", msg);
+        this.sendTaskUpdate(taskId, "stopped", this.activeTaskTitle, [msg]);
+        this.sendLabel("Ready", "Rate limited");
+        this.sendSay(msg);
+        this.activeTaskId = null;
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.sendTaskUpdate(taskId, "stopped", this.activeTaskTitle, [msg]);
       this.sendLabel("Error", msg);
@@ -1657,8 +1747,21 @@ export class SkydiveBrainSession {
           isStagnated,
           includeScreen,
           step === 1 ? audioWavBase64 : undefined,
+          isAborted,
         );
       } catch (err) {
+        if (err instanceof SkydiveRateLimitError && !isAborted()) {
+          if (step === 1 && !audioWavBase64 && isLikelyPhoneTaskOrScreenQuery(goal)) {
+            await this.runDeterministicPlan(
+              taskId,
+              goal,
+              isAborted,
+              "AI rate limit reached momentarily — ran built-in planner instead.",
+            );
+            return;
+          }
+          throw err;
+        }
         if (step === 1 && !audioWavBase64 && !isAborted()) {
           const msg = err instanceof Error ? err.message : String(err);
           await this.runDeterministicPlan(
@@ -1697,7 +1800,7 @@ export class SkydiveBrainSession {
 
       if (decision.commands.length > 0) {
         this.sendLabel("Working", stepStatus);
-        for (const rawLine of decision.commands.slice(0, 4)) {
+        for (const rawLine of decision.commands.slice(0, 3)) {
           if (isAborted()) return;
           const waitMs = parseWaitCommandMs(rawLine);
           if (waitMs !== null) {
@@ -1746,7 +1849,8 @@ export class SkydiveBrainSession {
     step: number,
     isStagnated: boolean,
     includeScreen: boolean,
-    audioWavBase64?: string,
+    audioWavBase64: string | undefined,
+    isAborted: () => boolean,
   ): Promise<LlmPlanDecision | null> {
     const stagnationNotice = isStagnated
       ? "STAGNATION WARNING: The last 2 actions produced an identical AX tree (screen did not change). Do NOT repeat the same action. Try scrolling, clicking a different #N, using pixel coordinates (click x y), pressing back, or open_url."
@@ -1773,63 +1877,184 @@ export class SkydiveBrainSession {
         ? bytesToBase64(this.latestJpeg)
         : null;
 
-    const req = buildProviderRequest({
-      provider: this.activeConfig.provider === "builtin-planner"
-        ? "openai"
-        : this.activeConfig.provider,
-      apiKey: this.activeConfig.apiKey,
-      model: this.activeConfig.model,
-      baseUrl: this.activeConfig.baseUrl,
-      systemPrompt: AUTONOMOUS_SYSTEM_PROMPT,
-      userText,
-      jpegBase64,
-      audioWavBase64,
-    });
+    const provider: SkydiveLlmProvider =
+      this.activeConfig.provider === "builtin-planner" ? "openai" : this.activeConfig.provider;
+    const modelChain =
+      this.activeConfig.fallbackModels.length > 0
+        ? this.activeConfig.fallbackModels
+        : [this.activeConfig.model];
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), LLM_TIMEOUT_MS);
-    timeout.unref?.();
-
-    try {
-      const res = await this.activeConfig.fetchImpl(req.url, {
-        method: "POST",
-        headers: req.headers,
-        signal: controller.signal,
-        body: JSON.stringify(req.body),
+    const callModel = async (
+      model: string,
+    ): Promise<
+      | { ok: true; decision: LlmPlanDecision | null }
+      | { ok: false; retriable: boolean; status: number; message: string; cooldownMs: number }
+    > => {
+      const req = buildProviderRequest({
+        provider,
+        apiKey: this.activeConfig.apiKey,
+        model,
+        baseUrl: this.activeConfig.baseUrl,
+        systemPrompt: AUTONOMOUS_SYSTEM_PROMPT,
+        userText,
+        jpegBase64,
+        audioWavBase64,
       });
-      if (!res.ok) {
-        throw new Error(`${this.activeConfig.provider} HTTP ${res.status}`);
+
+      const timeoutMs =
+        provider === "gemini" && modelChain.length > 1 ? GEMINI_ATTEMPT_TIMEOUT_MS : LLM_TIMEOUT_MS;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), timeoutMs);
+      timeout.unref?.();
+
+      try {
+        const res = await this.activeConfig.fetchImpl(req.url, {
+          method: "POST",
+          headers: req.headers,
+          signal: controller.signal,
+          body: JSON.stringify(req.body),
+        });
+        if (!res.ok) {
+          const bodyText = await res.text().catch(() => "");
+          const isRateOrOverload =
+            res.status === 429 ||
+            res.status === 503 ||
+            /RESOURCE_EXHAUSTED/i.test(bodyText);
+          if (isRateOrOverload) {
+            const fallbackMs =
+              res.status === 503 ? DEFAULT_503_COOLDOWN_MS : DEFAULT_429_COOLDOWN_MS;
+            return {
+              ok: false,
+              retriable: true,
+              status: res.status,
+              message: `${provider} HTTP ${res.status}`,
+              cooldownMs: parseRetryDelayMs(res.headers.get("retry-after"), bodyText, fallbackMs),
+            };
+          }
+          if (res.status === 404 && provider === "gemini" && modelChain.length > 1) {
+            return {
+              ok: false,
+              retriable: true,
+              status: res.status,
+              message: `${provider} HTTP 404`,
+              cooldownMs: DEFAULT_404_COOLDOWN_MS,
+            };
+          }
+          return {
+            ok: false,
+            retriable: false,
+            status: res.status,
+            message: `${provider} HTTP ${res.status}`,
+            cooldownMs: 0,
+          };
+        }
+
+        const json = await res.json();
+        const rawText = req.extractText(json);
+        const obj = extractFirstJsonObject(rawText);
+        if (!obj) {
+          return { ok: true, decision: null };
+        }
+
+        const commands = Array.isArray(obj.commands)
+          ? obj.commands.filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+          : [];
+        const thought = typeof obj.thought === "string" ? obj.thought.trim() : "";
+        const status = typeof obj.status === "string" ? obj.status.trim() : "";
+        const finalReply =
+          typeof obj.finalReply === "string" && obj.finalReply.trim()
+            ? obj.finalReply.trim()
+            : typeof obj.say === "string" && obj.say.trim()
+              ? obj.say.trim()
+              : "";
+        const askUser =
+          typeof obj.askUser === "string" && obj.askUser.trim() ? obj.askUser.trim() : null;
+
+        return {
+          ok: true,
+          decision: {
+            thought,
+            status,
+            commands,
+            done: obj.done === true,
+            finalReply,
+            askUser,
+          },
+        };
+      } catch (err) {
+        if (provider === "gemini" && modelChain.length > 1) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false,
+            retriable: true,
+            status: 504,
+            message: msg,
+            cooldownMs: DEFAULT_503_COOLDOWN_MS,
+          };
+        }
+        throw err;
+      } finally {
+        clearTimeout(timeout);
       }
-      const json = await res.json();
-      const rawText = req.extractText(json);
-      const obj = extractFirstJsonObject(rawText);
-      if (!obj) return null;
+    };
 
-      const commands = Array.isArray(obj.commands)
-        ? obj.commands.filter((c): c is string => typeof c === "string" && c.trim().length > 0)
-        : [];
-      const thought = typeof obj.thought === "string" ? obj.thought.trim() : "";
-      const status = typeof obj.status === "string" ? obj.status.trim() : "";
-      const finalReply =
-        typeof obj.finalReply === "string" && obj.finalReply.trim()
-          ? obj.finalReply.trim()
-          : typeof obj.say === "string" && obj.say.trim()
-            ? obj.say.trim()
-            : "";
-      const askUser =
-        typeof obj.askUser === "string" && obj.askUser.trim() ? obj.askUser.trim() : null;
+    const now = Date.now();
+    const readyModels = modelChain.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+    let sawRateLimit = false;
+    let lastErrorMessage = "";
 
-      return {
-        thought,
-        status,
-        commands,
-        done: obj.done === true,
-        finalReply,
-        askUser,
-      };
-    } finally {
-      clearTimeout(timeout);
+    for (const model of readyModels) {
+      if (isAborted()) return null;
+      const attempt = await callModel(model);
+      if (attempt.ok) {
+        modelCooldownUntil.delete(model);
+        return attempt.decision;
+      }
+      if (!attempt.retriable) {
+        throw new Error(attempt.message);
+      }
+      sawRateLimit = true;
+      lastErrorMessage = attempt.message;
+      modelCooldownUntil.set(model, Date.now() + attempt.cooldownMs);
     }
+
+    // All models are currently cooled down: wait once if the soonest expires within 8s.
+    if (provider === "gemini" && modelChain.length > 0 && !isAborted()) {
+      let soonestModel = modelChain[0]!;
+      let soonestUntil = modelCooldownUntil.get(soonestModel) ?? 0;
+      for (const m of modelChain) {
+        const until = modelCooldownUntil.get(m) ?? 0;
+        if (until < soonestUntil) {
+          soonestUntil = until;
+          soonestModel = m;
+        }
+      }
+      const waitMs = Math.max(0, soonestUntil - Date.now());
+      if (waitMs > 0 && waitMs <= MAX_COOLDOWN_WAIT_MS) {
+        await sleepAbortable(waitMs + 250, isAborted);
+        if (!isAborted()) {
+          const retryAttempt = await callModel(soonestModel);
+          if (retryAttempt.ok) {
+            modelCooldownUntil.delete(soonestModel);
+            return retryAttempt.decision;
+          }
+          if (!retryAttempt.retriable) {
+            throw new Error(retryAttempt.message);
+          }
+          modelCooldownUntil.set(soonestModel, Date.now() + retryAttempt.cooldownMs);
+        }
+      }
+      throw new SkydiveRateLimitError(
+        "Rate limit reached momentarily — try again in a few seconds.",
+      );
+    }
+
+    if (sawRateLimit) {
+      throw new SkydiveRateLimitError(
+        "Rate limit reached momentarily — try again in a few seconds.",
+      );
+    }
+    throw new Error(lastErrorMessage || `${provider} request failed`);
   }
 
   private async runDeterministicPlan(
