@@ -169,6 +169,14 @@ export class SkydiveRelayManager {
             this.teardownActive(1011, "client send failed");
           }
         },
+        sendBinary: (payload) => {
+          if (this.active !== session) return;
+          try {
+            clientWs.sendBinary(payload);
+          } catch {
+            this.teardownActive(1011, "client binary send failed");
+          }
+        },
         close: (code = 1000, reason = "skydive brain closed") => {
           if (this.active !== session) return;
           this.teardownActive(sanitizeWsCloseCode(code), reason);

@@ -21,7 +21,10 @@ const {
   buildProviderRequest,
   findRecentsCardElement,
   findSearchInputElement,
+  isLikelyPhoneTaskOrScreenQuery,
   parseIntentSteps,
+  SkydiveBrainSession,
+  wrapPcm16AsWav,
 } = await import("../src/modules/skydive/brain");
 const { Hono } = await import("hono");
 import type { WsData } from "../src/ws/hub";
@@ -1156,4 +1159,231 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
     },
     15_000,
   );
+
+  test("fast chat skips ax.query, preserves rolling chatHistory across turns, supports Vertex URL & WAV audio", async () => {
+    expect(isLikelyPhoneTaskOrScreenQuery("Hey")).toBe(false);
+    expect(isLikelyPhoneTaskOrScreenQuery("Tell me a joke")).toBe(false);
+    expect(isLikelyPhoneTaskOrScreenQuery("Open chrome")).toBe(true);
+    expect(isLikelyPhoneTaskOrScreenQuery("what's on my screen?")).toBe(true);
+
+    const vertexReq = buildProviderRequest({
+      provider: "gemini",
+      apiKey: "fake-key",
+      model: "gemini-3-flash-preview",
+      baseUrl: "https://aiplatform.googleapis.com",
+      systemPrompt: "sys",
+      userText: "hello",
+      audioWavBase64: "UklGRg==",
+    });
+    expect(vertexReq.url).toBe(
+      "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3-flash-preview:generateContent?key=fake-key",
+    );
+    const vertexParts =
+      ((vertexReq.body.contents as Array<{ parts: Array<Record<string, unknown>> }>)[0]?.parts) ?? [];
+    expect(vertexParts.some((p) => (p.inlineData as { mimeType?: string } | undefined)?.mimeType === "audio/wav")).toBe(true);
+
+    const wav = wrapPcm16AsWav(new Uint8Array([1, 2, 3, 4]));
+    expect(String.fromCharCode(...wav.subarray(0, 4))).toBe("RIFF");
+    expect(String.fromCharCode(...wav.subarray(8, 12))).toBe("WAVE");
+    expect(wav.byteLength).toBe(48);
+
+    const sentEnvelopes: Array<{ type: string; data: Record<string, unknown> }> = [];
+    const seenPrompts: string[] = [];
+    const mockFetch = (async (_url: string, init?: RequestInit) => {
+      const bodyStr = String(init?.body ?? "");
+      seenPrompts.push(bodyStr);
+      const replyText =
+        seenPrompts.length === 1
+          ? JSON.stringify({
+              thought: "Greeting",
+              status: "Ready",
+              commands: [],
+              done: true,
+              finalReply: "Hey Sam! What's up?",
+              askUser: null,
+            })
+          : JSON.stringify({
+              thought: "Recall name from rolling history",
+              status: "Ready",
+              commands: [],
+              done: true,
+              finalReply: "Your name is Sam.",
+              askUser: null,
+            });
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: replyText }] } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    let doneCount = 0;
+    let resolveSecondDone: (() => void) | null = null;
+    const secondDone = new Promise<void>((resolve) => {
+      resolveSecondDone = resolve;
+    });
+
+    const session = new SkydiveBrainSession(
+      {
+        sendText(payload) {
+          const env = JSON.parse(payload) as { type: string; data: Record<string, unknown> };
+          sentEnvelopes.push(env);
+          if (env.type === "task.updated" && env.data.state === "done") {
+            doneCount += 1;
+            if (doneCount === 1) {
+              session.handleMessage(
+                JSON.stringify({ type: "input.text.append", data: { text: "What is my name?" } }),
+              );
+            } else if (doneCount === 2) {
+              resolveSecondDone?.();
+            }
+          }
+        },
+      },
+      { llmApiKey: "fake-gemini-key", llmProvider: "gemini", fetchImpl: mockFetch },
+    );
+
+    session.handleMessage(JSON.stringify({ type: "session.create", data: { mode: "drive" } }));
+    session.handleMessage(
+      JSON.stringify({ type: "input.text.append", data: { text: "Hey, my name is Sam" } }),
+    );
+    await secondDone;
+    session.close();
+
+    // Zero ax.query emitted for pure chat turns!
+    expect(sentEnvelopes.some((e) => e.type === "ax.query")).toBe(false);
+    expect(seenPrompts[1]).toContain("Hey, my name is Sam");
+    expect(seenPrompts[1]).toContain("Hey Sam! What's up?");
+    const says = sentEnvelopes.filter((e) => e.type === "say").map((e) => e.data.text);
+    expect(says).toEqual(["Hey Sam! What's up?", "Your name is Sam."]);
+  });
+
+  test("Gemini Live WS bridge relays PCM16 audio_in/voice_out, transcripts, and run_android_commands tool calls", async () => {
+    const liveServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req, { data: undefined })) return undefined;
+        return new Response("upgrade required", { status: 400 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          if ("setup" in msg) {
+            ws.send(JSON.stringify({ setupComplete: {} }));
+          } else if ("realtimeInput" in msg) {
+            const ri = msg.realtimeInput as { audioStreamEnd?: boolean };
+            if (ri.audioStreamEnd) {
+              ws.send(
+                JSON.stringify({
+                  serverContent: {
+                    inputTranscription: { text: "open settings" },
+                    outputTranscription: { text: "Opening Settings." },
+                    modelTurn: {
+                      parts: [
+                        {
+                          inlineData: {
+                            mimeType: "audio/pcm;rate=24000",
+                            data: Buffer.from([10, 20, 30, 40]).toString("base64"),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                }),
+              );
+              ws.send(
+                JSON.stringify({
+                  toolCall: {
+                    functionCalls: [
+                      {
+                        id: "fc_1",
+                        name: "run_android_commands",
+                        args: { commands: ['open "Settings"'], status: "Opening Settings" },
+                      },
+                    ],
+                  },
+                }),
+              );
+            }
+          } else if ("toolResponse" in msg) {
+            ws.send(
+              JSON.stringify({
+                serverContent: { outputTranscription: { text: "TOOL_OK" } },
+              }),
+            );
+          }
+        },
+      },
+    });
+
+    const textOut: Array<{ type: string; data: Record<string, unknown> }> = [];
+    const binOut: Uint8Array[] = [];
+    let liveToolDone: (() => void) | null = null;
+    const toolDonePromise = new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("live bridge timeout")), 5000);
+      liveToolDone = () => {
+        clearTimeout(t);
+        resolve();
+      };
+    });
+    let liveOnResolve: (() => void) | null = null;
+    const liveOnPromise = new Promise<void>((resolve) => {
+      liveOnResolve = resolve;
+    });
+
+    const session = new SkydiveBrainSession(
+      {
+        sendText(payload) {
+          const env = JSON.parse(payload) as { type: string; data: Record<string, unknown> };
+          textOut.push(env);
+          if (env.type === "live.state" && env.data.on === true) {
+            liveOnResolve?.();
+          } else if (env.type === "computer.commands") {
+            const cmds = (env.data.cmds as Array<{ cmd_id: string }>) ?? [];
+            session.handleMessage(
+              JSON.stringify({
+                type: "computer.command.results",
+                data: { results: cmds.map((c) => ({ cmd_id: c.cmd_id, ok: true })) },
+              }),
+            );
+          } else if (env.type === "live.transcript" && env.data.text === "TOOL_OK") {
+            liveToolDone?.();
+          }
+        },
+        sendBinary(bytes) {
+          binOut.push(bytes);
+        },
+      },
+      {
+        llmApiKey: "fake-gemini-key",
+        llmProvider: "gemini",
+        liveWsFactory: () => new WebSocket(`ws://127.0.0.1:${liveServer.port}/live`),
+      },
+    );
+
+    try {
+      session.handleMessage(JSON.stringify({ type: "session.create", data: { mode: "drive" } }));
+      session.handleMessage(JSON.stringify({ type: "live.start", data: { provider: "gemini" } }));
+      await liveOnPromise;
+
+      const audioIn = new Uint8Array(17);
+      audioIn[0] = 2; // mediaKindAudioIn
+      session.handleMessage(audioIn);
+      session.handleMessage(JSON.stringify({ type: "input.audio.end", data: {} }));
+      await toolDonePromise;
+
+      expect(binOut.length).toBe(1);
+      expect(binOut[0]![0]).toBe(3); // mediaKindVoiceOut
+      expect(Array.from(binOut[0]!.subarray(13))).toEqual([10, 20, 30, 40]);
+      expect(
+        textOut.some(
+          (e) => e.type === "computer.commands" && JSON.stringify(e.data).includes('open \\"Settings\\"'),
+        ),
+      ).toBe(true);
+      expect(textOut.some((e) => e.type === "live.transcript" && e.data.role === "user" && e.data.text === "open settings")).toBe(true);
+    } finally {
+      session.close();
+      void liveServer.stop(true);
+    }
+  });
 });

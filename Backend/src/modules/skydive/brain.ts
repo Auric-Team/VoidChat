@@ -1,5 +1,10 @@
 const SKYDIVE_MEDIA_HEADER_BYTES = 13;
 const SKYDIVE_MEDIA_SCREEN_FRAME = 1;
+const SKYDIVE_MEDIA_AUDIO_IN = 2;
+const SKYDIVE_MEDIA_VOICE_OUT = 3;
+const SKYDIVE_AUDIO_SAMPLE_RATE = 24_000;
+const MAX_RECORDED_AUDIO_BYTES = 4 * 1024 * 1024;
+const DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-latest";
 const CMD_RESULT_TIMEOUT_MS = 15_000;
 const AX_REFRESH_TIMEOUT_MS = 1_600;
 const LLM_MAX_STEPS = 30;
@@ -7,6 +12,16 @@ const LLM_TIMEOUT_MS = 45_000;
 const WAIT_MIN_MS = 200;
 const WAIT_MAX_MS = 5_000;
 const MAX_HISTORY_ITEMS = 24;
+const MAX_CHAT_HISTORY_ENTRIES = 20;
+
+const PHONE_TASK_OR_SCREEN_RE =
+  /\b(open|launch|start|close|kill|exit|quit|search|google|look\s+up|click|tap|long[_\s]?click|type|enter|write|press|hit|scroll|swipe|drag|dm|send|message|msg|call|dial|play|navigate|recents|overview|home\s+screen|go\s+home|go\s+back|screenshot|screen|looking\s+at|on\s+my\s+phone|what(?:'s|\s+is)\s+open|switch\s+to|turn\s+(?:on|off)|enable|disable|install|chrome|whatsapp|discord|youtube|instagram|telegram|spotify|gmail|maps|settings|camera|gallery|photos|reddit|twitter|play\s+store|messages|calculator|calendar|clock|alarm|files|voidchat)\b/i;
+
+export function isLikelyPhoneTaskOrScreenQuery(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return PHONE_TASK_OR_SCREEN_RE.test(trimmed);
+}
 
 export type SkydiveLlmProvider = "gemini" | "anthropic" | "openai" | "openrouter" | "custom";
 export type SkydiveBrainProvider = SkydiveLlmProvider | "builtin-planner";
@@ -17,7 +32,9 @@ export interface SkydiveBrainConfig {
   llmProvider?: SkydiveLlmProvider;
   llmModel?: string;
   llmBaseUrl?: string;
+  liveModel?: string;
   fetchImpl?: typeof fetch;
+  liveWsFactory?: (url: string) => WebSocket;
 }
 
 export interface ResolvedBrainConfig {
@@ -26,11 +43,14 @@ export interface ResolvedBrainConfig {
   apiKey: string;
   model: string;
   baseUrl: string;
+  liveModel: string;
   fetchImpl: typeof fetch;
+  liveWsFactory: (url: string) => WebSocket;
 }
 
 export interface SkydiveBrainSink {
   sendText(payload: string): void;
+  sendBinary?(payload: Uint8Array): void;
   close?(code?: number, reason?: string): void;
 }
 
@@ -147,7 +167,7 @@ const LLM_REQUIRED_HINT =
   "Connect a Gemini / OpenAI / Anthropic / OpenRouter key in Settings to enable full autonomous thinking across apps.";
 
 const DEFAULT_MODELS: Record<SkydiveLlmProvider, string> = {
-  gemini: "gemini-2.5-flash",
+  gemini: "gemini-3-flash-preview",
   anthropic: "claude-sonnet-4-20250514",
   openai: "gpt-4o",
   openrouter: "google/gemini-2.5-flash",
@@ -155,10 +175,12 @@ const DEFAULT_MODELS: Record<SkydiveLlmProvider, string> = {
 };
 
 const AUTONOMOUS_SYSTEM_PROMPT = [
-  "You are VoidChat's autonomous Android phone agent (Open Skydive v1, ReAct Vision + AX loop).",
-  "You see the live Android screenshot (with Set-of-Marks #N badges when available), the interactive Accessibility element tree, the frontmost app, and recent step outcomes.",
+  "You are Void Agent — VoidChat's intelligent conversational assistant AND autonomous Android phone agent (Open Skydive v1, ReAct Vision + AX loop).",
   "Reply with STRICT JSON ONLY (no markdown fences, no prose outside JSON):",
   '{"thought":"short internal reasoning","status":"concise 3-6 word UI status","commands":["..."],"done":false,"finalReply":"","askUser":null}',
+  "FIRST decide: is the user chatting/asking a general question, OR asking you to do something on their phone?",
+  '- If chatting, greeting, thanking, or asking a general question (e.g. "Hey", "how are you", "what is quantum computing", "tell me a joke"): set "done": true, "commands": [], "status": "Ready", "finalReply": "<crisp, natural, friendly answer>". Take ZERO phone actions!',
+  '- If asking you to DO anything on the phone (e.g. "open chrome", "open chrome search who is tony stark close chrome open whatsapp", "open discord and send someone dm hi"): inspect the live JPEG screenshot (with #N badges when present) + AX elements table and autonomously drive real Android actions step-by-step until complete.',
   "Supported commands:",
   '- open "AppName" (e.g. open "Discord", open "Chrome", open "WhatsApp")',
   '- open_url "https://..." (opens URL directly in Chrome/browser)',
@@ -176,7 +198,8 @@ const AUTONOMOUS_SYSTEM_PROMPT = [
   "- To close another app on Android Recents safely: press recents, read the updated AX tree, and swipe ONLY that app's card column (never VoidChat!). If unsure, use close_app.",
   "- If a previous command returned FAILED, adapt immediately (scroll, try alternate #N, pixel click, press back, or open_url).",
   "- If you receive a STAGNATION WARNING, do NOT repeat the same action.",
-  "- Ask the user via askUser only when blocked on missing critical info (e.g. which contact/password/payment/2FA). Never enter passwords without asking.",
+  '- If a phone action is genuinely ambiguous (e.g. "send someone dm hi" when multiple chats are shown and no recipient was named), ask concisely via "askUser" after opening the app instead of guessing a stranger!',
+  "- Never enter passwords, 2FA codes, or make payments without asking via askUser.",
   "- Set done=true and provide a single crisp finalReply only after verifying on screen that the entire user goal is complete.",
 ].join("\n");
 
@@ -209,6 +232,47 @@ function sleepAbortable(ms: number, isAborted: () => boolean): Promise<void> {
 
 function bytesToBase64(bytes: Uint8Array): string {
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+}
+
+function encodeMediaFrame(kind: number, tsSeconds: number, seq: number, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(SKYDIVE_MEDIA_HEADER_BYTES + payload.length);
+  const view = new DataView(out.buffer, out.byteOffset, SKYDIVE_MEDIA_HEADER_BYTES);
+  view.setUint8(0, kind & 0xff);
+  view.setFloat64(1, tsSeconds, false);
+  view.setUint32(9, seq >>> 0, false);
+  out.set(payload, SKYDIVE_MEDIA_HEADER_BYTES);
+  return out;
+}
+
+export function wrapPcm16AsWav(
+  pcmBytes: Uint8Array,
+  sampleRate = SKYDIVE_AUDIO_SAMPLE_RATE,
+  channels = 1,
+): Uint8Array {
+  const bitsPerSample = 16;
+  const byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const blockAlign = channels * (bitsPerSample / 8);
+  const dataSize = pcmBytes.byteLength;
+  const out = new Uint8Array(44 + dataSize);
+  const view = new DataView(out.buffer, out.byteOffset, 44);
+  const writeAscii = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) out[offset + i] = s.charCodeAt(i);
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, channels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeAscii(36, "data");
+  view.setUint32(40, dataSize, true);
+  out.set(pcmBytes, 44);
+  return out;
 }
 
 function normalizeText(value: string): string {
@@ -279,6 +343,11 @@ export function resolveAppDisplayName(raw: string): string {
  */
 export function resolveBrainConfig(overrides: SkydiveBrainConfig = {}): ResolvedBrainConfig {
   const fetchImpl = overrides.fetchImpl ?? fetch;
+  const liveWsFactory = overrides.liveWsFactory ?? ((url: string) => new WebSocket(url));
+  const liveModel =
+    overrides.liveModel?.trim() ||
+    process.env.SKYDIVE_LIVE_MODEL?.trim() ||
+    DEFAULT_GEMINI_LIVE_MODEL;
 
   const explicitKey = overrides.llmApiKey?.trim() ?? "";
   const explicitProvider = normalizeLlmProvider(overrides.llmProvider);
@@ -330,7 +399,9 @@ export function resolveBrainConfig(overrides: SkydiveBrainConfig = {}): Resolved
       apiKey: "",
       model: "deterministic-v1",
       baseUrl: "",
+      liveModel,
       fetchImpl,
+      liveWsFactory,
     };
   }
 
@@ -342,7 +413,9 @@ export function resolveBrainConfig(overrides: SkydiveBrainConfig = {}): Resolved
     apiKey,
     model,
     baseUrl,
+    liveModel,
     fetchImpl,
+    liveWsFactory,
   };
 }
 
@@ -358,8 +431,9 @@ export function buildProviderRequest(params: {
   systemPrompt: string;
   userText: string;
   jpegBase64?: string | null;
+  audioWavBase64?: string | null;
 }): ProviderRequestPayload {
-  const { provider, apiKey, model, systemPrompt, userText, jpegBase64 } = params;
+  const { provider, apiKey, model, systemPrompt, userText, jpegBase64, audioWavBase64 } = params;
   const trimmedBase = params.baseUrl?.trim().replace(/\/+$/, "") ?? "";
 
   if (provider === "gemini") {
@@ -372,9 +446,21 @@ export function buildProviderRequest(params: {
         },
       });
     }
+    if (audioWavBase64) {
+      parts.push({
+        inlineData: {
+          mimeType: "audio/wav",
+          data: audioWavBase64,
+        },
+      });
+    }
     const base = trimmedBase || "https://generativelanguage.googleapis.com";
+    const isVertex = base.includes("aiplatform.googleapis.com");
+    const path = isVertex
+      ? `/v1/publishers/google/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
+      : `/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
     return {
-      url: `${base}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      url: `${base}${path}`,
       headers: { "Content-Type": "application/json" },
       body: {
         contents: [{ role: "user", parts }],
@@ -921,6 +1007,14 @@ export class SkydiveBrainSession {
 
   private readonly pendingCmdResolvers = new Map<string, (res: CommandResult) => void>();
   private axWaiters: Array<() => void> = [];
+  private chatHistory: Array<{ role: "user" | "assistant"; text: string }> = [];
+
+  private recordedAudioChunks: Uint8Array[] = [];
+  private recordedAudioBytes = 0;
+  private voiceOutSeq = 0;
+  private liveWs: WebSocket | null = null;
+  private liveReady = false;
+  private livePendingPcm: string[] = [];
 
   constructor(sink: SkydiveBrainSink, configOverrides: SkydiveBrainConfig = {}) {
     this.sink = sink;
@@ -944,6 +1038,8 @@ export class SkydiveBrainSession {
       const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
       if (bytes.length > SKYDIVE_MEDIA_HEADER_BYTES && bytes[0] === SKYDIVE_MEDIA_SCREEN_FRAME) {
         this.latestJpeg = new Uint8Array(bytes.subarray(SKYDIVE_MEDIA_HEADER_BYTES));
+      } else if (bytes.length > SKYDIVE_MEDIA_HEADER_BYTES && bytes[0] === SKYDIVE_MEDIA_AUDIO_IN) {
+        this.handleAudioChunk(new Uint8Array(bytes.subarray(SKYDIVE_MEDIA_HEADER_BYTES)));
       }
       return;
     }
@@ -995,15 +1091,13 @@ export class SkydiveBrainSession {
         break;
       }
       case "input.audio.end":
+        this.handleAudioEnd();
+        break;
       case "live.stop":
+        this.stopLiveSession();
         break;
       case "live.start":
-        this.sendEnvelope("live.state", {
-          on: false,
-          provider: this.activeConfig.provider,
-          error:
-            "Built-in Brain accepts text goals and live screen snapshots; continuous voice requires external Brain or client BYOK.",
-        });
+        this.startLiveSession();
         break;
       case "confirm.reply":
         break;
@@ -1016,7 +1110,319 @@ export class SkydiveBrainSession {
     if (this.closed) return;
     this.closed = true;
     this.runGeneration += 1;
+    this.stopLiveSession(false);
+    this.recordedAudioChunks = [];
+    this.recordedAudioBytes = 0;
     this.resolveAllWaiters();
+  }
+
+  private pushChatHistory(role: "user" | "assistant", text: string): void {
+    const clean = text.trim();
+    if (!clean) return;
+    this.chatHistory.push({ role, text: clean.slice(0, 1200) });
+    if (this.chatHistory.length > MAX_CHAT_HISTORY_ENTRIES) {
+      this.chatHistory.splice(0, this.chatHistory.length - MAX_CHAT_HISTORY_ENTRIES);
+    }
+  }
+
+  private formatChatHistory(): string {
+    if (this.chatHistory.length === 0) return "(none)";
+    return this.chatHistory
+      .map((m) => `${m.role === "user" ? "User" : "Void Agent"}: ${m.text}`)
+      .join("\n");
+  }
+
+  private handleAudioChunk(pcm: Uint8Array): void {
+    if (pcm.byteLength === 0) return;
+    if (this.liveWs && this.activeConfig.provider === "gemini") {
+      const b64 = bytesToBase64(pcm);
+      if (this.liveReady && this.liveWs.readyState === WebSocket.OPEN) {
+        try {
+          this.liveWs.send(
+            JSON.stringify({
+              realtimeInput: {
+                mediaChunks: [
+                  { mimeType: `audio/pcm;rate=${SKYDIVE_AUDIO_SAMPLE_RATE}`, data: b64 },
+                ],
+              },
+            }),
+          );
+        } catch {
+          this.stopLiveSession();
+        }
+      } else if (this.livePendingPcm.length < 40) {
+        this.livePendingPcm.push(b64);
+      }
+      return;
+    }
+
+    if (this.recordedAudioBytes + pcm.byteLength <= MAX_RECORDED_AUDIO_BYTES) {
+      this.recordedAudioChunks.push(pcm);
+      this.recordedAudioBytes += pcm.byteLength;
+    }
+  }
+
+  private handleAudioEnd(): void {
+    if (this.liveWs) {
+      if (this.liveReady && this.liveWs.readyState === WebSocket.OPEN) {
+        try {
+          this.liveWs.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+        } catch {
+          this.stopLiveSession();
+        }
+      }
+      return;
+    }
+
+    if (this.recordedAudioChunks.length === 0) return;
+    const merged = new Uint8Array(this.recordedAudioBytes);
+    let offset = 0;
+    for (const chunk of this.recordedAudioChunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    this.recordedAudioChunks = [];
+    this.recordedAudioBytes = 0;
+
+    if (this.activeConfig.mode !== "builtin-llm" || this.activeConfig.provider !== "gemini") {
+      this.sendSay("Voice commands need Gemini configured on the server or in Settings.");
+      return;
+    }
+
+    const wavB64 = bytesToBase64(wrapPcm16AsWav(merged, SKYDIVE_AUDIO_SAMPLE_RATE, 1));
+    void this.runGoal("Respond to or carry out the user's spoken request.", wavB64);
+  }
+
+  private startLiveSession(): void {
+    if (this.activeConfig.mode !== "builtin-llm" || this.activeConfig.provider !== "gemini") {
+      this.sendEnvelope("live.state", {
+        on: false,
+        provider: this.activeConfig.provider,
+        error: "Live voice requires Gemini API key configured on the server or in Settings.",
+      });
+      return;
+    }
+
+    this.stopLiveSession(false);
+    const liveUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(this.activeConfig.apiKey)}`;
+    let ws: WebSocket;
+    try {
+      ws = this.activeConfig.liveWsFactory(liveUrl);
+      ws.binaryType = "arraybuffer";
+    } catch {
+      this.sendEnvelope("live.state", {
+        on: false,
+        provider: "gemini",
+        error: "Failed to open Gemini Live stream.",
+      });
+      return;
+    }
+
+    this.liveWs = ws;
+    this.liveReady = false;
+    this.livePendingPcm = [];
+
+    ws.onopen = () => {
+      if (this.liveWs !== ws) return;
+      const historyBlock = this.chatHistory.length > 0 ? `\n\nRecent conversation:\n${this.formatChatHistory()}` : "";
+      ws.send(
+        JSON.stringify({
+          setup: {
+            model: this.activeConfig.liveModel,
+            generationConfig: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: { prebuiltVoiceConfig: { voiceName: "Aoede" } },
+              },
+            },
+            systemInstruction: {
+              parts: [
+                {
+                  text:
+                    "You are Void Agent, a concise, helpful conversational AI and Android phone assistant. " +
+                    "Chat naturally for questions and greetings; call run_android_commands when the user wants to control their phone." +
+                    historyBlock,
+                },
+              ],
+            },
+            tools: [
+              {
+                functionDeclarations: [
+                  {
+                    name: "run_android_commands",
+                    description:
+                      'Execute Open Skydive Android commands: open "AppName", open_url "https://...", click #N or click x y, long_click #N, type #N "text" [submit], press back|home|enter|recents|search, scroll up|down|left|right, drag x1 y1 x2 y2, close_app.',
+                    parameters: {
+                      type: "OBJECT",
+                      properties: {
+                        commands: { type: "ARRAY", items: { type: "STRING" } },
+                        status: { type: "STRING" },
+                      },
+                      required: ["commands"],
+                    },
+                  },
+                ],
+              },
+            ],
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+          },
+        }),
+      );
+    };
+
+    ws.onmessage = async (ev) => {
+      if (this.liveWs !== ws || this.closed) return;
+      let rawText = "";
+      if (typeof ev.data === "string") {
+        rawText = ev.data;
+      } else if (ev.data instanceof ArrayBuffer) {
+        rawText = new TextDecoder().decode(new Uint8Array(ev.data));
+      } else if (ArrayBuffer.isView(ev.data)) {
+        rawText = new TextDecoder().decode(
+          new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength),
+        );
+      } else if (typeof Blob !== "undefined" && ev.data instanceof Blob) {
+        rawText = await ev.data.text();
+      }
+      if (!rawText) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if ("setupComplete" in msg) {
+        this.liveReady = true;
+        this.sendEnvelope("live.state", {
+          on: true,
+          provider: "gemini",
+          audioRate: SKYDIVE_AUDIO_SAMPLE_RATE,
+        });
+        while (this.livePendingPcm.length > 0 && ws.readyState === WebSocket.OPEN) {
+          const b64 = this.livePendingPcm.shift()!;
+          ws.send(
+            JSON.stringify({
+              realtimeInput: {
+                mediaChunks: [{ mimeType: `audio/pcm;rate=${SKYDIVE_AUDIO_SAMPLE_RATE}`, data: b64 }],
+              },
+            }),
+          );
+        }
+        return;
+      }
+
+      const serverContent = msg.serverContent as Record<string, unknown> | undefined;
+      if (serverContent) {
+        const inputTx = serverContent.inputTranscription as { text?: string } | undefined;
+        if (inputTx?.text?.trim()) {
+          this.pushChatHistory("user", inputTx.text);
+          this.sendEnvelope("live.transcript", {
+            role: "user",
+            text: inputTx.text.trim(),
+            final: true,
+          });
+        }
+        const outputTx = serverContent.outputTranscription as { text?: string } | undefined;
+        if (outputTx?.text?.trim()) {
+          this.pushChatHistory("assistant", outputTx.text);
+          this.sendEnvelope("live.transcript", {
+            role: "agent",
+            text: outputTx.text.trim(),
+            final: true,
+          });
+        }
+        const modelTurn = serverContent.modelTurn as { parts?: Array<Record<string, unknown>> } | undefined;
+        for (const part of modelTurn?.parts ?? []) {
+          const inline = part.inlineData as { mimeType?: string; data?: string } | undefined;
+          if (inline?.data && (inline.mimeType ?? "").startsWith("audio/pcm")) {
+            const rawAudio = new Uint8Array(Buffer.from(inline.data, "base64"));
+            if (rawAudio.byteLength > 0 && this.sink.sendBinary) {
+              this.sink.sendBinary(
+                encodeMediaFrame(SKYDIVE_MEDIA_VOICE_OUT, nowSec(), ++this.voiceOutSeq, rawAudio),
+              );
+            }
+          }
+        }
+      }
+
+      const toolCall = msg.toolCall as
+        | { functionCalls?: Array<{ id?: string; name?: string; args?: Record<string, unknown> }> }
+        | undefined;
+      if (toolCall?.functionCalls?.length) {
+        const gen = this.runGeneration;
+        const isAborted = () => this.closed || this.runGeneration !== gen || this.liveWs !== ws;
+        const responses: Array<Record<string, unknown>> = [];
+        for (const call of toolCall.functionCalls) {
+          if (call.name !== "run_android_commands") continue;
+          const cmds = Array.isArray(call.args?.commands)
+            ? (call.args.commands as unknown[]).filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+            : [];
+          const status = typeof call.args?.status === "string" ? call.args.status : "Running voice command";
+          this.sendLabel("Working", status);
+          const outcomes: string[] = [];
+          for (const line of cmds.slice(0, 4)) {
+            if (isAborted()) break;
+            const waitMs = parseWaitCommandMs(line);
+            if (waitMs !== null) {
+              await sleepAbortable(waitMs, isAborted);
+              outcomes.push(`wait ${waitMs}: ok`);
+              continue;
+            }
+            const res = await this.dispatchCommand(line, isAborted);
+            outcomes.push(`${line}: ${res.ok ? "ok" : res.error ?? "failed"}`);
+          }
+          responses.push({
+            id: call.id ?? "call_1",
+            name: call.name,
+            response: { result: outcomes.join("; ") || "no commands" },
+          });
+        }
+        if (responses.length > 0 && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ toolResponse: { functionResponses: responses } }));
+        }
+        this.sendLabel("Ready", "Listening");
+      }
+    };
+
+    ws.onerror = () => {
+      if (this.liveWs !== ws) return;
+      this.stopLiveSession(true, "Gemini Live connection error");
+    };
+
+    ws.onclose = () => {
+      if (this.liveWs !== ws) return;
+      this.liveWs = null;
+      this.liveReady = false;
+      this.livePendingPcm = [];
+      if (!this.closed) {
+        this.sendEnvelope("live.state", { on: false, provider: "gemini" });
+      }
+    };
+  }
+
+  private stopLiveSession(emitState = true, error?: string): void {
+    const ws = this.liveWs;
+    this.liveWs = null;
+    this.liveReady = false;
+    this.livePendingPcm = [];
+    if (ws) {
+      try {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close(1000, "live stopped");
+        }
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+    if (emitState && !this.closed) {
+      this.sendEnvelope("live.state", {
+        on: false,
+        provider: this.activeConfig.provider,
+        ...(error ? { error } : {}),
+      });
+    }
   }
 
   private onSessionCreate(data: Record<string, unknown>): void {
@@ -1179,28 +1585,34 @@ export class SkydiveBrainSession {
     for (const resolve of waiters) resolve();
   }
 
-  private async runGoal(goal: string): Promise<void> {
+  private async runGoal(goal: string, audioWavBase64?: string): Promise<void> {
     const gen = ++this.runGeneration;
     this.resolveAllWaiters();
 
     const taskId = `task_${++this.taskSeq}`;
     this.activeTaskId = taskId;
-    this.activeTaskTitle = goal;
+    this.activeTaskTitle = audioWavBase64 ? "Voice request" : goal;
     const isAborted = () => this.closed || this.runGeneration !== gen;
 
-    this.sendTaskUpdate(taskId, "active", goal, []);
-    this.sendLabel("Thinking", goal);
+    if (!audioWavBase64) {
+      this.pushChatHistory("user", goal);
+    } else {
+      this.pushChatHistory("user", "[voice message]");
+    }
+
+    this.sendTaskUpdate(taskId, "active", this.activeTaskTitle, []);
+    this.sendLabel("Thinking", this.activeTaskTitle);
 
     try {
       if (this.activeConfig.mode === "builtin-llm") {
-        await this.runAutonomousLlmLoop(taskId, goal, isAborted);
+        await this.runAutonomousLlmLoop(taskId, goal, isAborted, audioWavBase64);
         return;
       }
       await this.runDeterministicPlan(taskId, goal, isAborted);
     } catch (err) {
       if (isAborted()) return;
       const msg = err instanceof Error ? err.message : String(err);
-      this.sendTaskUpdate(taskId, "stopped", goal, [msg]);
+      this.sendTaskUpdate(taskId, "stopped", this.activeTaskTitle, [msg]);
       this.sendLabel("Error", msg);
       this.sendSay(`Task failed: ${msg}`);
       this.activeTaskId = null;
@@ -1211,32 +1623,43 @@ export class SkydiveBrainSession {
     taskId: string,
     goal: string,
     isAborted: () => boolean,
+    audioWavBase64?: string,
   ): Promise<void> {
     const history: string[] = [];
     const recentSignatures: string[] = [];
+    const needsScreenOnFirstTurn = Boolean(audioWavBase64) || isLikelyPhoneTaskOrScreenQuery(goal);
 
     for (let step = 1; step <= LLM_MAX_STEPS; step++) {
       if (isAborted()) return;
 
-      // Refresh live AX tree + companion JPEG screen frame before every decision.
-      if (this.mode !== "dry-run") {
+      const includeScreen = step > 1 || needsScreenOnFirstTurn;
+      // Refresh live AX tree + companion JPEG only when a task/screen query needs it (fast chat stays snappy!).
+      if (includeScreen && this.mode !== "dry-run") {
         await this.requestAxRefresh(isAborted, AX_REFRESH_TIMEOUT_MS);
         if (isAborted()) return;
       }
 
-      const currentSig = computeAxSignature(this.latestApp, this.latestElements);
+      const currentSig = includeScreen ? computeAxSignature(this.latestApp, this.latestElements) : "chat";
       const isStagnated =
+        includeScreen &&
         recentSignatures.length >= 2 &&
         recentSignatures[recentSignatures.length - 1] === currentSig &&
         recentSignatures[recentSignatures.length - 2] === currentSig;
 
-      this.sendLabel("Thinking", `Step ${step}/${LLM_MAX_STEPS}`);
+      this.sendLabel("Thinking", includeScreen ? `Step ${step}/${LLM_MAX_STEPS}` : "Thinking...");
 
       let decision: LlmPlanDecision | null;
       try {
-        decision = await this.askLlm(goal, history, step, isStagnated);
+        decision = await this.askLlm(
+          goal,
+          history,
+          step,
+          isStagnated,
+          includeScreen,
+          step === 1 ? audioWavBase64 : undefined,
+        );
       } catch (err) {
-        if (step === 1 && !isAborted()) {
+        if (step === 1 && !audioWavBase64 && !isAborted()) {
           const msg = err instanceof Error ? err.message : String(err);
           await this.runDeterministicPlan(
             taskId,
@@ -1252,7 +1675,7 @@ export class SkydiveBrainSession {
       if (isAborted()) return;
       if (!decision) {
         this.sendSay("Could not read a valid next step from the model.");
-        this.sendTaskUpdate(taskId, "stopped", goal, history);
+        this.sendTaskUpdate(taskId, "stopped", this.activeTaskTitle, history);
         this.sendLabel("Ready", "Invalid model output");
         this.activeTaskId = null;
         return;
@@ -1264,8 +1687,9 @@ export class SkydiveBrainSession {
       }
 
       if (decision.askUser) {
+        this.pushChatHistory("assistant", decision.askUser);
         this.sendSay(decision.askUser);
-        this.sendTaskUpdate(taskId, "stopped", goal, [...history, `askUser: ${decision.askUser}`]);
+        this.sendTaskUpdate(taskId, "stopped", this.activeTaskTitle, [...history, `askUser: ${decision.askUser}`]);
         this.sendLabel("Ready", "Waiting for you");
         this.activeTaskId = null;
         return;
@@ -1290,13 +1714,16 @@ export class SkydiveBrainSession {
         }
       }
 
-      recentSignatures.push(currentSig);
-      if (recentSignatures.length > 4) recentSignatures.shift();
+      if (includeScreen) {
+        recentSignatures.push(currentSig);
+        if (recentSignatures.length > 4) recentSignatures.shift();
+      }
 
       if (decision.done || decision.commands.length === 0) {
         const finalText = decision.finalReply || decision.status || `Done: ${goal}`;
+        this.pushChatHistory("assistant", finalText);
         this.sendSay(finalText);
-        this.sendTaskUpdate(taskId, "done", goal, history.slice(-MAX_HISTORY_ITEMS));
+        this.sendTaskUpdate(taskId, "done", this.activeTaskTitle, history.slice(-MAX_HISTORY_ITEMS));
         this.sendLabel("Ready", "Done");
         this.activeTaskId = null;
         return;
@@ -1305,8 +1732,10 @@ export class SkydiveBrainSession {
       await sleepAbortable(550, isAborted);
     }
 
-    this.sendSay(`Stopped after reaching the ${LLM_MAX_STEPS}-step safety limit.`);
-    this.sendTaskUpdate(taskId, "stopped", goal, history.slice(-MAX_HISTORY_ITEMS));
+    const limitText = `Stopped after reaching the ${LLM_MAX_STEPS}-step safety limit.`;
+    this.pushChatHistory("assistant", limitText);
+    this.sendSay(limitText);
+    this.sendTaskUpdate(taskId, "stopped", this.activeTaskTitle, history.slice(-MAX_HISTORY_ITEMS));
     this.sendLabel("Ready", "Step limit reached");
     this.activeTaskId = null;
   }
@@ -1316,26 +1745,33 @@ export class SkydiveBrainSession {
     history: string[],
     step: number,
     isStagnated: boolean,
+    includeScreen: boolean,
+    audioWavBase64?: string,
   ): Promise<LlmPlanDecision | null> {
     const stagnationNotice = isStagnated
       ? "STAGNATION WARNING: The last 2 actions produced an identical AX tree (screen did not change). Do NOT repeat the same action. Try scrolling, clicking a different #N, using pixel coordinates (click x y), pressing back, or open_url."
       : "";
 
     const userText = [
-      `Goal: ${goal}`,
+      `Conversation so far:\n${this.formatChatHistory()}`,
+      audioWavBase64 ? "Latest user message is attached as WAV audio." : `Latest user message / goal: ${goal}`,
       `Step: ${step}/${LLM_MAX_STEPS}`,
       `Mode: ${this.mode}`,
-      `Screen: ${this.latestFrameW}x${this.latestFrameH}, frontmost: ${this.latestApp ?? "unknown"}`,
       this.memory ? `Memory: ${this.memory}` : "",
+      includeScreen
+        ? `Screen: ${this.latestFrameW}x${this.latestFrameH}, frontmost: ${this.latestApp ?? "unknown"}`
+        : "Screen snapshot skipped for fast chat reply (emit commands only if the user asks to control the phone).",
       stagnationNotice,
-      `Recent history:\n${history.slice(-MAX_HISTORY_ITEMS).join("\n") || "(none)"}`,
-      `Interactive AX elements:\n${formatAxTable(this.latestElements)}`,
+      history.length > 0 ? `Current task history:\n${history.slice(-MAX_HISTORY_ITEMS).join("\n")}` : "",
+      includeScreen ? `Interactive AX elements:\n${formatAxTable(this.latestElements)}` : "",
     ]
       .filter(Boolean)
       .join("\n\n");
 
     const jpegBase64 =
-      this.latestJpeg && this.latestJpeg.length > 0 ? bytesToBase64(this.latestJpeg) : null;
+      includeScreen && this.latestJpeg && this.latestJpeg.length > 0
+        ? bytesToBase64(this.latestJpeg)
+        : null;
 
     const req = buildProviderRequest({
       provider: this.activeConfig.provider === "builtin-planner"
@@ -1347,6 +1783,7 @@ export class SkydiveBrainSession {
       systemPrompt: AUTONOMOUS_SYSTEM_PROMPT,
       userText,
       jpegBase64,
+      audioWavBase64,
     });
 
     const controller = new AbortController();
