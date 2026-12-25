@@ -1,14 +1,16 @@
+import { Database } from "bun:sqlite";
+
 const SKYDIVE_MEDIA_HEADER_BYTES = 13;
 const SKYDIVE_MEDIA_SCREEN_FRAME = 1;
 const SKYDIVE_MEDIA_AUDIO_IN = 2;
 const SKYDIVE_MEDIA_VOICE_OUT = 3;
 const SKYDIVE_AUDIO_SAMPLE_RATE = 24_000;
 const MAX_RECORDED_AUDIO_BYTES = 4 * 1024 * 1024;
-const DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-3.1-flash-live-preview";
+const DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-4-live";
 export const GEMINI_LIVE_FALLBACK_MODELS: readonly string[] = [
-  "models/gemini-3.1-flash-live-preview",
   "models/gemini-4-live",
   "models/gemini-3.8-live",
+  "models/gemini-3.1-flash-live-preview",
   "models/gemini-2.5-flash-native-audio-latest",
   "models/gemini-2.5-flash-native-audio-preview-12-2025",
   "models/gemini-2.5-flash-native-audio-preview-09-2025",
@@ -86,7 +88,92 @@ export function parseRetryDelayMs(
 }
 const WAIT_MAX_MS = 5_000;
 const MAX_HISTORY_ITEMS = 24;
-const MAX_CHAT_HISTORY_ENTRIES = 20;
+const MAX_CHAT_HISTORY_ENTRIES = 30;
+
+export interface SkydiveMemoryTurn {
+  role: "user" | "assistant";
+  text: string;
+  ts: number;
+}
+
+export interface UserSkydiveMemory {
+  turns: SkydiveMemoryTurn[];
+  lastTaskSummary: string;
+}
+
+const userMemoryStore = new Map<string, UserSkydiveMemory>();
+const memoryDbs = new Map<string, Database>();
+
+function getMemoryDb(dbPath: string | undefined): Database | null {
+  if (!dbPath) return null;
+  let db = memoryDbs.get(dbPath);
+  if (!db) {
+    db = new Database(dbPath);
+    db.run(
+      "CREATE TABLE IF NOT EXISTS skydive_memory (user_id TEXT PRIMARY KEY, turns_json TEXT NOT NULL, last_task_summary TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL)",
+    );
+    memoryDbs.set(dbPath, db);
+  }
+  return db;
+}
+
+function loadUserMemory(userId: string, dbPath?: string): UserSkydiveMemory {
+  const cached = userMemoryStore.get(userId);
+  if (cached) return cached;
+  const db = getMemoryDb(dbPath);
+  if (db) {
+    try {
+      const row = db
+        .query("SELECT turns_json, last_task_summary FROM skydive_memory WHERE user_id = ?")
+        .get(userId) as { turns_json?: string; last_task_summary?: string } | null;
+      if (row?.turns_json) {
+        const parsed = JSON.parse(row.turns_json) as SkydiveMemoryTurn[];
+        if (Array.isArray(parsed)) {
+          const loaded: UserSkydiveMemory = {
+            turns: parsed.slice(-MAX_CHAT_HISTORY_ENTRIES),
+            lastTaskSummary: typeof row.last_task_summary === "string" ? row.last_task_summary : "",
+          };
+          userMemoryStore.set(userId, loaded);
+          return loaded;
+        }
+      }
+    } catch {
+      // Ignore corrupt row and start fresh.
+    }
+  }
+  const fresh: UserSkydiveMemory = { turns: [], lastTaskSummary: "" };
+  userMemoryStore.set(userId, fresh);
+  return fresh;
+}
+
+function saveUserMemory(userId: string, mem: UserSkydiveMemory, dbPath?: string): void {
+  userMemoryStore.set(userId, mem);
+  const db = getMemoryDb(dbPath);
+  if (!db) return;
+  try {
+    db.run(
+      "INSERT INTO skydive_memory (user_id, turns_json, last_task_summary, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET turns_json = excluded.turns_json, last_task_summary = excluded.last_task_summary, updated_at = excluded.updated_at",
+      [userId, JSON.stringify(mem.turns.slice(-MAX_CHAT_HISTORY_ENTRIES)), mem.lastTaskSummary, Date.now()],
+    );
+  } catch {
+    // Non-fatal persistence failure; in-memory store stays current.
+  }
+}
+
+export function getUserSkydiveMemory(userId: string, dbPath?: string): UserSkydiveMemory {
+  return loadUserMemory(userId, dbPath);
+}
+
+export function clearUserSkydiveMemory(userId: string, dbPath?: string): void {
+  userMemoryStore.delete(userId);
+  const db = getMemoryDb(dbPath);
+  if (!db) return;
+  try {
+    db.run("DELETE FROM skydive_memory WHERE user_id = ?", [userId]);
+  } catch {
+    // Ignore delete errors.
+  }
+}
 
 const PHONE_TASK_OR_SCREEN_RE =
   /\b(open|launch|start|close|kill|exit|quit|search|google|look\s+up|click|tap|long[_\s]?click|type|enter|write|press|hit|scroll|swipe|drag|dm|send|message|msg|call|dial|play|navigate|recents|overview|home\s+screen|go\s+home|go\s+back|screenshot|screen|looking\s+at|on\s+my\s+phone|what(?:'s|\s+is)\s+open|switch\s+to|turn\s+(?:on|off)|enable|disable|install|chrome|whatsapp|discord|youtube|instagram|telegram|spotify|gmail|maps|settings|camera|gallery|photos|reddit|twitter|play\s+store|messages|calculator|calendar|clock|alarm|files|voidchat)\b/i;
@@ -102,6 +189,8 @@ export type SkydiveBrainProvider = SkydiveLlmProvider | "gemini-live" | "builtin
 export type SkydiveBrainMode = "gemini-live" | "builtin-llm" | "builtin-planner";
 
 export interface SkydiveBrainConfig {
+  userId?: string;
+  memoryDbPath?: string;
   llmApiKey?: string;
   llmProvider?: SkydiveLlmProvider;
   llmModel?: string;
@@ -1048,15 +1137,29 @@ export function findRecentsCardElement(
   return bestScore >= 65 ? best : null;
 }
 
-function formatAxTable(elements: AxElement[]): string {
-  if (elements.length === 0) return "(no accessibility elements)";
-  return elements
-    .slice(0, 80)
+export function formatAxTable(
+  elements: AxElement[],
+  meta?: { app?: string | null; pkg?: string | null; width?: number; height?: number },
+): string {
+  const header = meta
+    ? `APP: ${meta.app || "unknown"}${meta.pkg ? ` (${meta.pkg})` : ""} | SCREEN: ${meta.width ?? 1080}x${meta.height ?? 2400}\n`
+    : "";
+  if (elements.length === 0) return `${header}(no accessibility elements)`;
+  const rows = elements
+    .slice(0, 65)
     .map((el) => {
-      const text = elementTextCandidates(el).slice(0, 2).join(" | ");
-      return `#${el.n} [${el.role}] "${text}" (${el.x},${el.y},${el.w}x${el.h})`;
+      const label = elementTextCandidates(el).slice(0, 1)[0] ?? "";
+      const cx = Math.round(el.x + el.w / 2);
+      const cy = Math.round(el.y + el.h / 2);
+      const role = el.role.toLowerCase();
+      const editableTag =
+        role === "field" || role === "input" || role === "textbox" || role === "searchbox"
+          ? " editable"
+          : "";
+      return `#${el.n} [${el.role}] "${label.slice(0, 48)}" (${cx},${cy})${editableTag}`;
     })
     .join("\n");
+  return `${header}${rows}`;
 }
 
 function extractFirstJsonObject(raw: string): Record<string, unknown> | null {
@@ -1103,6 +1206,8 @@ function parseWaitCommandMs(line: string): number | null {
 export class SkydiveBrainSession {
   private readonly sink: SkydiveBrainSink;
   private readonly baseOverrides: SkydiveBrainConfig;
+  private readonly userId: string;
+  private readonly memoryDbPath?: string;
   private activeConfig: ResolvedBrainConfig;
   private readonly sessionId: string;
 
@@ -1117,6 +1222,7 @@ export class SkydiveBrainSession {
   private latestFrameW = 1080;
   private latestFrameH = 2400;
   private latestApp: string | null = null;
+  private latestPackage: string | null = null;
   private lastOpenedApp: string | null = null;
   private latestJpeg: Uint8Array | null = null;
 
@@ -1133,7 +1239,8 @@ export class SkydiveBrainSession {
 
   private readonly pendingCmdResolvers = new Map<string, (res: CommandResult) => void>();
   private axWaiters: Array<() => void> = [];
-  private chatHistory: Array<{ role: "user" | "assistant"; text: string }> = [];
+  private liveUserTranscriptBuf = "";
+  private liveAssistantTranscriptBuf = "";
 
   private recordedAudioChunks: Uint8Array[] = [];
   private recordedAudioBytes = 0;
@@ -1160,8 +1267,11 @@ export class SkydiveBrainSession {
   constructor(sink: SkydiveBrainSink, configOverrides: SkydiveBrainConfig = {}) {
     this.sink = sink;
     this.baseOverrides = configOverrides;
+    this.memoryDbPath = configOverrides.memoryDbPath;
     this.activeConfig = resolveBrainConfig(configOverrides);
     this.sessionId = `vc_brain_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    this.userId = configOverrides.userId?.trim() || `anon_${this.sessionId}`;
+    loadUserMemory(this.userId, this.memoryDbPath);
   }
 
   get modeLabel(): SkydiveBrainMode {
@@ -1206,6 +1316,9 @@ export class SkydiveBrainSession {
         break;
       case "memory.set":
         this.memory = typeof data.text === "string" ? data.text.slice(0, 2000) : "";
+        break;
+      case "memory.clear":
+        this.clearMemory();
         break;
       case "media.frame.meta":
         this.onFrameMeta(data);
@@ -1260,15 +1373,35 @@ export class SkydiveBrainSession {
   private pushChatHistory(role: "user" | "assistant", text: string): void {
     const clean = text.trim();
     if (!clean) return;
-    this.chatHistory.push({ role, text: clean.slice(0, 1200) });
-    if (this.chatHistory.length > MAX_CHAT_HISTORY_ENTRIES) {
-      this.chatHistory.splice(0, this.chatHistory.length - MAX_CHAT_HISTORY_ENTRIES);
+    const mem = loadUserMemory(this.userId, this.memoryDbPath);
+    mem.turns.push({ role, text: clean.slice(0, 1200), ts: Date.now() });
+    if (mem.turns.length > MAX_CHAT_HISTORY_ENTRIES) {
+      mem.turns.splice(0, mem.turns.length - MAX_CHAT_HISTORY_ENTRIES);
     }
+    saveUserMemory(this.userId, mem, this.memoryDbPath);
+  }
+
+  private setLastTaskSummary(summary: string): void {
+    const clean = summary.trim();
+    if (!clean) return;
+    const mem = loadUserMemory(this.userId, this.memoryDbPath);
+    mem.lastTaskSummary = clean.slice(0, 500);
+    saveUserMemory(this.userId, mem, this.memoryDbPath);
+  }
+
+  private clearMemory(): void {
+    clearUserSkydiveMemory(this.userId, this.memoryDbPath);
+    this.liveUserTranscriptBuf = "";
+    this.liveAssistantTranscriptBuf = "";
+    this.memory = "";
+    // Force fresh Gemini Live setup on next turn so prior memory leaves systemInstruction.
+    this.teardownLiveWs();
   }
 
   private formatChatHistory(): string {
-    if (this.chatHistory.length === 0) return "(none)";
-    return this.chatHistory
+    const mem = loadUserMemory(this.userId, this.memoryDbPath);
+    if (mem.turns.length === 0) return "(none)";
+    return mem.turns
       .map((m) => `${m.role === "user" ? "User" : "Void Agent"}: ${m.text}`)
       .join("\n");
   }
@@ -1335,20 +1468,27 @@ export class SkydiveBrainSession {
   }
 
   private buildLiveSystemInstruction(): string {
+    const mem = loadUserMemory(this.userId, this.memoryDbPath);
     const historyBlock =
-      this.chatHistory.length > 0 ? `\n\nRecent conversation:\n${this.formatChatHistory()}` : "";
-    const memoryBlock = this.memory ? `\n\nUser memory:\n${this.memory}` : "";
+      mem.turns.length > 0 ? `\n\nRECENT CONVERSATION MEMORY:\n${this.formatChatHistory()}` : "";
+    const lastTaskBlock = mem.lastTaskSummary
+      ? `\n\nLAST TASK SUMMARY:\n${mem.lastTaskSummary}`
+      : "";
+    const memoryBlock = this.memory ? `\n\nUSER NOTES:\n${this.memory}` : "";
     return (
       "You are Void Agent — VoidChat's intelligent conversational AI and autonomous Android phone assistant. " +
       "FIRST decide: if the user is just chatting, greeting, thanking, or asking a general question (e.g. 'Hey', 'how are you', 'what is quantum computing'), reply naturally and concisely in 1-2 sentences with ZERO tool calls. " +
       "If the user wants to control their phone (e.g. 'open flipcart', 'open chrome search who is tony stark close chrome open whatsapp', 'open discord and send someone dm hi'), immediately call run_android_commands (autocorrect typos like flipcart -> Flipkart). " +
       "Execute 1-3 safe sequential commands per tool call: open \"AppName\", open_url \"https://...\", click #N or click x y, long_click #N or long_click x y, type #N \"text\" [submit], press back|home|enter|recents|search|notifications|backspace, scroll up|down|left|right, drag x1 y1 x2 y2, close_app, wait <ms>. " +
+      "Prefer `type #N \"query\" submit` for search bars & message boxes. " +
+      "ALWAYS verify the post-action screen state (AX tree + screenshot) returned by toolResponse before declaring done — never assume a search or sent message succeeded without seeing the result! " +
       "Never invent #N IDs not in the AX elements table. For unlabeled icons/canvas items use click x y from the screenshot. " +
       "To close another app on Android Recents safely: press recents, inspect the returned AX elements, and swipe ONLY that app's card column (never VoidChat!). If unsure, use close_app. " +
       "If a command fails or you receive a STAGNATION WARNING, adapt immediately. " +
       "If a phone action is genuinely ambiguous (e.g. multiple chats shown with no recipient named), call ask_user with a short question instead of guessing. " +
       "Never enter passwords, 2FA codes, or make payments without calling ask_user first." +
       memoryBlock +
+      lastTaskBlock +
       historyBlock
     );
   }
@@ -1668,14 +1808,25 @@ export class SkydiveBrainSession {
   private async onLiveServerMessage(ws: WebSocket, msg: Record<string, unknown>): Promise<void> {
     const serverContent = msg.serverContent as Record<string, unknown> | undefined;
     if (serverContent) {
+      if (serverContent.interrupted) {
+        this.liveAssistantTranscriptBuf = "";
+        this.sendEnvelope("live.interrupted", { interrupted: true });
+        this.sendEnvelope("live.activity", {
+          who: "agent",
+          active: false,
+          interrupted: true,
+        });
+      }
+
       const inputTx = serverContent.inputTranscription as { text?: string } | undefined;
-      if (inputTx?.text?.trim()) {
-        this.pushChatHistory("user", inputTx.text);
-        if (this.liveVoiceActive) {
+      if (inputTx?.text) {
+        this.liveUserTranscriptBuf += inputTx.text;
+        const text = this.liveUserTranscriptBuf.trim();
+        if (this.liveVoiceActive && text) {
           this.sendEnvelope("live.transcript", {
             role: "user",
-            text: inputTx.text.trim(),
-            final: true,
+            text,
+            final: false,
           });
         }
       }
@@ -1686,12 +1837,13 @@ export class SkydiveBrainSession {
           this.activeLiveTurn.transcript += outputTx.text;
           this.resetLiveTurnTimer();
         }
-        if (this.liveVoiceActive && outputTx.text.trim()) {
-          this.pushChatHistory("assistant", outputTx.text);
+        this.liveAssistantTranscriptBuf += outputTx.text;
+        const text = this.liveAssistantTranscriptBuf.trim();
+        if (this.liveVoiceActive && text) {
           this.sendEnvelope("live.transcript", {
-            role: "agent",
-            text: outputTx.text.trim(),
-            final: true,
+            role: "assistant",
+            text,
+            final: false,
           });
         }
       }
@@ -1728,17 +1880,47 @@ export class SkydiveBrainSession {
       return;
     }
 
-    if (serverContent?.turnComplete && this.activeLiveTurn) {
-      const active = this.activeLiveTurn;
-      this.activeLiveTurn = null;
-      if (active.timer) clearTimeout(active.timer);
-      const reply = active.transcript.trim() || "Done.";
-      this.pushChatHistory("assistant", reply);
-      this.sendSay(reply);
-      this.sendTaskUpdate(active.taskId, "done", active.goal, active.history.slice(-MAX_HISTORY_ITEMS));
-      this.sendLabel("Ready", "Done");
-      this.activeTaskId = null;
-      active.resolve();
+    if (serverContent?.turnComplete) {
+      const userUtterance = this.liveUserTranscriptBuf.trim();
+      const assistantUtterance = this.liveAssistantTranscriptBuf.trim();
+      this.liveUserTranscriptBuf = "";
+      this.liveAssistantTranscriptBuf = "";
+
+      if (this.activeLiveTurn) {
+        const active = this.activeLiveTurn;
+        this.activeLiveTurn = null;
+        if (active.timer) clearTimeout(active.timer);
+        const reply = active.transcript.trim() || assistantUtterance || "Done.";
+        this.pushChatHistory("assistant", reply);
+        if (active.history.length > 0) {
+          this.setLastTaskSummary(`${active.goal} -> ${active.history.slice(-3).join("; ")}`);
+        }
+        this.sendSay(reply);
+        this.sendTaskUpdate(active.taskId, "done", active.goal, active.history.slice(-MAX_HISTORY_ITEMS));
+        this.sendLabel("Ready", "Done");
+        this.activeTaskId = null;
+        active.resolve();
+        return;
+      }
+
+      if (this.liveVoiceActive) {
+        if (userUtterance) {
+          this.pushChatHistory("user", userUtterance);
+          this.sendEnvelope("live.transcript", {
+            role: "user",
+            text: userUtterance,
+            final: true,
+          });
+        }
+        if (assistantUtterance) {
+          this.pushChatHistory("assistant", assistantUtterance);
+          this.sendEnvelope("live.transcript", {
+            role: "assistant",
+            text: assistantUtterance,
+            final: true,
+          });
+        }
+      }
     }
   }
 
@@ -1832,7 +2014,7 @@ export class SkydiveBrainSession {
       // Refresh live AX tree + JPEG snapshot right after acting so Gemini Live sees the real screen!
       let stagnationWarning = "";
       if (this.mode !== "dry-run" && !isAborted()) {
-        await sleepAbortable(400, isAborted);
+        await sleepAbortable(280, isAborted);
         await this.requestAxRefresh(isAborted, AX_REFRESH_TIMEOUT_MS);
         const sig = computeAxSignature(this.latestApp, this.latestElements);
         if (active) {
@@ -1863,9 +2045,12 @@ export class SkydiveBrainSession {
         name: "run_android_commands",
         response: {
           results: outcomes,
-          app: this.latestApp ?? "unknown",
-          screen: `${this.latestFrameW}x${this.latestFrameH}`,
-          axElements: formatAxTable(this.latestElements),
+          axElements: formatAxTable(this.latestElements, {
+            app: this.latestApp,
+            pkg: this.latestPackage,
+            width: this.latestFrameW,
+            height: this.latestFrameH,
+          }),
           ...(stagnationWarning ? { warning: stagnationWarning } : {}),
         },
       });
@@ -1893,8 +2078,12 @@ export class SkydiveBrainSession {
     const userText = needsScreen
       ? [
           goal,
-          `Screen: ${this.latestFrameW}x${this.latestFrameH}, frontmost: ${this.latestApp ?? "unknown"}`,
-          `Interactive AX elements:\n${formatAxTable(this.latestElements)}`,
+          formatAxTable(this.latestElements, {
+            app: this.latestApp,
+            pkg: this.latestPackage,
+            width: this.latestFrameW,
+            height: this.latestFrameH,
+          }),
         ].join("\n\n")
       : goal;
 
@@ -2093,6 +2282,9 @@ export class SkydiveBrainSession {
     }
     if (typeof data.app === "string" && data.app.trim().length > 0) {
       this.latestApp = data.app.trim();
+    }
+    if (typeof data.package === "string" && data.package.trim().length > 0) {
+      this.latestPackage = data.package.trim();
     }
     const frame = Array.isArray(data.frame) ? data.frame : null;
     if (frame && frame.length >= 2) {
@@ -2388,7 +2580,14 @@ export class SkydiveBrainSession {
         : "Screen snapshot skipped for fast chat reply (emit commands only if the user asks to control the phone).",
       stagnationNotice,
       history.length > 0 ? `Current task history:\n${history.slice(-MAX_HISTORY_ITEMS).join("\n")}` : "",
-      includeScreen ? `Interactive AX elements:\n${formatAxTable(this.latestElements)}` : "",
+      includeScreen
+        ? formatAxTable(this.latestElements, {
+            app: this.latestApp,
+            pkg: this.latestPackage,
+            width: this.latestFrameW,
+            height: this.latestFrameH,
+          })
+        : "",
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -2675,7 +2874,7 @@ export class SkydiveBrainSession {
         const res = await this.dispatchCommand(`open "${escapeQuoted(step.app)}"`, isAborted);
         if (!res.ok) return false;
         this.lastOpenedApp = step.app;
-        await sleepAbortable(1100, isAborted);
+        await sleepAbortable(850, isAborted);
         await this.requestAxRefresh(isAborted, 1000);
         return true;
       }
@@ -2743,7 +2942,7 @@ export class SkydiveBrainSession {
         const enterRes = await this.dispatchCommand("press enter", isAborted);
         if (!enterRes.ok) return tryOpenUrlFallback();
 
-        await sleepAbortable(700, isAborted);
+        await sleepAbortable(280, isAborted);
         return true;
       }
 
@@ -2807,7 +3006,7 @@ export class SkydiveBrainSession {
           element: this.elementRef(match),
           target: this.elementCenter(match),
         });
-        if (res.ok) await sleepAbortable(400, isAborted);
+        if (res.ok) await sleepAbortable(280, isAborted);
         return res.ok;
       }
 

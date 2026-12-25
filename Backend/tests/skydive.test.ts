@@ -19,9 +19,12 @@ const { SkydiveRelayManager } = await import("../src/modules/skydive/relay");
 const { createSkydiveRoutes } = await import("../src/modules/skydive/routes");
 const {
   buildProviderRequest,
+  clearUserSkydiveMemory,
   findRecentsCardElement,
   findSearchInputElement,
+  formatAxTable,
   getModelCooldownUntil,
+  getUserSkydiveMemory,
   isLikelyPhoneTaskOrScreenQuery,
   parseIntentSteps,
   parseRetryDelayMs,
@@ -1325,7 +1328,7 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
                 data: { results: cmds.map((c) => ({ cmd_id: c.cmd_id, ok: true })) },
               }),
             );
-          } else if (env.type === "live.transcript" && env.data.text === "TOOL_OK") {
+          } else if (env.type === "live.transcript" && String(env.data.text ?? "").includes("TOOL_OK")) {
             liveToolDone?.();
           }
         },
@@ -1763,6 +1766,160 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
       session.close();
       void liveServer.stop(true);
       resetModelCooldowns();
+    }
+  });
+
+  test("Phase 13: persistent user memory survives reconnect, memory.clear wipes it, live.interrupted fires barge-in, and formatAxTable is compact", async () => {
+    const compact = formatAxTable(
+      [
+        {
+          n: 1,
+          role: "field",
+          enabled: true,
+          x: 40,
+          y: 130,
+          w: 1000,
+          h: 100,
+          placeholder: "Search for products",
+        },
+        {
+          n: 2,
+          role: "button",
+          enabled: true,
+          x: 920,
+          y: 2050,
+          w: 120,
+          h: 100,
+          title: "Send",
+        },
+      ],
+      { app: "Flipkart", pkg: "com.flipkart.android", width: 1080, height: 2340 },
+    );
+    expect(compact).toBe(
+      'APP: Flipkart (com.flipkart.android) | SCREEN: 1080x2340\n#1 [field] "Search for products" (540,180) editable\n#2 [button] "Send" (980,2100)',
+    );
+
+    const seenSystemInstructions: string[] = [];
+    const liveServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req, { data: undefined })) return undefined;
+        return new Response("upgrade required", { status: 400 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          if ("setup" in msg) {
+            const setup = msg.setup as {
+              systemInstruction?: { parts?: Array<{ text?: string }> };
+            };
+            seenSystemInstructions.push(setup.systemInstruction?.parts?.[0]?.text ?? "");
+            ws.send(JSON.stringify({ setupComplete: {} }));
+            return;
+          }
+          if ("clientContent" in msg) {
+            const cc = msg.clientContent as { turns?: Array<{ parts?: Array<{ text?: string }> }> };
+            const text = cc.turns?.[0]?.parts?.[0]?.text ?? "";
+            if (text.includes("secret word")) {
+              ws.send(
+                JSON.stringify({
+                  serverContent: {
+                    outputTranscription: { text: "Got it, remembered nebula-42." },
+                    turnComplete: true,
+                  },
+                }),
+              );
+            } else if (text.includes("test interrupt")) {
+              ws.send(JSON.stringify({ serverContent: { interrupted: true } }));
+              ws.send(
+                JSON.stringify({
+                  serverContent: {
+                    outputTranscription: { text: "Interrupted ok." },
+                    turnComplete: true,
+                  },
+                }),
+              );
+            } else {
+              ws.send(
+                JSON.stringify({
+                  serverContent: {
+                    outputTranscription: { text: "Fresh start." },
+                    turnComplete: true,
+                  },
+                }),
+              );
+            }
+          }
+        },
+      },
+    });
+
+    const userId = `phase13_user_${Date.now()}`;
+    clearUserSkydiveMemory(userId);
+
+    const runSessionTurn = async (prompt: string, opts?: { clearBefore?: boolean }) => {
+      const out: Array<{ type: string; data: Record<string, unknown> }> = [];
+      let resolveDone: (() => void) | null = null;
+      const done = new Promise<void>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(`phase13 turn timeout: ${prompt}`)), 5000);
+        resolveDone = () => {
+          clearTimeout(t);
+          resolve();
+        };
+      });
+      const session = new SkydiveBrainSession(
+        {
+          sendText(payload) {
+            const env = JSON.parse(payload) as { type: string; data: Record<string, unknown> };
+            out.push(env);
+            if (env.type === "task.updated" && env.data.state === "done") {
+              resolveDone?.();
+            }
+          },
+        },
+        {
+          userId,
+          llmApiKey: "fake-gemini-key",
+          llmProvider: "gemini",
+          liveModel: "models/gemini-4-live",
+          liveFallbackModels: ["models/gemini-4-live"],
+          liveWsFactory: () => new WebSocket(`ws://127.0.0.1:${liveServer.port}/live`),
+        },
+      );
+      try {
+        session.handleMessage(JSON.stringify({ type: "session.create", data: { mode: "drive" } }));
+        if (opts?.clearBefore) {
+          session.handleMessage(JSON.stringify({ type: "memory.clear", data: {} }));
+        }
+        session.handleMessage(JSON.stringify({ type: "input.text.append", data: { text: prompt } }));
+        await done;
+      } finally {
+        session.close();
+      }
+      return out;
+    };
+
+    try {
+      // Session 1 saves turn into per-user persistent memory.
+      await runSessionTurn("My secret word is nebula-42");
+      expect(getUserSkydiveMemory(userId).turns.length).toBe(2);
+
+      // Session 2 (simulating disconnect + reconnect!) injects prior memory into setup.systemInstruction
+      // and fires live.interrupted on barge-in.
+      const out2 = await runSessionTurn("test interrupt");
+      expect(seenSystemInstructions[1]).toContain("RECENT CONVERSATION MEMORY:");
+      expect(seenSystemInstructions[1]).toContain("nebula-42");
+      expect(out2.some((e) => e.type === "live.interrupted" && e.data.interrupted === true)).toBe(true);
+      expect(out2.some((e) => e.type === "live.activity" && e.data.interrupted === true)).toBe(true);
+
+      // Session 3 sends memory.clear -> wipes memory and starts with clean systemInstruction.
+      await runSessionTurn("hi again", { clearBefore: true });
+      expect(seenSystemInstructions[2]).not.toContain("nebula-42");
+      expect(getUserSkydiveMemory(userId).turns.length).toBe(2);
+    } finally {
+      clearUserSkydiveMemory(userId);
+      void liveServer.stop(true);
     }
   });
 });

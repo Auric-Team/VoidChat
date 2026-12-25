@@ -96,7 +96,7 @@ export const env: EnvConfig = {
     .map((m) => m.trim())
     .filter(Boolean),
   SKYDIVE_LIVE_MODEL:
-    process.env.SKYDIVE_LIVE_MODEL?.trim() || "models/gemini-3.1-flash-live-preview",
+    process.env.SKYDIVE_LIVE_MODEL?.trim() || "models/gemini-4-live",
   SKYDIVE_LIVE_FALLBACK_MODELS: (process.env.SKYDIVE_LIVE_FALLBACK_MODELS ?? "")
     .split(",")
     .map((m) => m.trim())

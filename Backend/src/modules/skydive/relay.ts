@@ -1,4 +1,5 @@
 import type { ServerWebSocket } from "bun";
+import { env } from "../../config/env";
 import type { WsData } from "../../ws/hub";
 import {
   resolveBrainConfig,
@@ -189,7 +190,13 @@ export class SkydiveRelayManager {
           this.teardownActive(sanitizeWsCloseCode(code), reason);
         },
       },
-      this.brainConfig,
+      {
+        ...this.brainConfig,
+        userId,
+        memoryDbPath:
+          this.brainConfig.memoryDbPath ??
+          (process.env.NODE_ENV === "test" ? undefined : env.DB_PATH),
+      },
     );
     session.brain = brain;
     this.active = session;
