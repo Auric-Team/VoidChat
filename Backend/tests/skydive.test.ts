@@ -9,7 +9,7 @@ process.env.JWT_REFRESH_SECRET =
 const { signAccessToken, verifyAccessToken } = await import("../src/middleware/auth");
 const { SkydiveRelayManager } = await import("../src/modules/skydive/relay");
 const { createSkydiveRoutes } = await import("../src/modules/skydive/routes");
-const { findSearchInputElement, parseIntentSteps } = await import("../src/modules/skydive/brain");
+const { findRecentsCardElement, findSearchInputElement, parseIntentSteps } = await import("../src/modules/skydive/brain");
 const { Hono } = await import("hono");
 import type { WsData } from "../src/ws/hub";
 
@@ -337,6 +337,7 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
         const executedLines: string[] = [];
         let createdSession = false;
         let chromeSearchExpanded = false;
+        let inRecents = false;
         let taskDoneResolve: (() => void) | null = null;
         const taskDone = new Promise<void>((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error(`timed out; executed=${executedLines.join(" | ")}`)), 12_000);
@@ -371,39 +372,62 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
             );
           } else if (env.type === "ax.query") {
             const queryId = String(env.data.query_id ?? "");
-            const elements = chromeSearchExpanded
+            const elements = inRecents
               ? [
                   {
-                    n: 2,
-                    role: "field",
+                    n: 10,
+                    role: "card",
                     enabled: true,
-                    x: 80,
-                    y: 120,
-                    w: 900,
-                    h: 96,
-                    id: "com.android.chrome:id/url_bar",
-                    placeholder: "Search or type web address",
+                    x: 240,
+                    y: 720,
+                    w: 600,
+                    h: 960,
+                    title: "VoidChat",
+                  },
+                  {
+                    n: 11,
+                    role: "card",
+                    enabled: true,
+                    x: 780,
+                    y: 720,
+                    w: 280,
+                    h: 960,
+                    title: "Chrome",
                   },
                 ]
-              : [
-                  {
-                    n: 1,
-                    role: "text",
-                    enabled: true,
-                    x: 60,
-                    y: 620,
-                    w: 960,
-                    h: 120,
-                    id: "com.android.chrome:id/search_box_text",
-                    placeholder: "Search or type URL",
-                  },
-                ];
+              : chromeSearchExpanded
+                ? [
+                    {
+                      n: 2,
+                      role: "field",
+                      enabled: true,
+                      x: 80,
+                      y: 120,
+                      w: 900,
+                      h: 96,
+                      id: "com.android.chrome:id/url_bar",
+                      placeholder: "Search or type web address",
+                    },
+                  ]
+                : [
+                    {
+                      n: 1,
+                      role: "text",
+                      enabled: true,
+                      x: 60,
+                      y: 620,
+                      w: 960,
+                      h: 120,
+                      id: "com.android.chrome:id/search_box_text",
+                      placeholder: "Search or type URL",
+                    },
+                  ];
             ws.send(
               JSON.stringify({
                 type: "ax.result",
                 data: {
                   query_id: queryId,
-                  app: "Chrome",
+                  app: inRecents ? "One UI Home" : "Chrome",
                   frame: [1080, 2400],
                   elements,
                 },
@@ -415,6 +439,10 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
               executedLines.push(cmd.line);
               if (cmd.line === "click #1") {
                 chromeSearchExpanded = true;
+              } else if (cmd.line === "press recents") {
+                inRecents = true;
+              } else if (cmd.line === "press home" || cmd.line === "close_app") {
+                inRecents = false;
               }
               return { cmd_id: cmd.cmd_id, ok: true, at: Date.now() / 1000 };
             });
@@ -450,7 +478,7 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
           'type #2 "who is tony stark"',
           "press enter",
           "press recents",
-          "drag 540 1488 540 288",
+          "drag 920 1200 920 288",
           "press home",
           'open "WhatsApp"',
         ]);
@@ -742,8 +770,7 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
           'open "Chrome"',
           'open_url "https://www.google.com/search?q=tony%20stark"',
           "press recents",
-          "drag 540 1488 540 288",
-          "press home",
+          "close_app",
           'open "WhatsApp"',
         ]);
       } finally {
@@ -753,4 +780,59 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
     },
     15_000,
   );
+
+  test("Samsung One UI Recents guard never matches VoidChat and compound 'open discord and send someone dm hi' splits cleanly", () => {
+    const voidChatOnly = findRecentsCardElement(
+      [
+        {
+          n: 1,
+          role: "card",
+          enabled: true,
+          x: 240,
+          y: 720,
+          w: 600,
+          h: 960,
+          title: "VoidChat",
+        },
+      ],
+      "Chrome",
+      1080,
+      2340,
+    );
+    expect(voidChatOnly).toBeNull();
+
+    const chromeOnRight = findRecentsCardElement(
+      [
+        {
+          n: 1,
+          role: "card",
+          enabled: true,
+          x: 240,
+          y: 720,
+          w: 600,
+          h: 960,
+          title: "VoidChat",
+        },
+        {
+          n: 2,
+          role: "card",
+          enabled: true,
+          x: 820,
+          y: 720,
+          w: 240,
+          h: 960,
+          title: "Chrome",
+        },
+      ],
+      "Chrome",
+      1080,
+      2340,
+    );
+    expect(chromeOnRight?.n).toBe(2);
+
+    const discordSteps = parseIntentSteps("Open discord and send someone dm hi");
+    expect(discordSteps.map((s) => s.kind)).toEqual(["open", "assist"]);
+    expect(discordSteps[0]?.app).toBe("Discord");
+    expect(discordSteps[1]?.raw).toBe("send someone dm hi");
+  });
 });

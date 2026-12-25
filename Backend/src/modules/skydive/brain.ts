@@ -44,7 +44,7 @@ export interface CommandResult {
 }
 
 export interface PlannedStep {
-  kind: "open" | "search" | "close" | "tap" | "type" | "press" | "scroll" | "wait";
+  kind: "open" | "search" | "close" | "tap" | "type" | "press" | "scroll" | "wait" | "assist";
   app?: string;
   query?: string;
   target?: string;
@@ -102,10 +102,10 @@ const APP_ALIASES: Record<string, AppAlias> = {
 const KNOWN_APP_KEYS = Object.keys(APP_ALIASES).sort((a, b) => b.length - a.length);
 
 const ACTION_VERB_RE =
-  /^(?:open|launch|start|switch\s+to|go\s+to|search(?:\s+for)?|google|look\s+up|find|close|kill|exit|quit|dismiss|tap(?:\s+on)?|click(?:\s+on)?|press|hit|type|enter|write|scroll|swipe|wait|go\s+home|home|go\s+back|back|recents|overview)\b/i;
+  /^(?:open|launch|start|switch(?:\s+to)?|go(?:\s+to|\s+home|\s+back)?|navigate(?:\s+to)?|search(?:\s+for)?|google|look\s+up|find|show|close|kill|exit|quit|dismiss|tap(?:\s+on)?|click(?:\s+on)?|press|hit|type|enter|write|send|dm|message|msg|reply|call|play|scroll|swipe|wait|home|back|recents|overview)\b/i;
 
 const IMPLICIT_SPLIT_RE =
-  /\s+(?=(?:search(?:\s+for)?|google|look\s+up|close|kill|exit|quit|dismiss|tap(?:\s+on)?|click(?:\s+on)?|press|hit|type|scroll|swipe|wait|go\s+home|go\s+back|open|launch|switch\s+to)\b)/i;
+  /\s+(?=(?:search(?:\s+for)?|google|look\s+up|find|show|close|kill|exit|quit|dismiss|tap(?:\s+on)?|click(?:\s+on)?|press|hit|type|send|dm|message|msg|reply|call|play|scroll|swipe|wait|go\s+home|go\s+back|navigate(?:\s+to)?|open|launch|switch(?:\s+to)?)\b)/i;
 
 const SEARCH_FIELD_ID_HINT_RE =
   /url_bar|search_box|search_src_text|search_bar|search_edit|omnibox|address|location_bar|search_plate|query|q_input/i;
@@ -379,6 +379,12 @@ export function parseIntentSteps(goal: string): PlannedStep[] {
       }
     }
 
+    // Open-ended multi-screen tasks that require an LLM vision loop (send DM, call, play, etc.)
+    if (/^(?:send|dm|message|msg|reply|call|play|show|navigate)\b/i.test(cleaned)) {
+      steps.push({ kind: "assist", raw: cleaned });
+      continue;
+    }
+
     // Bare known app name (e.g. "whatsapp")
     const alias = APP_ALIASES[cleaned.toLowerCase()];
     if (alias) {
@@ -494,6 +500,67 @@ export function findElementByTarget(elements: AxElement[], target: string): AxEl
   }
 
   return bestScore >= 40 ? best : null;
+}
+
+/**
+ * Locates the target app card/label in Android Recents while strictly
+ * excluding VoidChat itself so closing another app never kills VoidChat.
+ */
+export function findRecentsCardElement(
+  elements: AxElement[],
+  targetApp: string,
+  frameWidth = 1080,
+  frameHeight = 2400,
+): AxElement | null {
+  const normTarget = normalizeText(targetApp);
+  if (!normTarget || normTarget.includes("voidchat")) return null;
+  const aliasPkg = APP_ALIASES[normTarget]?.packageName?.toLowerCase();
+  const targetTokens = normTarget.split(" ").filter(Boolean);
+
+  let best: AxElement | null = null;
+  let bestScore = 0;
+
+  for (const el of elements) {
+    if (el.w < 20 || el.h < 20) continue;
+    const cx = el.x + el.w / 2;
+    const cy = el.y + el.h / 2;
+    if (cx < 0 || cx > frameWidth || cy < 0 || cy > frameHeight) continue;
+
+    const candidates = elementTextCandidates(el);
+    if (candidates.length === 0) continue;
+
+    const combinedRaw = candidates.join(" ").toLowerCase();
+    // Hard safety guard: never match or swipe VoidChat's own Recents card.
+    if (combinedRaw.includes("voidchat") || combinedRaw.includes("com.auric.voidchat")) {
+      continue;
+    }
+
+    let score = 0;
+    for (const raw of candidates) {
+      const lower = raw.toLowerCase();
+      if (aliasPkg && lower.includes(aliasPkg)) {
+        score = Math.max(score, 95);
+        continue;
+      }
+      const norm = normalizeText(raw);
+      if (!norm) continue;
+      if (norm === normTarget) {
+        score = Math.max(score, 100);
+      } else if (norm.includes(normTarget)) {
+        score = Math.max(score, 80);
+      } else if (targetTokens.length > 0 && targetTokens.every((t) => norm.includes(t))) {
+        score = Math.max(score, 65);
+      }
+    }
+
+    // Prefer a larger card surface when scores tie.
+    if (score > bestScore || (score === bestScore && score > 0 && best && el.w * el.h > best.w * best.h)) {
+      best = el;
+      bestScore = score;
+    }
+  }
+
+  return bestScore >= 65 ? best : null;
 }
 
 function formatAxTable(elements: AxElement[]): string {
@@ -902,6 +969,8 @@ export class SkydiveBrainSession {
         return `Scroll ${step.direction}`;
       case "wait":
         return `Wait ${step.durationMs}ms`;
+      case "assist":
+        return `LLM needed: "${step.raw}"`;
     }
   }
 
@@ -1008,31 +1077,57 @@ export class SkydiveBrainSession {
         this.sendSay(`Closing ${label}.`);
         this.lastOpenedApp = null;
 
-        const recentsRes = await this.dispatchCommand("press recents", isAborted);
-        if (!recentsRes.ok) {
-          const homeRes = await this.dispatchCommand("press home", isAborted);
-          return homeRes.ok;
-        }
-
         if (this.mode === "dry-run") {
-          const cx = Math.round(this.displayWidth * 0.5);
-          await this.dispatchCommand(
-            `drag ${cx} ${Math.round(this.displayHeight * 0.62)} ${cx} ${Math.round(this.displayHeight * 0.12)}`,
-            isAborted,
-          );
+          await this.dispatchCommand("close_app", isAborted);
           return true;
         }
 
-        await sleepAbortable(650, isAborted);
+        // On Samsung One UI / Android Recents, the previous app (VoidChat) may be
+        // centered while the target app sits to the right. Never blind-swipe center.
+        const targetApp = step.app?.trim();
+        if (!targetApp || /voidchat/i.test(targetApp)) {
+          const closeRes = await this.dispatchCommand("close_app", isAborted);
+          await sleepAbortable(350, isAborted);
+          return closeRes.ok;
+        }
+
+        const recentsRes = await this.dispatchCommand("press recents", isAborted);
+        if (!recentsRes.ok) {
+          const closeRes = await this.dispatchCommand("close_app", isAborted);
+          return closeRes.ok;
+        }
+
+        await sleepAbortable(450, isAborted);
+        await this.requestAxRefresh(isAborted, 1200);
+        if (isAborted()) return false;
+
         const w = this.latestFrameW > 0 ? this.latestFrameW : this.displayWidth;
         const h = this.latestFrameH > 0 ? this.latestFrameH : this.displayHeight;
-        const cx = Math.round(w * 0.5);
-        const startY = Math.round(h * 0.62);
+        const card = findRecentsCardElement(this.latestElements, targetApp, w, h);
+        if (!card) {
+          this.sendSay(`Could not locate ${targetApp} card in Recents; returning home safely.`);
+          const closeRes = await this.dispatchCommand("close_app", isAborted);
+          await sleepAbortable(350, isAborted);
+          return closeRes.ok;
+        }
+
+        const cx = Math.max(40, Math.min(w - 40, Math.round(card.x + card.w / 2)));
+        const startY =
+          card.h >= Math.round(h * 0.2)
+            ? Math.round(card.y + card.h / 2)
+            : Math.min(Math.round(h * 0.62), Math.max(Math.round(card.y + card.h + h * 0.18), Math.round(h * 0.45)));
         const endY = Math.round(h * 0.12);
         await this.dispatchCommand(`drag ${cx} ${startY} ${cx} ${endY}`, isAborted);
         await sleepAbortable(450, isAborted);
         await this.dispatchCommand("press home", isAborted);
         await sleepAbortable(400, isAborted);
+        return true;
+      }
+
+      case "assist": {
+        this.sendSay(
+          `Step "${step.raw}" needs GEMINI_API_KEY / OPENAI_API_KEY on the server or Direct Model (BYOK) in Settings.`,
+        );
         return true;
       }
 
