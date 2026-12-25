@@ -77,7 +77,7 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
               isActive: skydive.isTaskActive,
               isListening: skydive.isRecordingVoice,
               needsAttention: skydive.pendingConfirm != null,
-              tooltip: 'Skydive Agent (hold for voice)',
+              tooltip: 'Void Agent (hold for voice)',
               onTap: () => context.push('/skydive'),
               onLongPress: () => context.push('/skydive?voice=1'),
             ),

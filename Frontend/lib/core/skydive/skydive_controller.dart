@@ -50,6 +50,21 @@ class SkydiveRelayInfo {
 }
 
 @immutable
+class SkydiveStepTrace {
+  const SkydiveStepTrace({
+    required this.command,
+    required this.ok,
+    required this.timestampMs,
+    this.note,
+  });
+
+  final String command;
+  final bool ok;
+  final String? note;
+  final int timestampMs;
+}
+
+@immutable
 class SkydiveTimelineEntry {
   const SkydiveTimelineEntry({
     required this.id,
@@ -61,6 +76,7 @@ class SkydiveTimelineEntry {
     this.risk,
     this.latencyMs,
     this.ok,
+    this.steps = const <SkydiveStepTrace>[],
   });
 
   final String id;
@@ -72,6 +88,30 @@ class SkydiveTimelineEntry {
   final double? latencyMs;
   final bool? ok;
   final int timestampMs;
+  final List<SkydiveStepTrace> steps;
+
+  SkydiveTimelineEntry copyWith({
+    String? title,
+    String? detail,
+    String? outcome,
+    double? risk,
+    double? latencyMs,
+    bool? ok,
+    List<SkydiveStepTrace>? steps,
+  }) {
+    return SkydiveTimelineEntry(
+      id: id,
+      kind: kind,
+      title: title ?? this.title,
+      timestampMs: timestampMs,
+      detail: detail ?? this.detail,
+      outcome: outcome ?? this.outcome,
+      risk: risk ?? this.risk,
+      latencyMs: latencyMs ?? this.latencyMs,
+      ok: ok ?? this.ok,
+      steps: steps ?? this.steps,
+    );
+  }
 }
 
 @immutable
@@ -184,10 +224,10 @@ class SkydiveHistoryItem {
 class SkydiveSettings {
   const SkydiveSettings({
     this.engine = SkydiveEngineKind.openSkydiveBrain,
-    this.mode = SkydiveMode.dryRun,
+    this.mode = SkydiveMode.drive,
     this.brainUrl = '',
     this.wirePlatform = 'linux',
-    this.driveConsent = false,
+    this.driveConsent = true,
     this.confirmations = true,
     this.confirmEveryAction = false,
     this.checkSteps = false,
@@ -200,6 +240,7 @@ class SkydiveSettings {
     this.memory = '',
   });
 
+  static const int currentSchemaVersion = 2;
   static const String _legacyLocalBrainUrl = 'ws://127.0.0.1:8765/v1/session';
 
   static String get defaultBrainUrl => ApiConfig.skydiveWsUrl;
@@ -267,6 +308,7 @@ class SkydiveSettings {
   }
 
   Map<String, dynamic> toJson() => <String, dynamic>{
+        'schemaVersion': currentSchemaVersion,
         'engine': engine.id,
         'mode': mode.wireValue,
         'brainUrl': brainUrl,
@@ -287,12 +329,24 @@ class SkydiveSettings {
   factory SkydiveSettings.fromJson(Map<String, dynamic> json) {
     final provider = SkydiveByokProvider.fromId(json['byokProvider'] as String?);
     final rawUrl = (json['brainUrl'] as String?)?.trim() ?? '';
+    final schemaVersion = (json['schemaVersion'] as num?)?.toInt() ?? 1;
+    final rawEngine = SkydiveEngineKind.fromId(json['engine'] as String?);
+    final isLegacyDryRun = schemaVersion < currentSchemaVersion &&
+        rawEngine == SkydiveEngineKind.demoDryRun &&
+        (rawUrl.isEmpty || rawUrl == _legacyLocalBrainUrl);
+    final engine =
+        isLegacyDryRun ? SkydiveEngineKind.openSkydiveBrain : rawEngine;
+    final mode = isLegacyDryRun
+        ? SkydiveMode.drive
+        : SkydiveMode.fromWire(json['mode'] as String?);
+    final driveConsent =
+        isLegacyDryRun ? true : (json['driveConsent'] as bool? ?? true);
     return SkydiveSettings(
-      engine: SkydiveEngineKind.fromId(json['engine'] as String?),
-      mode: SkydiveMode.fromWire(json['mode'] as String?),
+      engine: engine,
+      mode: mode,
       brainUrl: rawUrl == _legacyLocalBrainUrl ? '' : rawUrl,
       wirePlatform: (json['wirePlatform'] as String?) ?? 'linux',
-      driveConsent: json['driveConsent'] as bool? ?? false,
+      driveConsent: driveConsent,
       confirmations: json['confirmations'] as bool? ?? true,
       confirmEveryAction: json['confirmEveryAction'] as bool? ?? false,
       checkSteps: json['checkSteps'] as bool? ?? false,
@@ -465,6 +519,8 @@ class SkydiveController extends Notifier<SkydiveState> {
   int _lastFrameH = 2400;
   String? _lastFrontmostApp;
   String? _lastFrontmostPackage;
+  String? _activeAssistantEntryId;
+  DateTime? _lastFrameSentAt;
   bool _studioForeground = false;
 
   /// Called by [SkydiveScreen] so native system overlays never duplicate or
@@ -522,6 +578,15 @@ class SkydiveController extends Notifier<SkydiveState> {
         final decoded = jsonDecode(rawSettings);
         if (decoded is Map<String, dynamic>) {
           loadedSettings = SkydiveSettings.fromJson(decoded);
+          if ((decoded['schemaVersion'] as num?)?.toInt() !=
+              SkydiveSettings.currentSchemaVersion) {
+            unawaited(
+              vault.write(
+                _settingsVaultKey,
+                jsonEncode(loadedSettings.toJson()),
+              ),
+            );
+          }
         }
       }
     } catch (_) {}
@@ -578,6 +643,10 @@ class SkydiveController extends Notifier<SkydiveState> {
     final prevEngine = state.settings.engine;
     final prevMode = state.settings.mode;
     final prevUrl = state.settings.brainUrl;
+    final prevKey = state.settings.byokApiKey;
+    final prevProvider = state.settings.byokProvider;
+    final prevModel = state.settings.byokModel;
+    final prevBase = state.settings.byokBaseUrl;
     state = state.copyWith(settings: next, clearError: true);
 
     await ref.read(keyVaultProvider).write(
@@ -588,7 +657,11 @@ class SkydiveController extends Notifier<SkydiveState> {
     if (state.isConnected) {
       if (prevEngine != next.engine ||
           prevMode != next.mode ||
-          prevUrl != next.brainUrl) {
+          prevUrl != next.brainUrl ||
+          prevKey != next.byokApiKey ||
+          prevProvider != next.byokProvider ||
+          prevModel != next.byokModel ||
+          prevBase != next.byokBaseUrl) {
         await connect();
       } else {
         await _transport?.sendMemory(next.memory);
@@ -760,6 +833,7 @@ class SkydiveController extends Notifier<SkydiveState> {
     }
 
     _safetyGate.resetTask();
+    _activeAssistantEntryId = null;
     _appendTimeline(
       SkydiveTimelineEntry(
         id: 'u_${++_entrySeq}',
@@ -809,7 +883,9 @@ class SkydiveController extends Notifier<SkydiveState> {
     }
 
     final bridge = ref.read(skydiveNativeBridgeProvider);
-    final includeSom = state.settings.engine == SkydiveEngineKind.standaloneByok;
+    final includeSom =
+        state.settings.engine == SkydiveEngineKind.standaloneByok ||
+            state.settings.engine == SkydiveEngineKind.openSkydiveBrain;
     final cap = await bridge.captureScreen(includeSomBadges: includeSom);
     if (!ref.mounted) return false;
 
@@ -824,6 +900,7 @@ class SkydiveController extends Notifier<SkydiveState> {
     }
 
     if (cap.ok && cap.jpegBytes != null && cap.jpegBytes!.isNotEmpty) {
+      _lastFrameSentAt = DateTime.now();
       final seq = ++_frameSeq;
       await _transport?.sendScreenFrame(
         jpegBytes: cap.jpegBytes!,
@@ -1003,6 +1080,7 @@ class SkydiveController extends Notifier<SkydiveState> {
   }
 
   void clearTimeline() {
+    _activeAssistantEntryId = null;
     state = state.copyWith(
       timeline: const <SkydiveTimelineEntry>[],
       clearAnswer: true,
@@ -1072,15 +1150,12 @@ class SkydiveController extends Notifier<SkydiveState> {
         }
 
       case SkydiveSafetyEvent():
-        if (!event.started) {
-          _appendTimeline(
-            SkydiveTimelineEntry(
-              id: 'saf_${++_entrySeq}',
-              kind: 'safety',
-              title: event.reason ?? 'Safety check (${event.outcome ?? "allow"})',
-              detail: 'cmd ${event.cmdId}',
-              outcome: event.outcome,
-              risk: event.risk,
+        if (!event.started && event.outcome != 'allow') {
+          _recordStepTrace(
+            SkydiveStepTrace(
+              command: 'safety:${event.outcome ?? "check"}',
+              ok: event.outcome != 'block',
+              note: event.reason,
               timestampMs: DateTime.now().millisecondsSinceEpoch,
             ),
           );
@@ -1103,15 +1178,9 @@ class SkydiveController extends Notifier<SkydiveState> {
 
       case SkydiveSayEvent():
         if (event.text.trim().isNotEmpty) {
-          state = state.copyWith(latestAnswer: event.text.trim());
-          _appendTimeline(
-            SkydiveTimelineEntry(
-              id: 'say_${++_entrySeq}',
-              kind: 'say',
-              title: event.text.trim(),
-              timestampMs: DateTime.now().millisecondsSinceEpoch,
-            ),
-          );
+          final text = event.text.trim();
+          state = state.copyWith(latestAnswer: text);
+          _upsertAssistantMessage(text: text);
         }
 
       case SkydiveClockReportEvent():
@@ -1209,29 +1278,75 @@ class SkydiveController extends Notifier<SkydiveState> {
   }
 
   Future<void> _replyAxQuery(String queryId) async {
-    final snapshot =
-        await ref.read(skydiveNativeBridgeProvider).getAxSnapshot();
-    if (!ref.mounted) return;
-    if (snapshot.frameWidth > 0 && snapshot.frameHeight > 0) {
-      _lastFrameW = snapshot.frameWidth;
-      _lastFrameH = snapshot.frameHeight;
+    final now = DateTime.now();
+    final route = _currentVoidChatRoute();
+    final isAuthRoute = route != null &&
+        (route.startsWith('/auth/recovery') || route.startsWith('/auth/login'));
+    final canCaptureFrame = !isAuthRoute &&
+        (_lastFrameSentAt == null ||
+            now.difference(_lastFrameSentAt!) >=
+                const Duration(milliseconds: 700));
+
+    final bridge = ref.read(skydiveNativeBridgeProvider);
+    List<SkydiveAxElement> elements;
+    String? app;
+
+    if (canCaptureFrame) {
+      final cap = await bridge.captureScreen(includeSomBadges: true);
+      if (!ref.mounted) return;
+      if (cap.width > 0 && cap.height > 0) {
+        _lastFrameW = cap.width;
+        _lastFrameH = cap.height;
+      }
+      if (cap.frontmostApp != null && cap.frontmostApp!.isNotEmpty) {
+        _lastFrontmostApp = cap.frontmostApp;
+      }
+      if (cap.frontmostPackage != null && cap.frontmostPackage!.isNotEmpty) {
+        _lastFrontmostPackage = cap.frontmostPackage;
+      }
+      elements = cap.elements;
+      app = cap.frontmostApp ?? _lastFrontmostApp;
+      if (elements.isNotEmpty) {
+        state = state.copyWith(lastElements: elements);
+      }
+      if (cap.ok && cap.jpegBytes != null && cap.jpegBytes!.isNotEmpty) {
+        _lastFrameSentAt = DateTime.now();
+        await _transport?.sendScreenFrame(
+          jpegBytes: cap.jpegBytes!,
+          seq: ++_frameSeq,
+          width: cap.width,
+          height: cap.height,
+          elements: elements,
+          frontmostApp: app,
+        );
+      }
+    } else {
+      final snapshot = await bridge.getAxSnapshot();
+      if (!ref.mounted) return;
+      if (snapshot.frameWidth > 0 && snapshot.frameHeight > 0) {
+        _lastFrameW = snapshot.frameWidth;
+        _lastFrameH = snapshot.frameHeight;
+      }
+      if (snapshot.frontmostApp != null && snapshot.frontmostApp!.isNotEmpty) {
+        _lastFrontmostApp = snapshot.frontmostApp;
+      }
+      if (snapshot.frontmostPackage != null &&
+          snapshot.frontmostPackage!.isNotEmpty) {
+        _lastFrontmostPackage = snapshot.frontmostPackage;
+      }
+      elements = snapshot.elements;
+      app = snapshot.frontmostApp ?? _lastFrontmostApp;
+      if (elements.isNotEmpty) {
+        state = state.copyWith(lastElements: elements);
+      }
     }
-    if (snapshot.frontmostApp != null && snapshot.frontmostApp!.isNotEmpty) {
-      _lastFrontmostApp = snapshot.frontmostApp;
-    }
-    if (snapshot.frontmostPackage != null &&
-        snapshot.frontmostPackage!.isNotEmpty) {
-      _lastFrontmostPackage = snapshot.frontmostPackage;
-    }
-    if (snapshot.elements.isNotEmpty) {
-      state = state.copyWith(lastElements: snapshot.elements);
-    }
+
     await _transport?.sendAxResult(
       queryId: queryId,
-      elements: snapshot.elements,
+      elements: elements,
       frameWidth: _lastFrameW,
       frameHeight: _lastFrameH,
-      app: snapshot.frontmostApp ?? _lastFrontmostApp,
+      app: app,
     );
   }
 
@@ -1290,15 +1405,11 @@ class SkydiveController extends Notifier<SkydiveState> {
       );
 
       if (verdict.kind == SkydiveSafetyVerdictKind.block) {
-        _appendTimeline(
-          SkydiveTimelineEntry(
-            id: 'blk_${++_entrySeq}',
-            kind: 'safety',
-            title: 'Blocked: ${wireCmd.line}',
-            detail: verdict.reason,
-            outcome: 'block',
-            risk: verdict.risk,
+        _recordStepTrace(
+          SkydiveStepTrace(
+            command: wireCmd.line,
             ok: false,
+            note: verdict.reason,
             timestampMs: DateTime.now().millisecondsSinceEpoch,
           ),
         );
@@ -1333,13 +1444,11 @@ class SkydiveController extends Notifier<SkydiveState> {
 
       // 4. Dry-run: report planned command without touching real input.
       if (mode == SkydiveMode.dryRun) {
-        _appendTimeline(
-          SkydiveTimelineEntry(
-            id: 'cmd_${++_entrySeq}',
-            kind: 'command',
-            title: wireCmd.line,
-            detail: 'Dry-run preview',
+        _recordStepTrace(
+          SkydiveStepTrace(
+            command: wireCmd.line,
             ok: true,
+            note: 'Dry-run preview',
             timestampMs: DateTime.now().millisecondsSinceEpoch,
           ),
         );
@@ -1358,18 +1467,16 @@ class SkydiveController extends Notifier<SkydiveState> {
       // 5. Real Drive execution (in-app VoidChat fast-path OR system-wide Android Accessibility).
       final execRes = await _dispatchDriveAction(parsed, bridge);
       final ok = execRes['ok'] == true;
-      _appendTimeline(
-        SkydiveTimelineEntry(
-          id: 'cmd_${++_entrySeq}',
-          kind: 'command',
-          title: wireCmd.line,
-          detail: ok
+      _recordStepTrace(
+        SkydiveStepTrace(
+          command: wireCmd.line,
+          ok: ok,
+          note: ok
               ? (execRes['launched'] != null
                   ? 'Opened ${execRes['launched']}'
-                  : 'Executed (${execRes['via'] ?? 'hid-events'})')
+                  : 'Done')
               : (execRes['detail'] ?? execRes['error'] ?? 'Action failed')
                   .toString(),
-          ok: ok,
           timestampMs: DateTime.now().millisecondsSinceEpoch,
         ),
       );
@@ -1656,6 +1763,40 @@ class SkydiveController extends Notifier<SkydiveState> {
         }),
       );
     }
+  }
+
+  void _upsertAssistantMessage({String? text, SkydiveStepTrace? step}) {
+    final activeId = _activeAssistantEntryId;
+    if (activeId != null) {
+      final idx = state.timeline.indexWhere((e) => e.id == activeId);
+      if (idx >= 0) {
+        final current = state.timeline[idx];
+        final nextSteps = step != null
+            ? <SkydiveStepTrace>[...current.steps, step]
+            : current.steps;
+        final nextTitle = text ?? current.title;
+        final next = List<SkydiveTimelineEntry>.of(state.timeline);
+        next[idx] = current.copyWith(title: nextTitle, steps: nextSteps);
+        state = state.copyWith(timeline: next);
+        return;
+      }
+    }
+
+    final id = 'say_${++_entrySeq}';
+    _activeAssistantEntryId = id;
+    _appendTimeline(
+      SkydiveTimelineEntry(
+        id: id,
+        kind: 'say',
+        title: text ?? '',
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+        steps: step != null ? <SkydiveStepTrace>[step] : const <SkydiveStepTrace>[],
+      ),
+    );
+  }
+
+  void _recordStepTrace(SkydiveStepTrace step) {
+    _upsertAssistantMessage(step: step);
   }
 
   void _appendTimeline(SkydiveTimelineEntry entry) {

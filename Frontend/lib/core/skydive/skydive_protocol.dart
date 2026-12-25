@@ -174,8 +174,8 @@ enum SkydiveEngineKind {
 
 enum SkydiveByokProvider {
   gemini('gemini', 'Google Gemini', 'gemini-2.5-flash'),
-  openai('openai', 'OpenAI', 'gpt-4o-mini'),
-  anthropic('anthropic', 'Anthropic Claude', 'claude-3-5-sonnet-latest'),
+  openai('openai', 'OpenAI', 'gpt-4o'),
+  anthropic('anthropic', 'Anthropic Claude', 'claude-sonnet-4-20250514'),
   openrouter('openrouter', 'OpenRouter', 'google/gemini-2.5-flash'),
   custom('custom', 'Custom OpenAI-Compatible', 'gpt-4o-mini');
 
@@ -602,6 +602,7 @@ class ParsedSkydiveCommand {
         'tap',
         'double',
         'long_press',
+        'long_click',
         'drag',
         'swipe',
         'scroll',
@@ -673,9 +674,17 @@ class ParsedSkydiveCommand {
         : (positional.isNotEmpty ? positional.join(' ') : null);
 
     return switch (verb) {
-      'click' || 'tap' || 'double' || 'long_press' || 'move' || 'point' =>
+      'click' ||
+      'tap' ||
+      'double' ||
+      'long_press' ||
+      'long_click' ||
+      'move' ||
+      'point' =>
         ParsedSkydiveCommand(
-          verb: verb == 'tap' ? 'click' : verb,
+          verb: verb == 'tap'
+              ? 'click'
+              : (verb == 'long_click' ? 'long_press' : verb),
           rawLine: trimmed,
           elementN: elemN,
           x: numAt(0),
@@ -828,17 +837,47 @@ class ParsedSkydiveCommand {
       return ParsedSkydiveCommand(verb: 'scroll', rawLine: raw, dx: 0, dy: 400);
     }
     final first = positional.first.toLowerCase();
+    final anchorX = positional.length >= 3 ? double.tryParse(positional[1]) : null;
+    final anchorY = positional.length >= 3 ? double.tryParse(positional[2]) : null;
     if (first == 'down') {
-      return ParsedSkydiveCommand(verb: 'scroll', rawLine: raw, dx: 0, dy: 420);
+      return ParsedSkydiveCommand(
+        verb: 'scroll',
+        rawLine: raw,
+        x: anchorX,
+        y: anchorY,
+        dx: 0,
+        dy: 420,
+      );
     }
     if (first == 'up') {
-      return ParsedSkydiveCommand(verb: 'scroll', rawLine: raw, dx: 0, dy: -420);
+      return ParsedSkydiveCommand(
+        verb: 'scroll',
+        rawLine: raw,
+        x: anchorX,
+        y: anchorY,
+        dx: 0,
+        dy: -420,
+      );
     }
     if (first == 'left') {
-      return ParsedSkydiveCommand(verb: 'scroll', rawLine: raw, dx: -360, dy: 0);
+      return ParsedSkydiveCommand(
+        verb: 'scroll',
+        rawLine: raw,
+        x: anchorX,
+        y: anchorY,
+        dx: -360,
+        dy: 0,
+      );
     }
     if (first == 'right') {
-      return ParsedSkydiveCommand(verb: 'scroll', rawLine: raw, dx: 360, dy: 0);
+      return ParsedSkydiveCommand(
+        verb: 'scroll',
+        rawLine: raw,
+        x: anchorX,
+        y: anchorY,
+        dx: 360,
+        dy: 0,
+      );
     }
     // Open Skydive syntax can be `scroll dx dy` or `scroll x y dx dy`.
     if (positional.length >= 4) {

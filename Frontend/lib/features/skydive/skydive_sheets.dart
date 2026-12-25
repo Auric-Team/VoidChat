@@ -3,17 +3,21 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../../app/providers.dart';
 import '../../app/theme/void_colors.dart';
 import '../../app/theme/void_components.dart';
 import '../../app/theme/void_typography.dart';
+import '../../core/permissions/permission_service.dart';
 import '../../core/skydive/skydive_controller.dart';
 import '../../core/skydive/skydive_protocol.dart';
 import '../chats/chat_repository.dart';
 
-/// Settings, Brain connection, BYOK credentials (SecureKeyVault), Safety Gate,
-/// and local Memory configuration sheet.
+/// Clean 3-section Void Agent settings sheet:
+/// 1. AI Brain (Auto Server Brain vs Direct API Key)
+/// 2. Control Mode (Drive / Guide / Dry-Run)
+/// 3. Session (Permissions, Clear conversation, Recent tasks)
 class SkydiveSettingsSheet extends ConsumerStatefulWidget {
   const SkydiveSettingsSheet({super.key});
 
@@ -24,48 +28,60 @@ class SkydiveSettingsSheet extends ConsumerStatefulWidget {
 
 class _SkydiveSettingsSheetState extends ConsumerState<SkydiveSettingsSheet> {
   late SkydiveSettings _draft;
-  late final TextEditingController _brainUrlCtrl;
   late final TextEditingController _byokKeyCtrl;
   late final TextEditingController _byokModelCtrl;
   late final TextEditingController _byokBaseUrlCtrl;
-  late final TextEditingController _memoryCtrl;
   bool _obscureKey = true;
+  bool _micGranted = false;
+  bool _overlayGranted = false;
+
+  bool get _usingDirectKey => _draft.engine == SkydiveEngineKind.standaloneByok;
 
   @override
   void initState() {
     super.initState();
     _draft = ref.read(skydiveControllerProvider).settings;
-    _brainUrlCtrl = TextEditingController(text: _draft.brainUrl);
     _byokKeyCtrl = TextEditingController(text: _draft.byokApiKey);
     _byokModelCtrl = TextEditingController(text: _draft.byokModel);
     _byokBaseUrlCtrl = TextEditingController(text: _draft.byokBaseUrl);
-    _memoryCtrl = TextEditingController(text: _draft.memory);
+    unawaited(_loadPermissions());
+  }
+
+  Future<void> _loadPermissions() async {
+    try {
+      final mic = await Permission.microphone.status;
+      final overlay = await Permission.systemAlertWindow.status;
+      if (!mounted) return;
+      setState(() {
+        _micGranted = mic.isGranted || mic.isLimited;
+        _overlayGranted = overlay.isGranted;
+      });
+    } catch (_) {
+      // Test / desktop environments without permission plugin.
+    }
   }
 
   @override
   void dispose() {
-    _brainUrlCtrl.dispose();
     _byokKeyCtrl.dispose();
     _byokModelCtrl.dispose();
     _byokBaseUrlCtrl.dispose();
-    _memoryCtrl.dispose();
     super.dispose();
   }
 
-  String _backendRelayUrl() => SkydiveSettings.defaultBrainUrl;
-
-  Future<void> _save({bool reconnect = true}) async {
+  Future<void> _save() async {
+    final trimmedKey = _byokKeyCtrl.text.trim();
     final updated = _draft.copyWith(
-      brainUrl: _brainUrlCtrl.text.trim(),
-      byokApiKey: _byokKeyCtrl.text.trim(),
+      driveConsent:
+          _draft.mode == SkydiveMode.drive ? true : _draft.driveConsent,
+      byokApiKey: trimmedKey,
       byokModel: _byokModelCtrl.text.trim().isNotEmpty
           ? _byokModelCtrl.text.trim()
           : _draft.byokProvider.defaultModel,
       byokBaseUrl: _byokBaseUrlCtrl.text.trim(),
-      memory: _memoryCtrl.text.trim(),
     );
     await ref.read(skydiveControllerProvider.notifier).updateSettings(updated);
-    if (reconnect) {
+    if (!ref.read(skydiveControllerProvider).isConnected) {
       await ref.read(skydiveControllerProvider.notifier).connect();
     }
     if (mounted) Navigator.of(context).pop();
@@ -74,135 +90,80 @@ class _SkydiveSettingsSheetState extends ConsumerState<SkydiveSettingsSheet> {
   @override
   Widget build(BuildContext context) {
     final c = VoidColors.of(context);
+    final state = ref.watch(skydiveControllerProvider);
+    final ctrl = ref.read(skydiveControllerProvider.notifier);
+
+    final modeCaption = switch (_draft.mode) {
+      SkydiveMode.drive =>
+        'Controls apps autonomously with safety confirmations',
+      SkydiveMode.guide => 'Highlights targets on screen without tapping',
+      SkydiveMode.dryRun => 'Simulates actions without touching your phone',
+    };
+
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
       child: SafeArea(
         top: false,
         child: DraggableScrollableSheet(
-          initialChildSize: 0.85,
-          minChildSize: 0.5,
-          maxChildSize: 0.94,
+          initialChildSize: 0.78,
+          minChildSize: 0.45,
+          maxChildSize: 0.92,
           expand: false,
           builder: (_, scrollCtrl) => Column(
             children: [
               const VoidSheetHeader(
-                title: 'Skydive Settings',
-                subtitle: 'Engine, safety gate & private on-device memory',
+                title: 'Void Agent',
+                subtitle: 'Model, control mode & session',
               ),
               Expanded(
                 child: ListView(
                   controller: scrollCtrl,
                   padding: const EdgeInsets.all(VoidSpacing.lg),
                   children: [
-                    _SectionLabel('ENGINE'),
+                    // 1. AI BRAIN
+                    const _SectionLabel('AI BRAIN'),
                     const SizedBox(height: VoidSpacing.sm),
-                    ...SkydiveEngineKind.values.map((engine) {
-                      final selected = _draft.engine == engine;
-                      final subtitle = switch (engine) {
-                        SkydiveEngineKind.openSkydiveBrain =>
-                          'Auto-connects to VoidChat Relay (built-in Brain or external URL)',
-                        SkydiveEngineKind.standaloneByok =>
-                          'Direct multimodal phone agent using your own API key (Keystore/Keychain)',
-                        SkydiveEngineKind.demoDryRun =>
-                          'Offline dry-run simulator to preview overlays & safety confirmations',
-                      };
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: VoidSpacing.sm),
-                        child: InkWell(
-                          borderRadius: VoidRadii.mdAll,
-                          onTap: () => setState(
-                            () => _draft = _draft.copyWith(engine: engine),
-                          ),
-                          child: Container(
-                            padding: const EdgeInsets.all(VoidSpacing.md),
-                            decoration: BoxDecoration(
-                              color: selected ? c.surface2 : c.surface1,
-                              borderRadius: VoidRadii.mdAll,
-                              border: Border.all(
-                                color: selected ? c.inkPrimary : c.border,
-                                width: 1,
-                              ),
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(
-                                  selected
-                                      ? Icons.radio_button_checked_rounded
-                                      : Icons.radio_button_unchecked_rounded,
-                                  size: 18,
-                                  color: selected ? c.inkPrimary : c.inkMuted,
-                                ),
-                                const SizedBox(width: VoidSpacing.md),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        engine.label,
-                                        style: VoidTypography.body.copyWith(
-                                          color: c.inkPrimary,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        subtitle,
-                                        style: VoidTypography.micro.copyWith(
-                                          color: c.inkSecondary,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      );
-                    }),
-                    const SizedBox(height: VoidSpacing.md),
-                    if (_draft.engine == SkydiveEngineKind.openSkydiveBrain) ...[
-                      _SectionLabel('OPEN SKYDIVE BRAIN ENDPOINT'),
-                      const SizedBox(height: VoidSpacing.sm),
-                      VoidTextField(
-                        controller: _brainUrlCtrl,
-                        label: 'WebSocket URL (leave empty for VoidChat Relay)',
-                        hint: SkydiveSettings.defaultBrainUrl,
-                        keyboardType: TextInputType.url,
-                      ),
-                      const SizedBox(height: VoidSpacing.sm),
-                      Wrap(
-                        spacing: VoidSpacing.sm,
-                        runSpacing: VoidSpacing.xs,
-                        children: [
-                          _PresetChip(
-                            label: 'VoidChat Relay (Default)',
-                            onTap: () => _brainUrlCtrl.text = _backendRelayUrl(),
-                          ),
-                          _PresetChip(
-                            label: 'Local / ADB Reverse',
-                            onTap: () => _brainUrlCtrl.text =
-                                'ws://127.0.0.1:8765/v1/session',
-                          ),
-                          _PresetChip(
-                            label: 'Emulator (10.0.2.2)',
-                            onTap: () => _brainUrlCtrl.text =
-                                'ws://10.0.2.2:8765/v1/session',
-                          ),
-                        ],
-                      ),
+                    _BrainOptionRow(
+                      title: 'Auto Server Brain',
+                      subtitle:
+                          'VoidChat Relay (auto-routes full 30-step vision when a key is set)',
+                      selected: !_usingDirectKey &&
+                          _draft.engine != SkydiveEngineKind.demoDryRun,
+                      onTap: () => setState(() {
+                        _draft = _draft.copyWith(
+                          engine: SkydiveEngineKind.openSkydiveBrain,
+                        );
+                      }),
+                    ),
+                    const SizedBox(height: VoidSpacing.sm),
+                    _BrainOptionRow(
+                      title: 'Direct API Key',
+                      subtitle:
+                          'Gemini, OpenAI, Anthropic, or OpenRouter (stored in Keystore)',
+                      selected: _usingDirectKey,
+                      onTap: () => setState(() {
+                        _draft = _draft.copyWith(
+                          engine: SkydiveEngineKind.standaloneByok,
+                        );
+                      }),
+                    ),
+                    if (_usingDirectKey) ...[
                       const SizedBox(height: VoidSpacing.md),
-                    ],
-                    if (_draft.engine == SkydiveEngineKind.standaloneByok) ...[
-                      _SectionLabel('DIRECT MODEL (BYOK)'),
-                      const SizedBox(height: VoidSpacing.sm),
                       Wrap(
-                        spacing: VoidSpacing.sm,
-                        runSpacing: VoidSpacing.sm,
+                        spacing: VoidSpacing.xs + 2,
+                        runSpacing: VoidSpacing.xs + 2,
                         children: SkydiveByokProvider.values.map((p) {
                           final sel = _draft.byokProvider == p;
                           return ChoiceChip(
-                            label: Text(p.label),
+                            label: Text(
+                              switch (p) {
+                                SkydiveByokProvider.gemini => 'Gemini',
+                                SkydiveByokProvider.openai => 'OpenAI',
+                                SkydiveByokProvider.anthropic => 'Anthropic',
+                                SkydiveByokProvider.openrouter => 'OpenRouter',
+                                SkydiveByokProvider.custom => 'Custom',
+                              },
+                            ),
                             selected: sel,
                             selectedColor: c.surface3,
                             backgroundColor: c.surface1,
@@ -211,6 +172,8 @@ class _SkydiveSettingsSheetState extends ConsumerState<SkydiveSettingsSheet> {
                             ),
                             labelStyle: VoidTypography.micro.copyWith(
                               color: sel ? c.inkPrimary : c.inkSecondary,
+                              fontWeight:
+                                  sel ? FontWeight.w600 : FontWeight.w500,
                             ),
                             onSelected: (_) {
                               setState(() {
@@ -226,15 +189,9 @@ class _SkydiveSettingsSheetState extends ConsumerState<SkydiveSettingsSheet> {
                       ),
                       const SizedBox(height: VoidSpacing.md),
                       VoidTextField(
-                        controller: _byokModelCtrl,
-                        label: 'Model ID',
-                        hint: _draft.byokProvider.defaultModel,
-                      ),
-                      const SizedBox(height: VoidSpacing.md),
-                      VoidTextField(
                         controller: _byokKeyCtrl,
-                        label: 'API Key (Keystore / Keychain only)',
-                        hint: 'Paste API key',
+                        label: 'API key',
+                        hint: 'Paste provider API key',
                         obscureText: _obscureKey,
                         suffix: IconButton(
                           icon: Icon(
@@ -248,20 +205,101 @@ class _SkydiveSettingsSheetState extends ConsumerState<SkydiveSettingsSheet> {
                               setState(() => _obscureKey = !_obscureKey),
                         ),
                       ),
+                      const SizedBox(height: VoidSpacing.sm + 2),
+                      VoidTextField(
+                        controller: _byokModelCtrl,
+                        label: 'Model',
+                        hint: _draft.byokProvider.defaultModel,
+                      ),
                       if (_draft.byokProvider == SkydiveByokProvider.custom) ...[
-                        const SizedBox(height: VoidSpacing.md),
+                        const SizedBox(height: VoidSpacing.sm + 2),
                         VoidTextField(
                           controller: _byokBaseUrlCtrl,
-                          label: 'Custom OpenAI-Compatible Base URL',
-                          hint: 'http://10.0.2.2:11434/v1',
+                          label: 'Base URL',
+                          hint: 'https://openrouter.ai/api/v1',
                           keyboardType: TextInputType.url,
                         ),
                       ],
-                      const SizedBox(height: VoidSpacing.md),
                     ],
+
+                    const SizedBox(height: VoidSpacing.lg),
                     const VoidDivider(),
-                    const SizedBox(height: VoidSpacing.md),
-                    _SectionLabel('SAFETY GATE'),
+                    const SizedBox(height: VoidSpacing.lg),
+
+                    // 2. CONTROL MODE
+                    const _SectionLabel('CONTROL MODE'),
+                    const SizedBox(height: VoidSpacing.sm),
+                    Container(
+                      padding: const EdgeInsets.all(3),
+                      decoration: BoxDecoration(
+                        color: c.surface1,
+                        borderRadius: VoidRadii.pillAll,
+                        border: Border.all(color: c.border),
+                      ),
+                      child: Row(
+                        children: <SkydiveMode>[
+                          SkydiveMode.drive,
+                          SkydiveMode.guide,
+                          SkydiveMode.dryRun,
+                        ].map((m) {
+                          final selected = _draft.mode == m;
+                          return Expanded(
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                setState(() {
+                                  final nextEngine = m == SkydiveMode.dryRun &&
+                                          _draft.engine ==
+                                              SkydiveEngineKind.demoDryRun
+                                      ? SkydiveEngineKind.demoDryRun
+                                      : (m != SkydiveMode.dryRun &&
+                                              _draft.engine ==
+                                                  SkydiveEngineKind.demoDryRun
+                                          ? SkydiveEngineKind.openSkydiveBrain
+                                          : _draft.engine);
+                                  _draft = _draft.copyWith(
+                                    mode: m,
+                                    engine: nextEngine,
+                                    driveConsent: m == SkydiveMode.drive
+                                        ? true
+                                        : _draft.driveConsent,
+                                  );
+                                });
+                              },
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 140),
+                                height: 32,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: selected ? c.accent : Colors.transparent,
+                                  borderRadius: VoidRadii.pillAll,
+                                ),
+                                child: Text(
+                                  m.label,
+                                  style: VoidTypography.micro.copyWith(
+                                    color:
+                                        selected ? c.accentInk : c.inkSecondary,
+                                    fontWeight: selected
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        }).toList(growable: false),
+                      ),
+                    ),
+                    const SizedBox(height: VoidSpacing.xs + 2),
+                    Text(
+                      modeCaption,
+                      style: VoidTypography.micro.copyWith(
+                        color: c.inkSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: VoidSpacing.sm),
                     SwitchListTile.adaptive(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Ask before risky actions'),
@@ -274,72 +312,100 @@ class _SkydiveSettingsSheetState extends ConsumerState<SkydiveSettingsSheet> {
                         () => _draft = _draft.copyWith(confirmations: v),
                       ),
                     ),
-                    SwitchListTile.adaptive(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Confirm every action'),
-                      subtitle: const Text(
-                        'Pause for approval before every tap or key',
+                    if (state.nativeStatus.isAndroid)
+                      SwitchListTile.adaptive(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Floating status pill'),
+                        subtitle: const Text(
+                          'Keep overlay bar visible above other apps',
+                        ),
+                        value: state.hudPinned,
+                        activeTrackColor: c.accent,
+                        onChanged: (_) => unawaited(ctrl.toggleHudPinned()),
                       ),
-                      value: _draft.confirmEveryAction,
-                      activeTrackColor: c.accent,
-                      onChanged: (v) => setState(
-                        () => _draft = _draft.copyWith(confirmEveryAction: v),
-                      ),
-                    ),
-                    SwitchListTile.adaptive(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Verify each step'),
-                      subtitle: const Text(
-                        'Check screen after each mutating action',
-                      ),
-                      value: _draft.checkSteps,
-                      activeTrackColor: c.accent,
-                      onChanged: (v) => setState(
-                        () => _draft = _draft.copyWith(checkSteps: v),
-                      ),
-                    ),
-                    SwitchListTile.adaptive(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Show screen guides & tap ripples'),
-                      subtitle: const Text(
-                        'Draw highlight boxes and arrows on screen',
-                      ),
-                      value: _draft.drawEnabled,
-                      activeTrackColor: c.accent,
-                      onChanged: (v) => setState(
-                        () => _draft = _draft.copyWith(drawEnabled: v),
-                      ),
-                    ),
-                    SwitchListTile.adaptive(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Spoken voice output'),
-                      subtitle: const Text(
-                        'Play 24 kHz PCM16 voice replies from Brain',
-                      ),
-                      value: _draft.voiceOutEnabled,
-                      activeTrackColor: c.accent,
-                      onChanged: (v) => setState(
-                        () => _draft = _draft.copyWith(voiceOutEnabled: v),
-                      ),
-                    ),
-                    const VoidDivider(),
+
                     const SizedBox(height: VoidSpacing.md),
-                    _SectionLabel('LOCAL MEMORY (PRIVATE ON DEVICE)'),
-                    const SizedBox(height: VoidSpacing.sm),
-                    VoidTextField(
-                      controller: _memoryCtrl,
-                      hint: 'e.g. "I prefer Chrome, keep replies brief"',
-                      maxLines: 3,
-                      minLines: 2,
-                      maxLength: 2000,
+                    const VoidDivider(),
+                    const SizedBox(height: VoidSpacing.lg),
+
+                    // 3. SESSION
+                    const _SectionLabel('SESSION'),
+                    const SizedBox(height: VoidSpacing.xs),
+                    if (state.nativeStatus.isAndroid) ...[
+                      _PermissionRow(
+                        label: 'Accessibility',
+                        granted: state.nativeStatus.accessibilityConnected,
+                        onTap: () => unawaited(
+                          ref
+                              .read(skydiveNativeBridgeProvider)
+                              .openAccessibilitySettings(),
+                        ),
+                      ),
+                      _PermissionRow(
+                        label: 'Overlay',
+                        granted: state.nativeStatus.accessibilityConnected ||
+                            _overlayGranted,
+                        onTap: () async {
+                          await Permission.systemAlertWindow.request();
+                          await _loadPermissions();
+                        },
+                      ),
+                      _PermissionRow(
+                        label: 'Microphone',
+                        granted: _micGranted,
+                        onTap: () async {
+                          final ok = await VoidPermissionService
+                              .ensureMicrophone(context);
+                          if (mounted) setState(() => _micGranted = ok);
+                        },
+                      ),
+                      const SizedBox(height: VoidSpacing.xs),
+                    ],
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        Icons.history_rounded,
+                        size: 20,
+                        color: c.inkSecondary,
+                      ),
+                      title: const Text('Recent tasks'),
+                      trailing: Icon(
+                        Icons.chevron_right_rounded,
+                        size: 18,
+                        color: c.inkMuted,
+                      ),
+                      onTap: () {
+                        Navigator.of(context).pop();
+                        showModalBottomSheet<void>(
+                          context: context,
+                          isScrollControlled: true,
+                          builder: (_) => const SkydiveHistorySheet(),
+                        );
+                      },
                     ),
-                    const SizedBox(height: VoidSpacing.xl),
-                    VoidButton(
-                      label: 'Save & Connect',
-                      icon: Icons.check_rounded,
-                      onPressed: () => unawaited(_save(reconnect: true)),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        Icons.delete_outline_rounded,
+                        size: 20,
+                        color: c.destructive,
+                      ),
+                      title: Text(
+                        'Clear conversation',
+                        style: TextStyle(color: c.destructive),
+                      ),
+                      onTap: () {
+                        ctrl.clearTimeline();
+                        Navigator.of(context).pop();
+                      },
                     ),
                     const SizedBox(height: VoidSpacing.lg),
+                    VoidButton(
+                      label: 'Save',
+                      icon: Icons.check_rounded,
+                      onPressed: () => unawaited(_save()),
+                    ),
+                    const SizedBox(height: VoidSpacing.md),
                   ],
                 ),
               ),
@@ -351,7 +417,7 @@ class _SkydiveSettingsSheetState extends ConsumerState<SkydiveSettingsSheet> {
   }
 }
 
-/// Task History & Replay bottom sheet.
+/// Recent tasks bottom sheet (with replay).
 class SkydiveHistorySheet extends ConsumerWidget {
   const SkydiveHistorySheet({super.key});
 
@@ -362,12 +428,12 @@ class SkydiveHistorySheet extends ConsumerWidget {
     return SafeArea(
       top: false,
       child: SizedBox(
-        height: MediaQuery.of(context).size.height * 0.65,
+        height: MediaQuery.of(context).size.height * 0.62,
         child: Column(
           children: [
             VoidSheetHeader(
-              title: 'Task History',
-              subtitle: 'Stored locally on device',
+              title: 'Recent tasks',
+              subtitle: 'Stored on device',
               trailing: history.isEmpty
                   ? null
                   : TextButton(
@@ -388,7 +454,7 @@ class SkydiveHistorySheet extends ConsumerWidget {
               child: history.isEmpty
                   ? Center(
                       child: Text(
-                        'No completed tasks yet.',
+                        'No recent tasks.',
                         style: VoidTypography.meta.copyWith(color: c.inkMuted),
                       ),
                     )
@@ -411,7 +477,7 @@ class SkydiveHistorySheet extends ConsumerWidget {
                           ),
                           trailing: VoidIconButton(
                             icon: Icons.replay_rounded,
-                            tooltip: 'Replay task',
+                            tooltip: 'Run again',
                             bordered: true,
                             size: 34,
                             iconSize: 16,
@@ -435,95 +501,7 @@ class SkydiveHistorySheet extends ConsumerWidget {
   }
 }
 
-/// Power-user collapsible Trace sheet (latency clocks + captured AX elements).
-class SkydiveTraceSheet extends ConsumerWidget {
-  const SkydiveTraceSheet({super.key});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final c = VoidColors.of(context);
-    final state = ref.watch(skydiveControllerProvider);
-
-    return SafeArea(
-      top: false,
-      child: SizedBox(
-        height: MediaQuery.of(context).size.height * 0.72,
-        child: Column(
-          children: [
-            VoidSheetHeader(
-              title: 'Protocol Trace',
-              subtitle:
-                  '${state.brainVersion ?? "No brain"} · ${state.lastElements.length} AX elements',
-            ),
-            Expanded(
-              child: ListView(
-                padding: const EdgeInsets.all(VoidSpacing.lg),
-                children: [
-                  _SectionLabel('LATENCY CLOCKS (MS)'),
-                  const SizedBox(height: VoidSpacing.sm),
-                  if (state.lastClocks.isEmpty)
-                    Text(
-                      'No clock reports recorded yet.',
-                      style: VoidTypography.meta.copyWith(color: c.inkMuted),
-                    )
-                  else
-                    ...state.lastClocks.take(10).map(
-                          (cl) => Padding(
-                            padding: const EdgeInsets.only(bottom: 6),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: VoidSpacing.md,
-                                vertical: VoidSpacing.sm,
-                              ),
-                              decoration: BoxDecoration(
-                                color: c.surface2,
-                                borderRadius: VoidRadii.smAll,
-                                border: Border.all(color: c.border),
-                              ),
-                              child: Text(
-                                'cmd ${cl.cmdId}  obs:${cl.obsMs?.toStringAsFixed(0) ?? "-"}  '
-                                'inf:${cl.infMs?.toStringAsFixed(0) ?? "-"}  '
-                                'disp:${cl.dispMs?.toStringAsFixed(0) ?? "-"}',
-                                style: VoidTypography.mono.copyWith(
-                                  color: c.inkSecondary,
-                                  fontSize: 11.5,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                  const SizedBox(height: VoidSpacing.lg),
-                  _SectionLabel('ACCESSIBILITY ELEMENTS (#1..#${state.lastElements.length})'),
-                  const SizedBox(height: VoidSpacing.sm),
-                  if (state.lastElements.isEmpty)
-                    Text(
-                      'Capture a screen with Accessibility enabled to inspect UI nodes.',
-                      style: VoidTypography.meta.copyWith(color: c.inkMuted),
-                    )
-                  else
-                    ...state.lastElements.take(40).map(
-                          (el) => Padding(
-                            padding: const EdgeInsets.only(bottom: 4),
-                            child: Text(
-                              '#${el.n} [${el.role}] "${el.displayText}" (${el.x},${el.y} ${el.w}x${el.h})',
-                              style: VoidTypography.mono.copyWith(
-                                color: c.inkSecondary,
-                                fontSize: 11,
-                              ),
-                            ),
-                          ),
-                        ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// Share a Skydive Answer Card into any VoidChat conversation through E2EE `ChatRepository`.
+/// Share a Void Agent reply into any VoidChat conversation (E2EE).
 class SkydiveShareToChatSheet extends ConsumerWidget {
   const SkydiveShareToChatSheet({
     super.key,
@@ -545,8 +523,8 @@ class SkydiveShareToChatSheet extends ConsumerWidget {
         child: Column(
           children: [
             const VoidSheetHeader(
-              title: 'Share to Chat (E2EE)',
-              subtitle: 'Sends encrypted via VoidChat',
+              title: 'Share to chat',
+              subtitle: 'Sends end-to-end encrypted',
             ),
             Expanded(
               child: convsAsync.when(
@@ -582,8 +560,9 @@ class SkydiveShareToChatSheet extends ConsumerWidget {
                           : (conv.peerDisplayName ??
                               conv.peerUsername ??
                               'Direct message');
-                      final avatarUrl =
-                          conv.type == 'group' ? conv.avatarUrl : conv.peerAvatarUrl;
+                      final avatarUrl = conv.type == 'group'
+                          ? conv.avatarUrl
+                          : conv.peerAvatarUrl;
                       return ListTile(
                         leading: VoidAvatar(
                           displayName: title,
@@ -607,7 +586,7 @@ class SkydiveShareToChatSheet extends ConsumerWidget {
                                 .read(chatRepositoryProvider)
                                 .sendTextMessage(
                                   conversationId: conv.id,
-                                  text: '[Skydive]\n$text',
+                                  text: '[Void Agent]\n$text',
                                 );
                             if (context.mounted) {
                               ScaffoldMessenger.of(context).showSnackBar(
@@ -653,27 +632,120 @@ class _SectionLabel extends StatelessWidget {
   }
 }
 
-class _PresetChip extends StatelessWidget {
-  const _PresetChip({required this.label, required this.onTap});
-  final String label;
+class _BrainOptionRow extends StatelessWidget {
+  const _BrainOptionRow({
+    required this.title,
+    required this.subtitle,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String title;
+  final String subtitle;
+  final bool selected;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final c = VoidColors.of(context);
     return InkWell(
-      borderRadius: VoidRadii.pillAll,
+      borderRadius: VoidRadii.mdAll,
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        padding: const EdgeInsets.all(VoidSpacing.md),
         decoration: BoxDecoration(
-          color: c.surface2,
-          borderRadius: VoidRadii.pillAll,
-          border: Border.all(color: c.borderStrong),
+          color: selected ? c.surface2 : c.surface1,
+          borderRadius: VoidRadii.mdAll,
+          border: Border.all(
+            color: selected ? c.inkPrimary : c.border,
+            width: 1,
+          ),
         ),
-        child: Text(
-          label,
-          style: VoidTypography.micro.copyWith(color: c.inkPrimary),
+        child: Row(
+          children: [
+            Icon(
+              selected
+                  ? Icons.radio_button_checked_rounded
+                  : Icons.radio_button_unchecked_rounded,
+              size: 18,
+              color: selected ? c.inkPrimary : c.inkMuted,
+            ),
+            const SizedBox(width: VoidSpacing.md),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: VoidTypography.body.copyWith(
+                      color: c.inkPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle,
+                    style: VoidTypography.micro.copyWith(
+                      color: c.inkSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PermissionRow extends StatelessWidget {
+  const _PermissionRow({
+    required this.label,
+    required this.granted,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool granted;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VoidColors.of(context);
+    return InkWell(
+      borderRadius: VoidRadii.smAll,
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        child: Row(
+          children: [
+            Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                color: granted ? c.online : c.inkMuted,
+                shape: BoxShape.circle,
+              ),
+            ),
+            const SizedBox(width: VoidSpacing.md),
+            Expanded(
+              child: Text(
+                label,
+                style: VoidTypography.body.copyWith(
+                  color: c.inkPrimary,
+                  fontSize: 14.5,
+                ),
+              ),
+            ),
+            Text(
+              granted ? 'On' : 'Enable',
+              style: VoidTypography.micro.copyWith(
+                color: granted ? c.inkMuted : c.inkPrimary,
+                fontWeight: granted ? FontWeight.w400 : FontWeight.w600,
+              ),
+            ),
+          ],
         ),
       ),
     );

@@ -1,18 +1,32 @@
 const SKYDIVE_MEDIA_HEADER_BYTES = 13;
 const SKYDIVE_MEDIA_SCREEN_FRAME = 1;
 const CMD_RESULT_TIMEOUT_MS = 15_000;
-const AX_REFRESH_TIMEOUT_MS = 1_500;
-const LLM_MAX_STEPS = 16;
-const LLM_TIMEOUT_MS = 35_000;
+const AX_REFRESH_TIMEOUT_MS = 1_600;
+const LLM_MAX_STEPS = 30;
+const LLM_TIMEOUT_MS = 45_000;
+const WAIT_MIN_MS = 200;
+const WAIT_MAX_MS = 5_000;
+const MAX_HISTORY_ITEMS = 24;
 
-export type SkydiveBrainProvider = "gemini" | "openai" | "builtin-planner";
+export type SkydiveLlmProvider = "gemini" | "anthropic" | "openai" | "openrouter" | "custom";
+export type SkydiveBrainProvider = SkydiveLlmProvider | "builtin-planner";
 export type SkydiveBrainMode = "builtin-llm" | "builtin-planner";
 
 export interface SkydiveBrainConfig {
   llmApiKey?: string;
-  llmProvider?: "gemini" | "openai";
+  llmProvider?: SkydiveLlmProvider;
   llmModel?: string;
+  llmBaseUrl?: string;
   fetchImpl?: typeof fetch;
+}
+
+export interface ResolvedBrainConfig {
+  mode: SkydiveBrainMode;
+  provider: SkydiveBrainProvider;
+  apiKey: string;
+  model: string;
+  baseUrl: string;
+  fetchImpl: typeof fetch;
 }
 
 export interface SkydiveBrainSink {
@@ -53,6 +67,22 @@ export interface PlannedStep {
   direction?: "up" | "down" | "left" | "right";
   durationMs?: number;
   raw: string;
+}
+
+export interface LlmPlanDecision {
+  thought: string;
+  status: string;
+  commands: string[];
+  done: boolean;
+  finalReply: string;
+  askUser: string | null;
+}
+
+export interface ProviderRequestPayload {
+  url: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+  extractText(json: unknown): string;
 }
 
 interface AppAlias {
@@ -102,16 +132,53 @@ const APP_ALIASES: Record<string, AppAlias> = {
 const KNOWN_APP_KEYS = Object.keys(APP_ALIASES).sort((a, b) => b.length - a.length);
 
 const ACTION_VERB_RE =
-  /^(?:open|launch|start|switch(?:\s+to)?|go(?:\s+to|\s+home|\s+back)?|navigate(?:\s+to)?|search(?:\s+for)?|google|look\s+up|find|show|close|kill|exit|quit|dismiss|tap(?:\s+on)?|click(?:\s+on)?|press|hit|type|enter|write|send|dm|message|msg|reply|call|play|scroll|swipe|wait|home|back|recents|overview)\b/i;
+  /^(?:open|launch|start|switch(?:\s+to)?|go(?:\s+to|\s+home|\s+back)?|navigate(?:\s+to)?|search(?:\s+for)?|google|look\s+up|find|show|close|kill|exit|quit|dismiss|tap(?:\s+on)?|click(?:\s+on)?|long[_\s]?click(?:\s+on)?|press|hit|type|enter|write|send|dm|message|msg|reply|call|play|scroll|swipe|wait|home|back|recents|overview)\b/i;
 
 const IMPLICIT_SPLIT_RE =
-  /\s+(?=(?:search(?:\s+for)?|google|look\s+up|find|show|close|kill|exit|quit|dismiss|tap(?:\s+on)?|click(?:\s+on)?|press|hit|type|send|dm|message|msg|reply|call|play|scroll|swipe|wait|go\s+home|go\s+back|navigate(?:\s+to)?|open|launch|switch(?:\s+to)?)\b)/i;
+  /\s+(?=(?:search(?:\s+for)?|google|look\s+up|find|show|close|kill|exit|quit|dismiss|tap(?:\s+on)?|click(?:\s+on)?|long[_\s]?click(?:\s+on)?|press|hit|type|send|dm|message|msg|reply|call|play|scroll|swipe|wait|go\s+home|go\s+back|navigate(?:\s+to)?|open|launch|switch(?:\s+to)?)\b)/i;
 
 const SEARCH_FIELD_ID_HINT_RE =
   /url_bar|search_box|search_src_text|search_bar|search_edit|omnibox|address|location_bar|search_plate|query|q_input/i;
 
 const SEARCH_FIELD_TEXT_HINT_RE =
   /search|type\s+url|web\s+address|ask\s+anything|find|url/i;
+
+const LLM_REQUIRED_HINT =
+  "Connect a Gemini / OpenAI / Anthropic / OpenRouter key in Settings to enable full autonomous thinking across apps.";
+
+const DEFAULT_MODELS: Record<SkydiveLlmProvider, string> = {
+  gemini: "gemini-2.5-flash",
+  anthropic: "claude-sonnet-4-20250514",
+  openai: "gpt-4o",
+  openrouter: "google/gemini-2.5-flash",
+  custom: "gpt-4o-mini",
+};
+
+const AUTONOMOUS_SYSTEM_PROMPT = [
+  "You are VoidChat's autonomous Android phone agent (Open Skydive v1, ReAct Vision + AX loop).",
+  "You see the live Android screenshot (with Set-of-Marks #N badges when available), the interactive Accessibility element tree, the frontmost app, and recent step outcomes.",
+  "Reply with STRICT JSON ONLY (no markdown fences, no prose outside JSON):",
+  '{"thought":"short internal reasoning","status":"concise 3-6 word UI status","commands":["..."],"done":false,"finalReply":"","askUser":null}',
+  "Supported commands:",
+  '- open "AppName" (e.g. open "Discord", open "Chrome", open "WhatsApp")',
+  '- open_url "https://..." (opens URL directly in Chrome/browser)',
+  "- click #N  OR  click x y (pixel fallback for Canvas/WebView/icon buttons)",
+  "- long_click #N  OR  long_click x y",
+  '- type #N "text"  OR  type #N "text" submit (presses IME enter/send right after typing)',
+  "- press back|home|enter|recents|search|notifications|backspace|ctrl+a",
+  "- scroll up|down|left|right  OR  scroll up|down|left|right x y",
+  "- drag x1 y1 x2 y2",
+  "- close_app (safely returns home without killing VoidChat)",
+  "- wait 800 (server-side pause in ms, 200..5000)",
+  "Rules:",
+  "- Execute 1 to 2 minimal commands per turn, then observe the updated AX tree + screenshot before deciding the next step.",
+  "- Never invent #N IDs not listed in the current AX elements table. For unlabeled icons/canvas items, use click x y from the screenshot.",
+  "- To close another app on Android Recents safely: press recents, read the updated AX tree, and swipe ONLY that app's card column (never VoidChat!). If unsure, use close_app.",
+  "- If a previous command returned FAILED, adapt immediately (scroll, try alternate #N, pixel click, press back, or open_url).",
+  "- If you receive a STAGNATION WARNING, do NOT repeat the same action.",
+  "- Ask the user via askUser only when blocked on missing critical info (e.g. which contact/password/payment/2FA). Never enter passwords without asking.",
+  "- Set done=true and provide a single crisp finalReply only after verifying on screen that the entire user goal is complete.",
+].join("\n");
 
 function nowSec(): number {
   return Date.now() / 1000;
@@ -148,13 +215,57 @@ function normalizeText(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
 }
 
+function normalizeLlmProvider(raw: string | undefined): SkydiveLlmProvider | undefined {
+  const value = raw?.trim().toLowerCase();
+  if (
+    value === "gemini" ||
+    value === "anthropic" ||
+    value === "openai" ||
+    value === "openrouter" ||
+    value === "custom"
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
+function inferProviderFromKey(apiKey: string): SkydiveLlmProvider {
+  if (apiKey.startsWith("sk-or-")) return "openrouter";
+  if (apiKey.startsWith("sk-ant-")) return "anthropic";
+  if (apiKey.startsWith("sk-")) return "openai";
+  return "gemini";
+}
+
+function sanitizeClientBaseUrl(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return "";
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      host.startsWith("169.254.") ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return "";
+    }
+    return trimmed.replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
 export function resolveAppDisplayName(raw: string): string {
   const cleaned = raw.trim().replace(/^["']|["']$/g, "");
   if (!cleaned) return "";
   const lower = cleaned.toLowerCase().replace(/\s+/g, " ");
   const alias = APP_ALIASES[lower];
   if (alias) return alias.display;
-  // Pass package IDs straight through (e.g. com.android.chrome).
   if (/^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$/i.test(cleaned)) {
     return cleaned;
   }
@@ -162,67 +273,220 @@ export function resolveAppDisplayName(raw: string): string {
 }
 
 /**
- * Resolves the configured LLM backend (if any) strictly from explicit options
- * or server environment variables. Falls back cleanly to the deterministic
- * multi-step intent + AX-tree planner when no key is set.
+ * Resolves LLM config from explicit overrides (including in-memory per-session
+ * BYOK) or server env vars (`SKYDIVE_LLM_API_KEY`, `GEMINI_API_KEY`,
+ * `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`).
  */
-export function resolveBrainConfig(overrides: SkydiveBrainConfig = {}): {
-  mode: SkydiveBrainMode;
-  provider: SkydiveBrainProvider;
-  apiKey: string;
-  model: string;
-  fetchImpl: typeof fetch;
-} {
+export function resolveBrainConfig(overrides: SkydiveBrainConfig = {}): ResolvedBrainConfig {
   const fetchImpl = overrides.fetchImpl ?? fetch;
-  const explicitKey = overrides.llmApiKey?.trim();
-  const envSkydiveKey = process.env.SKYDIVE_LLM_API_KEY?.trim();
-  const envGeminiKey = process.env.GEMINI_API_KEY?.trim();
-  const envOpenAiKey = process.env.OPENAI_API_KEY?.trim();
-  const envModel = process.env.SKYDIVE_LLM_MODEL?.trim();
 
-  const apiKey = explicitKey || envSkydiveKey || envGeminiKey || envOpenAiKey || "";
-  if (!apiKey) {
+  const explicitKey = overrides.llmApiKey?.trim() ?? "";
+  const explicitProvider = normalizeLlmProvider(overrides.llmProvider);
+  const explicitModel = overrides.llmModel?.trim() ?? "";
+  const explicitBaseUrl = overrides.llmBaseUrl?.trim().replace(/\/+$/, "") ?? "";
+
+  const envSkydiveKey = process.env.SKYDIVE_LLM_API_KEY?.trim() ?? "";
+  const envSkydiveProvider = normalizeLlmProvider(process.env.SKYDIVE_LLM_PROVIDER);
+  const envSkydiveModel = process.env.SKYDIVE_LLM_MODEL?.trim() ?? "";
+  const envSkydiveBaseUrl = process.env.SKYDIVE_LLM_BASE_URL?.trim().replace(/\/+$/, "") ?? "";
+
+  const envGeminiKey = process.env.GEMINI_API_KEY?.trim() ?? "";
+  const envAnthropicKey = process.env.ANTHROPIC_API_KEY?.trim() ?? "";
+  const envOpenAiKey = process.env.OPENAI_API_KEY?.trim() ?? "";
+  const envOpenRouterKey = process.env.OPENROUTER_API_KEY?.trim() ?? "";
+
+  let apiKey = "";
+  let provider: SkydiveLlmProvider | null = null;
+  let baseUrl = explicitBaseUrl || envSkydiveBaseUrl;
+
+  if (explicitKey) {
+    apiKey = explicitKey;
+    provider = explicitProvider ?? inferProviderFromKey(explicitKey);
+  } else if (envSkydiveKey) {
+    apiKey = envSkydiveKey;
+    provider = envSkydiveProvider ?? inferProviderFromKey(envSkydiveKey);
+  } else if (envGeminiKey) {
+    apiKey = envGeminiKey;
+    provider = "gemini";
+    baseUrl = explicitBaseUrl;
+  } else if (envAnthropicKey) {
+    apiKey = envAnthropicKey;
+    provider = "anthropic";
+    baseUrl = explicitBaseUrl;
+  } else if (envOpenAiKey) {
+    apiKey = envOpenAiKey;
+    provider = "openai";
+    baseUrl = explicitBaseUrl;
+  } else if (envOpenRouterKey) {
+    apiKey = envOpenRouterKey;
+    provider = "openrouter";
+    baseUrl = explicitBaseUrl;
+  }
+
+  if (!apiKey || !provider) {
     return {
       mode: "builtin-planner",
       provider: "builtin-planner",
       apiKey: "",
       model: "deterministic-v1",
+      baseUrl: "",
       fetchImpl,
     };
   }
 
-  let provider: "gemini" | "openai";
-  if (overrides.llmProvider) {
-    provider = overrides.llmProvider;
-  } else if (explicitKey) {
-    provider = explicitKey.startsWith("sk-") ? "openai" : "gemini";
-  } else if (envSkydiveKey) {
-    provider = envSkydiveKey.startsWith("sk-") ? "openai" : "gemini";
-  } else if (envGeminiKey) {
-    provider = "gemini";
-  } else {
-    provider = "openai";
+  const model = explicitModel || envSkydiveModel || DEFAULT_MODELS[provider];
+
+  return {
+    mode: "builtin-llm",
+    provider,
+    apiKey,
+    model,
+    baseUrl,
+    fetchImpl,
+  };
+}
+
+/**
+ * Pure request builder for Gemini, Anthropic, OpenAI, OpenRouter, and custom
+ * OpenAI-compatible vision endpoints.
+ */
+export function buildProviderRequest(params: {
+  provider: SkydiveLlmProvider;
+  apiKey: string;
+  model: string;
+  baseUrl?: string;
+  systemPrompt: string;
+  userText: string;
+  jpegBase64?: string | null;
+}): ProviderRequestPayload {
+  const { provider, apiKey, model, systemPrompt, userText, jpegBase64 } = params;
+  const trimmedBase = params.baseUrl?.trim().replace(/\/+$/, "") ?? "";
+
+  if (provider === "gemini") {
+    const parts: Array<Record<string, unknown>> = [{ text: `${systemPrompt}\n\n${userText}` }];
+    if (jpegBase64) {
+      parts.push({
+        inlineData: {
+          mimeType: "image/jpeg",
+          data: jpegBase64,
+        },
+      });
+    }
+    const base = trimmedBase || "https://generativelanguage.googleapis.com";
+    return {
+      url: `${base}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      headers: { "Content-Type": "application/json" },
+      body: {
+        contents: [{ role: "user", parts }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          temperature: 0.1,
+        },
+      },
+      extractText(json: unknown): string {
+        const obj = json as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        return obj?.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
+      },
+    };
   }
 
-  const model =
-    overrides.llmModel?.trim() ||
-    envModel ||
-    (provider === "gemini" ? "gemini-2.5-flash" : "gpt-4o-mini");
+  if (provider === "anthropic") {
+    const content: Array<Record<string, unknown>> = [];
+    if (jpegBase64) {
+      content.push({
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: "image/jpeg",
+          data: jpegBase64,
+        },
+      });
+    }
+    content.push({ type: "text", text: userText });
+    const base = trimmedBase || "https://api.anthropic.com";
+    return {
+      url: `${base}/v1/messages`,
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      body: {
+        model,
+        max_tokens: 1024,
+        temperature: 0.1,
+        system: systemPrompt,
+        messages: [{ role: "user", content }],
+      },
+      extractText(json: unknown): string {
+        const obj = json as {
+          content?: Array<{ type?: string; text?: string }>;
+        };
+        const block = obj?.content?.find((b) => b.type === "text" && typeof b.text === "string");
+        return block?.text ?? "";
+      },
+    };
+  }
 
-  return { mode: "builtin-llm", provider, apiKey, model, fetchImpl };
+  // OpenAI, OpenRouter, or custom OpenAI-compatible chat completions.
+  const userContent: Array<Record<string, unknown>> = [{ type: "text", text: userText }];
+  if (jpegBase64) {
+    userContent.push({
+      type: "image_url",
+      image_url: { url: `data:image/jpeg;base64,${jpegBase64}` },
+    });
+  }
+
+  const defaultBase =
+    provider === "openrouter" ? "https://openrouter.ai/api/v1" : "https://api.openai.com/v1";
+  const base = trimmedBase || defaultBase;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${apiKey}`,
+  };
+  if (provider === "openrouter") {
+    headers["HTTP-Referer"] = "https://github.com/Auric-Team/VoidChat";
+    headers["X-Title"] = "VoidChat Skydive";
+  }
+
+  return {
+    url: base.endsWith("/chat/completions") ? base : `${base}/chat/completions`,
+    headers,
+    body: {
+      model,
+      temperature: 0.1,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userContent },
+      ],
+    },
+    extractText(json: unknown): string {
+      const obj = json as {
+        choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
+      };
+      const content = obj?.choices?.[0]?.message?.content;
+      if (typeof content === "string") return content;
+      if (Array.isArray(content)) {
+        return content.map((part) => (typeof part.text === "string" ? part.text : "")).join("");
+      }
+      return "";
+    },
+  };
 }
 
 function splitCompoundGoal(goal: string): string[] {
   const trimmed = goal.trim();
   if (!trimmed) return [];
 
-  // Split on explicit delimiters first (commas, semicolons, newlines, "then", "after that").
   const coarse = trimmed
     .split(/\s*(?:,|;|\r?\n|\band\s+then\b|\bafter\s+that\b|\bthen\b)\s*/i)
     .map((part) => part.trim())
     .filter(Boolean);
 
-  // Split on "and <verb>" while keeping phrases like "peanut butter and jelly" intact.
+  // Split on "and <verb>" while preserving phrases like "peanut butter and jelly".
   const withAndSplit: string[] = [];
   for (const part of coarse) {
     const pieces = part.split(/\s+\band\b\s+/i);
@@ -239,7 +503,7 @@ function splitCompoundGoal(goal: string): string[] {
     if (current.trim()) withAndSplit.push(current.trim());
   }
 
-  // Handle implicit chaining without conjunctions (e.g. "open chrome search who is tony stark").
+  // Handle implicit chaining without conjunctions (e.g. "open discord send dm to someone").
   const finalParts: string[] = [];
   for (const part of withAndSplit) {
     const openMatch = part.match(/^(?:open|launch|start|switch\s+to|go\s+to)\s+(.+)$/i);
@@ -249,7 +513,6 @@ function splitCompoundGoal(goal: string): string[] {
       if (splitIdx > 0) {
         const appPart = tail.slice(0, splitIdx).trim();
         const restPart = tail.slice(splitIdx).trim();
-        // Verify appPart looks like a known app or short 1-2 word name.
         const appLower = appPart.toLowerCase();
         const isKnown = KNOWN_APP_KEYS.includes(appLower);
         if (isKnown || appPart.split(/\s+/).length <= 2) {
@@ -259,6 +522,20 @@ function splitCompoundGoal(goal: string): string[] {
         }
       }
     }
+
+    // Handle bare known app prefix followed by an action verb (e.g. "discord send dm hi").
+    const bareMatch = KNOWN_APP_KEYS.find((key) => {
+      const lower = part.toLowerCase();
+      return lower.startsWith(`${key} `) && ACTION_VERB_RE.test(part.slice(key.length).trim());
+    });
+    if (bareMatch) {
+      const appPart = part.slice(0, bareMatch.length).trim();
+      const restPart = part.slice(bareMatch.length).trim();
+      finalParts.push(`open ${appPart}`);
+      finalParts.push(...splitCompoundGoal(restPart));
+      continue;
+    }
+
     finalParts.push(part);
   }
 
@@ -266,7 +543,7 @@ function splitCompoundGoal(goal: string): string[] {
 }
 
 /**
- * Parses a natural-language user goal (single or compound) into sequential
+ * Parses a natural-language goal (single or compound) into sequential
  * actionable steps suitable for the Open Skydive v1 command set.
  */
 export function parseIntentSteps(goal: string): PlannedStep[] {
@@ -277,17 +554,19 @@ export function parseIntentSteps(goal: string): PlannedStep[] {
     const cleaned = raw.trim().replace(/[.!?]+$/g, "").trim();
     if (!cleaned) continue;
 
-    // Wait
     const waitMatch = cleaned.match(/^wait(?:\s+for)?\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|seconds?)?$/i);
     if (waitMatch) {
       const num = Number.parseFloat(waitMatch[1] ?? "1");
       const unit = (waitMatch[2] ?? "s").toLowerCase();
       const ms = unit === "ms" ? num : num * 1000;
-      steps.push({ kind: "wait", durationMs: Math.max(100, Math.min(10_000, Math.round(ms))), raw: cleaned });
+      steps.push({
+        kind: "wait",
+        durationMs: Math.max(WAIT_MIN_MS, Math.min(WAIT_MAX_MS, Math.round(ms))),
+        raw: cleaned,
+      });
       continue;
     }
 
-    // Navigation shortcuts
     if (/^(?:go\s+)?home(?:\s+screen)?$/i.test(cleaned)) {
       steps.push({ kind: "press", key: "home", raw: cleaned });
       continue;
@@ -301,18 +580,17 @@ export function parseIntentSteps(goal: string): PlannedStep[] {
       continue;
     }
 
-    // Close app
     const closeMatch = cleaned.match(/^(?:close|kill|exit|quit|dismiss)(?:\s+(?:the\s+)?(.+?))?(?:\s+app)?$/i);
     if (closeMatch) {
       const appRaw = (closeMatch[1] ?? "").trim();
-      const app = appRaw && !/^(?:it|this|app|current\s+app)$/i.test(appRaw)
-        ? resolveAppDisplayName(appRaw)
-        : undefined;
+      const app =
+        appRaw && !/^(?:it|this|app|current\s+app)$/i.test(appRaw)
+          ? resolveAppDisplayName(appRaw)
+          : undefined;
       steps.push({ kind: "close", app, raw: cleaned });
       continue;
     }
 
-    // Scroll / swipe
     const scrollMatch = cleaned.match(/^(?:scroll|swipe)\s+(up|down|left|right)\b/i);
     if (scrollMatch) {
       steps.push({
@@ -323,7 +601,6 @@ export function parseIntentSteps(goal: string): PlannedStep[] {
       continue;
     }
 
-    // Search / Google / Look up
     const searchMatch = cleaned.match(
       /^(?:search(?:\s+(?:for|on\s+\w+))?|google|look\s+up|find\s+(?:out\s+)?(?:about\s+)?)\s+(.+)$/i,
     );
@@ -335,7 +612,6 @@ export function parseIntentSteps(goal: string): PlannedStep[] {
       }
     }
 
-    // Open / launch app
     const openMatch = cleaned.match(/^(?:open|launch|start|switch\s+to|go\s+to)\s+(?:the\s+)?(.+?)(?:\s+app)?$/i);
     if (openMatch) {
       const appName = resolveAppDisplayName((openMatch[1] ?? "").trim());
@@ -345,7 +621,6 @@ export function parseIntentSteps(goal: string): PlannedStep[] {
       }
     }
 
-    // Press key
     const pressMatch = cleaned.match(/^(?:press|hit)\s+(?:the\s+)?(.+?)(?:\s+key|\s+button)?$/i);
     if (pressMatch) {
       const rawKey = (pressMatch[1] ?? "").trim().toLowerCase().replace(/\s+/g, "_");
@@ -359,7 +634,6 @@ export function parseIntentSteps(goal: string): PlannedStep[] {
       continue;
     }
 
-    // Type text
     const typeMatch = cleaned.match(/^(?:type|enter|write)\s+(.+)$/i);
     if (typeMatch) {
       const text = (typeMatch[1] ?? "").trim().replace(/^["']|["']$/g, "");
@@ -369,7 +643,6 @@ export function parseIntentSteps(goal: string): PlannedStep[] {
       }
     }
 
-    // Tap / click
     const tapMatch = cleaned.match(/^(?:tap|click)(?:\s+on)?\s+(?:the\s+)?(.+?)(?:\s+button)?$/i);
     if (tapMatch) {
       const target = (tapMatch[1] ?? "").trim().replace(/^["']|["']$/g, "");
@@ -379,20 +652,17 @@ export function parseIntentSteps(goal: string): PlannedStep[] {
       }
     }
 
-    // Open-ended multi-screen tasks that require an LLM vision loop (send DM, call, play, etc.)
-    if (/^(?:send|dm|message|msg|reply|call|play|show|navigate)\b/i.test(cleaned)) {
+    if (/^(?:send|dm|message|msg|reply|call|play|show|navigate|find)\b/i.test(cleaned)) {
       steps.push({ kind: "assist", raw: cleaned });
       continue;
     }
 
-    // Bare known app name (e.g. "whatsapp")
     const alias = APP_ALIASES[cleaned.toLowerCase()];
     if (alias) {
       steps.push({ kind: "open", app: alias.display, raw: cleaned });
       continue;
     }
 
-    // Fallback: treat unknown phrase as a screen element tap target.
     steps.push({ kind: "tap", target: cleaned, raw: cleaned });
   }
 
@@ -400,8 +670,17 @@ export function parseIntentSteps(goal: string): PlannedStep[] {
 }
 
 function elementTextCandidates(el: AxElement): string[] {
-  return [el.title, el.label, el.placeholder, el.value, el.id]
-    .filter((s): s is string => typeof s === "string" && s.trim().length > 0);
+  return [el.title, el.label, el.placeholder, el.value, el.id].filter(
+    (s): s is string => typeof s === "string" && s.trim().length > 0,
+  );
+}
+
+export function computeAxSignature(app: string | null, elements: AxElement[]): string {
+  const sample = elements
+    .slice(0, 30)
+    .map((e) => `${e.n}:${e.role}:${e.title ?? e.label ?? e.placeholder ?? ""}:${e.x},${e.y},${e.w}x${e.h}`)
+    .join("|");
+  return `${app ?? ""}#${elements.length}#${sample}`;
 }
 
 export function findSearchInputElement(elements: AxElement[]): AxElement | null {
@@ -412,9 +691,7 @@ export function findSearchInputElement(elements: AxElement[]): AxElement | null 
     if (!el.enabled) continue;
     const role = el.role.toLowerCase();
     const id = (el.id ?? "").toLowerCase();
-    const combinedText = [el.title, el.label, el.placeholder, el.value]
-      .filter(Boolean)
-      .join(" ");
+    const combinedText = [el.title, el.label, el.placeholder, el.value].filter(Boolean).join(" ");
 
     let score = 0;
     if (role === "field" || role === "input" || role === "textbox" || role === "searchbox") {
@@ -426,16 +703,14 @@ export function findSearchInputElement(elements: AxElement[]): AxElement | null 
     if (SEARCH_FIELD_TEXT_HINT_RE.test(combinedText)) {
       score += 35;
     }
-    // Prefer Chrome's active editable url_bar over the fake NTP search_box_text.
     if (/url_bar|search_src_text/i.test(id)) {
       score += 20;
     }
-    // Prefer upper half of screen for browser/search bars.
     if (el.y >= 0 && el.y < 1200) {
       score += 5;
     }
 
-    if (score > bestScore && (score >= 40 || (role === "field" && score >= 40))) {
+    if (score > bestScore && score >= 40) {
       best = el;
       bestScore = score;
     }
@@ -530,7 +805,6 @@ export function findRecentsCardElement(
     if (candidates.length === 0) continue;
 
     const combinedRaw = candidates.join(" ").toLowerCase();
-    // Hard safety guard: never match or swipe VoidChat's own Recents card.
     if (combinedRaw.includes("voidchat") || combinedRaw.includes("com.auric.voidchat")) {
       continue;
     }
@@ -553,7 +827,6 @@ export function findRecentsCardElement(
       }
     }
 
-    // Prefer a larger card surface when scores tie.
     if (score > bestScore || (score === bestScore && score > 0 && best && el.w * el.h > best.w * best.h)) {
       best = el;
       bestScore = score;
@@ -566,7 +839,7 @@ export function findRecentsCardElement(
 function formatAxTable(elements: AxElement[]): string {
   if (elements.length === 0) return "(no accessibility elements)";
   return elements
-    .slice(0, 80)
+    .slice(0, 100)
     .map((el) => {
       const text = elementTextCandidates(el).slice(0, 2).join(" | ");
       return `#${el.n} [${el.role}] "${text}" (${el.x},${el.y},${el.w}x${el.h})`;
@@ -582,7 +855,7 @@ function extractFirstJsonObject(raw: string): Record<string, unknown> | null {
       return parsed as Record<string, unknown>;
     }
   } catch {
-    // Try extracting fenced or embedded JSON object.
+    // Extract embedded JSON object if wrapped in markdown fences or prose.
   }
 
   const start = trimmed.indexOf("{");
@@ -599,24 +872,29 @@ function extractFirstJsonObject(raw: string): Record<string, unknown> | null {
   return null;
 }
 
-interface LlmPlanDecision {
-  commands: string[];
-  say?: string;
-  done: boolean;
+function parseWaitCommandMs(line: string): number | null {
+  const match = line.trim().match(/^wait(?:\s+(\d+(?:\.\d+)?)\s*(ms|s)?)?$/i);
+  if (!match) return null;
+  const num = Number.parseFloat(match[1] ?? "800");
+  const unit = (match[2] ?? "ms").toLowerCase();
+  const ms = unit === "s" ? num * 1000 : num;
+  return Math.max(WAIT_MIN_MS, Math.min(WAIT_MAX_MS, Math.round(ms)));
 }
 
 /**
  * In-process Open Skydive v1 Brain session.
- * Speaks the exact JSON envelopes consumed by `SkydiveInboundEvent.tryParseJson`
- * and executes real multi-step phone tasks via `computer.commands` +
- * `computer.command.results` + live `ax.elements` feedback.
+ * - Uses the autonomous 30-step Multimodal Vision + AX-Tree ReAct loop when
+ *   any LLM API key is configured (via server env or in-memory per-session BYOK).
+ * - Falls back cleanly to the deterministic compound intent + AX-tree planner
+ *   when zero LLM key is configured.
  */
 export class SkydiveBrainSession {
   private readonly sink: SkydiveBrainSink;
-  private readonly config: ReturnType<typeof resolveBrainConfig>;
+  private readonly baseOverrides: SkydiveBrainConfig;
+  private activeConfig: ResolvedBrainConfig;
   private readonly sessionId: string;
 
-  private mode: "dry-run" | "guide" | "drive" = "dry-run";
+  private mode: "dry-run" | "guide" | "drive" = "drive";
   private displayWidth = 1080;
   private displayHeight = 2400;
   private memory = "";
@@ -646,16 +924,17 @@ export class SkydiveBrainSession {
 
   constructor(sink: SkydiveBrainSink, configOverrides: SkydiveBrainConfig = {}) {
     this.sink = sink;
-    this.config = resolveBrainConfig(configOverrides);
+    this.baseOverrides = configOverrides;
+    this.activeConfig = resolveBrainConfig(configOverrides);
     this.sessionId = `vc_brain_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   }
 
   get modeLabel(): SkydiveBrainMode {
-    return this.config.mode;
+    return this.activeConfig.mode;
   }
 
   get providerLabel(): SkydiveBrainProvider {
-    return this.config.provider;
+    return this.activeConfig.provider;
   }
 
   handleMessage(raw: string | Buffer | Uint8Array): void {
@@ -663,10 +942,7 @@ export class SkydiveBrainSession {
 
     if (typeof raw !== "string") {
       const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-      if (
-        bytes.length > SKYDIVE_MEDIA_HEADER_BYTES &&
-        bytes[0] === SKYDIVE_MEDIA_SCREEN_FRAME
-      ) {
+      if (bytes.length > SKYDIVE_MEDIA_HEADER_BYTES && bytes[0] === SKYDIVE_MEDIA_SCREEN_FRAME) {
         this.latestJpeg = new Uint8Array(bytes.subarray(SKYDIVE_MEDIA_HEADER_BYTES));
       }
       return;
@@ -683,9 +959,9 @@ export class SkydiveBrainSession {
     }
 
     const type = envelope.type ?? "";
-    const data = (envelope.data && typeof envelope.data === "object"
-      ? envelope.data
-      : {}) as Record<string, unknown>;
+    const data = (
+      envelope.data && typeof envelope.data === "object" ? envelope.data : {}
+    ) as Record<string, unknown>;
 
     switch (type) {
       case "session.create":
@@ -698,8 +974,6 @@ export class SkydiveBrainSession {
         this.onFrameMeta(data);
         break;
       case "ax.elements":
-        this.onAxElements(data);
-        break;
       case "ax.result":
         this.onAxElements(data);
         break;
@@ -726,8 +1000,9 @@ export class SkydiveBrainSession {
       case "live.start":
         this.sendEnvelope("live.state", {
           on: false,
-          provider: this.config.provider,
-          error: "Built-in Brain accepts text goals and screen snapshots; voice live stream requires external Brain or BYOK.",
+          provider: this.activeConfig.provider,
+          error:
+            "Built-in Brain accepts text goals and live screen snapshots; continuous voice requires external Brain or client BYOK.",
         });
         break;
       case "confirm.reply":
@@ -745,8 +1020,30 @@ export class SkydiveBrainSession {
   }
 
   private onSessionCreate(data: Record<string, unknown>): void {
-    const rawMode = typeof data.mode === "string" ? data.mode : "dry-run";
+    const rawMode = typeof data.mode === "string" ? data.mode : "drive";
     this.mode = rawMode === "drive" || rawMode === "guide" ? rawMode : "dry-run";
+
+    // Optional in-memory per-session BYOK override (never persisted or logged).
+    const sessionKey = typeof data.llm_api_key === "string" ? data.llm_api_key.trim() : "";
+    const sessionProvider = normalizeLlmProvider(
+      typeof data.llm_provider === "string" ? data.llm_provider : undefined,
+    );
+    const sessionModel = typeof data.llm_model === "string" ? data.llm_model.trim() : "";
+    const sessionBaseUrl = sanitizeClientBaseUrl(
+      typeof data.llm_base_url === "string" ? data.llm_base_url : undefined,
+    );
+
+    if (sessionKey) {
+      this.activeConfig = resolveBrainConfig({
+        ...this.baseOverrides,
+        llmApiKey: sessionKey,
+        llmProvider: sessionProvider,
+        llmModel: sessionModel || undefined,
+        llmBaseUrl: sessionBaseUrl || undefined,
+      });
+    } else {
+      this.activeConfig = resolveBrainConfig(this.baseOverrides);
+    }
 
     const displays = Array.isArray(data.displays) ? data.displays : [];
     const primary = displays[0] as Record<string, unknown> | undefined;
@@ -764,18 +1061,23 @@ export class SkydiveBrainSession {
     }
 
     const brainTag =
-      this.config.mode === "builtin-llm"
-        ? `voidchat-builtin-llm/1.0 (${this.config.model})`
+      this.activeConfig.mode === "builtin-llm"
+        ? `voidchat-builtin-llm/1.0 (${this.activeConfig.model})`
         : "voidchat-builtin-planner/1.0";
 
     this.sendEnvelope("session.created", {
       session: this.sessionId,
       brain: brainTag,
-      provider: this.config.provider,
-      decider: this.config.mode,
+      provider: this.activeConfig.provider,
+      decider: this.activeConfig.mode,
       voice_local: false,
     });
-    this.sendLabel("Ready", this.config.mode === "builtin-llm" ? "LLM planner ready" : "Intent + AX planner ready");
+    this.sendLabel(
+      "Ready",
+      this.activeConfig.mode === "builtin-llm"
+        ? `${this.activeConfig.provider} vision agent ready`
+        : "Planner ready",
+    );
   }
 
   private onFrameMeta(data: Record<string, unknown>): void {
@@ -890,8 +1192,8 @@ export class SkydiveBrainSession {
     this.sendLabel("Thinking", goal);
 
     try {
-      if (this.config.mode === "builtin-llm") {
-        await this.runLlmLoop(taskId, goal, isAborted);
+      if (this.activeConfig.mode === "builtin-llm") {
+        await this.runAutonomousLlmLoop(taskId, goal, isAborted);
         return;
       }
       await this.runDeterministicPlan(taskId, goal, isAborted);
@@ -905,23 +1207,213 @@ export class SkydiveBrainSession {
     }
   }
 
-  private async runDeterministicPlan(
+  private async runAutonomousLlmLoop(
     taskId: string,
     goal: string,
     isAborted: () => boolean,
   ): Promise<void> {
+    const history: string[] = [];
+    const recentSignatures: string[] = [];
+
+    for (let step = 1; step <= LLM_MAX_STEPS; step++) {
+      if (isAborted()) return;
+
+      // Refresh live AX tree + companion JPEG screen frame before every decision.
+      if (this.mode !== "dry-run") {
+        await this.requestAxRefresh(isAborted, AX_REFRESH_TIMEOUT_MS);
+        if (isAborted()) return;
+      }
+
+      const currentSig = computeAxSignature(this.latestApp, this.latestElements);
+      const isStagnated =
+        recentSignatures.length >= 2 &&
+        recentSignatures[recentSignatures.length - 1] === currentSig &&
+        recentSignatures[recentSignatures.length - 2] === currentSig;
+
+      this.sendLabel("Thinking", `Step ${step}/${LLM_MAX_STEPS}`);
+
+      let decision: LlmPlanDecision | null;
+      try {
+        decision = await this.askLlm(goal, history, step, isStagnated);
+      } catch (err) {
+        if (step === 1 && !isAborted()) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await this.runDeterministicPlan(
+            taskId,
+            goal,
+            isAborted,
+            `AI model unavailable (${msg}); ran built-in planner instead.`,
+          );
+          return;
+        }
+        throw err;
+      }
+
+      if (isAborted()) return;
+      if (!decision) {
+        this.sendSay("Could not read a valid next step from the model.");
+        this.sendTaskUpdate(taskId, "stopped", goal, history);
+        this.sendLabel("Ready", "Invalid model output");
+        this.activeTaskId = null;
+        return;
+      }
+
+      const stepStatus = decision.status || decision.thought.slice(0, 72) || `Step ${step}`;
+      if (decision.thought) {
+        history.push(`[${step}] thought: ${decision.thought}`);
+      }
+
+      if (decision.askUser) {
+        this.sendSay(decision.askUser);
+        this.sendTaskUpdate(taskId, "stopped", goal, [...history, `askUser: ${decision.askUser}`]);
+        this.sendLabel("Ready", "Waiting for you");
+        this.activeTaskId = null;
+        return;
+      }
+
+      if (decision.commands.length > 0) {
+        this.sendLabel("Working", stepStatus);
+        for (const rawLine of decision.commands.slice(0, 4)) {
+          if (isAborted()) return;
+          const waitMs = parseWaitCommandMs(rawLine);
+          if (waitMs !== null) {
+            await sleepAbortable(waitMs, isAborted);
+            history.push(`wait ${waitMs} -> ok`);
+            continue;
+          }
+          const res = await this.dispatchCommand(rawLine, isAborted);
+          history.push(
+            res.ok
+              ? `${rawLine} -> ok`
+              : `${rawLine} -> FAILED: ${res.error ?? "action_failed"}`,
+          );
+        }
+      }
+
+      recentSignatures.push(currentSig);
+      if (recentSignatures.length > 4) recentSignatures.shift();
+
+      if (decision.done || decision.commands.length === 0) {
+        const finalText = decision.finalReply || decision.status || `Done: ${goal}`;
+        this.sendSay(finalText);
+        this.sendTaskUpdate(taskId, "done", goal, history.slice(-MAX_HISTORY_ITEMS));
+        this.sendLabel("Ready", "Done");
+        this.activeTaskId = null;
+        return;
+      }
+
+      await sleepAbortable(550, isAborted);
+    }
+
+    this.sendSay(`Stopped after reaching the ${LLM_MAX_STEPS}-step safety limit.`);
+    this.sendTaskUpdate(taskId, "stopped", goal, history.slice(-MAX_HISTORY_ITEMS));
+    this.sendLabel("Ready", "Step limit reached");
+    this.activeTaskId = null;
+  }
+
+  private async askLlm(
+    goal: string,
+    history: string[],
+    step: number,
+    isStagnated: boolean,
+  ): Promise<LlmPlanDecision | null> {
+    const stagnationNotice = isStagnated
+      ? "STAGNATION WARNING: The last 2 actions produced an identical AX tree (screen did not change). Do NOT repeat the same action. Try scrolling, clicking a different #N, using pixel coordinates (click x y), pressing back, or open_url."
+      : "";
+
+    const userText = [
+      `Goal: ${goal}`,
+      `Step: ${step}/${LLM_MAX_STEPS}`,
+      `Mode: ${this.mode}`,
+      `Screen: ${this.latestFrameW}x${this.latestFrameH}, frontmost: ${this.latestApp ?? "unknown"}`,
+      this.memory ? `Memory: ${this.memory}` : "",
+      stagnationNotice,
+      `Recent history:\n${history.slice(-MAX_HISTORY_ITEMS).join("\n") || "(none)"}`,
+      `Interactive AX elements:\n${formatAxTable(this.latestElements)}`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const jpegBase64 =
+      this.latestJpeg && this.latestJpeg.length > 0 ? bytesToBase64(this.latestJpeg) : null;
+
+    const req = buildProviderRequest({
+      provider: this.activeConfig.provider === "builtin-planner"
+        ? "openai"
+        : this.activeConfig.provider,
+      apiKey: this.activeConfig.apiKey,
+      model: this.activeConfig.model,
+      baseUrl: this.activeConfig.baseUrl,
+      systemPrompt: AUTONOMOUS_SYSTEM_PROMPT,
+      userText,
+      jpegBase64,
+    });
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), LLM_TIMEOUT_MS);
+    timeout.unref?.();
+
+    try {
+      const res = await this.activeConfig.fetchImpl(req.url, {
+        method: "POST",
+        headers: req.headers,
+        signal: controller.signal,
+        body: JSON.stringify(req.body),
+      });
+      if (!res.ok) {
+        throw new Error(`${this.activeConfig.provider} HTTP ${res.status}`);
+      }
+      const json = await res.json();
+      const rawText = req.extractText(json);
+      const obj = extractFirstJsonObject(rawText);
+      if (!obj) return null;
+
+      const commands = Array.isArray(obj.commands)
+        ? obj.commands.filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+        : [];
+      const thought = typeof obj.thought === "string" ? obj.thought.trim() : "";
+      const status = typeof obj.status === "string" ? obj.status.trim() : "";
+      const finalReply =
+        typeof obj.finalReply === "string" && obj.finalReply.trim()
+          ? obj.finalReply.trim()
+          : typeof obj.say === "string" && obj.say.trim()
+            ? obj.say.trim()
+            : "";
+      const askUser =
+        typeof obj.askUser === "string" && obj.askUser.trim() ? obj.askUser.trim() : null;
+
+      return {
+        thought,
+        status,
+        commands,
+        done: obj.done === true,
+        finalReply,
+        askUser,
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  private async runDeterministicPlan(
+    taskId: string,
+    goal: string,
+    isAborted: () => boolean,
+    prefixNote?: string,
+  ): Promise<void> {
     const steps = parseIntentSteps(goal);
     if (steps.length === 0) {
-      this.sendSay("No actionable steps found.");
+      this.sendSay(prefixNote ? `${prefixNote} No actionable steps found.` : "No actionable steps found.");
       this.sendTaskUpdate(taskId, "done", goal, ["No steps"]);
       this.sendLabel("Ready");
       this.activeTaskId = null;
       return;
     }
 
+    const completed: string[] = [];
+    const assistedPending: string[] = [];
     const notes: string[] = [];
     const total = steps.length;
-    this.sendSay(`Plan (${total} step${total === 1 ? "" : "s"}): ${steps.map((s) => this.describeStep(s)).join(" -> ")}`);
 
     for (let i = 0; i < steps.length; i++) {
       if (isAborted()) return;
@@ -930,22 +1422,38 @@ export class SkydiveBrainSession {
       this.sendLabel("Working", label);
       notes.push(label);
 
+      if (step.kind === "assist") {
+        assistedPending.push(step.raw);
+        continue;
+      }
+
       const ok = await this.executeStep(step, isAborted);
       if (isAborted()) return;
 
       if (!ok) {
-        const failNote = `Stopped at step ${i + 1}/${total} (${this.describeStep(step)})`;
-        notes.push(failNote);
+        const failMsg = `Stopped at step ${i + 1}/${total} (${this.describeStep(step)}).`;
+        notes.push(failMsg);
+        this.sendSay(prefixNote ? `${prefixNote} ${failMsg}` : failMsg);
         this.sendTaskUpdate(taskId, "stopped", goal, notes);
-        this.sendLabel("Ready", failNote);
+        this.sendLabel("Ready", failMsg);
         this.activeTaskId = null;
         return;
       }
+      completed.push(this.describeStep(step));
     }
 
-    const summary = `Completed ${total} step${total === 1 ? "" : "s"}: ${goal}`;
+    const parts: string[] = [];
+    if (prefixNote) parts.push(prefixNote);
+    if (completed.length > 0) {
+      parts.push(`Done: ${completed.join(" -> ")}.`);
+    }
+    if (assistedPending.length > 0) {
+      parts.push(
+        `Skipped "${assistedPending.join("; ")}" — ${LLM_REQUIRED_HINT}`,
+      );
+    }
+    this.sendSay(parts.join(" ") || `Completed ${total} step${total === 1 ? "" : "s"}.`);
     notes.push("Done");
-    this.sendSay(summary);
     this.sendTaskUpdate(taskId, "done", goal, notes);
     this.sendLabel("Ready", "Done");
     this.activeTaskId = null;
@@ -970,7 +1478,7 @@ export class SkydiveBrainSession {
       case "wait":
         return `Wait ${step.durationMs}ms`;
       case "assist":
-        return `LLM needed: "${step.raw}"`;
+        return `Needs AI model: "${step.raw}"`;
     }
   }
 
@@ -978,12 +1486,8 @@ export class SkydiveBrainSession {
     switch (step.kind) {
       case "open": {
         if (!step.app) return false;
-        this.sendSay(`Opening ${step.app}.`);
         const res = await this.dispatchCommand(`open "${escapeQuoted(step.app)}"`, isAborted);
-        if (!res.ok) {
-          this.sendSay(`Could not open ${step.app} (${res.error ?? "failed"}).`);
-          return false;
-        }
+        if (!res.ok) return false;
         this.lastOpenedApp = step.app;
         await sleepAbortable(1100, isAborted);
         await this.requestAxRefresh(isAborted, 1000);
@@ -993,33 +1497,24 @@ export class SkydiveBrainSession {
       case "search": {
         const query = step.query ?? "";
         if (!query) return false;
-        this.sendSay(`Searching "${query}".`);
 
-        // In dry-run mode, emit clean preview sequence without waiting for real AX updates.
         if (this.mode === "dry-run") {
           await this.dispatchCommand(`type "${escapeQuoted(query)}"`, isAborted);
           await this.dispatchCommand("press enter", isAborted);
           return true;
         }
 
-        const tryOpenUrlFallback = async (reason: string): Promise<boolean> => {
+        const tryOpenUrlFallback = async (): Promise<boolean> => {
           const appHint = (this.latestApp ?? this.lastOpenedApp ?? "").toLowerCase();
           const isBrowserOrUnknown =
             appHint === "" || /chrome|browser|firefox|brave|edge/.test(appHint);
-          if (!isBrowserOrUnknown) {
-            this.sendSay(reason);
-            return false;
-          }
+          if (!isBrowserOrUnknown) return false;
           const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
-          this.sendSay(`${reason} Falling back to Chrome search URL.`);
           const urlRes = await this.dispatchCommand(
             `open_url "${escapeQuoted(searchUrl)}"`,
             isAborted,
           );
-          if (!urlRes.ok) {
-            this.sendSay(`Search URL fallback failed (${urlRes.error ?? "failed"}).`);
-            return false;
-          }
+          if (!urlRes.ok) return false;
           await sleepAbortable(1000, isAborted);
           return true;
         };
@@ -1040,7 +1535,6 @@ export class SkydiveBrainSession {
             input = findSearchInputElement(this.latestElements);
           }
         } else if (input.role !== "field" || /search_box/i.test(input.id ?? "")) {
-          // Chrome's NTP fake search box expands into an editable `url_bar` after a tap.
           await this.dispatchCommand(`click #${input.n}`, isAborted, {
             element: this.elementRef(input),
             target: this.elementCenter(input),
@@ -1050,40 +1544,30 @@ export class SkydiveBrainSession {
           input = findSearchInputElement(this.latestElements) ?? input;
         }
 
-        if (!input) {
-          return tryOpenUrlFallback("No search field found on the current screen.");
-        }
+        if (!input) return tryOpenUrlFallback();
 
-        const typeLine = `type #${input.n} "${escapeQuoted(query)}"`;
-        const typeRes = await this.dispatchCommand(typeLine, isAborted, {
-          element: this.elementRef(input),
-          target: this.elementCenter(input),
-        });
-        if (!typeRes.ok) {
-          return tryOpenUrlFallback(`Could not enter search query (${typeRes.error ?? "failed"}).`);
-        }
+        const typeRes = await this.dispatchCommand(
+          `type #${input.n} "${escapeQuoted(query)}"`,
+          isAborted,
+          { element: this.elementRef(input), target: this.elementCenter(input) },
+        );
+        if (!typeRes.ok) return tryOpenUrlFallback();
 
         await sleepAbortable(250, isAborted);
         const enterRes = await this.dispatchCommand("press enter", isAborted);
-        if (!enterRes.ok) {
-          return tryOpenUrlFallback(`Typed query, but submit failed (${enterRes.error ?? "failed"}).`);
-        }
+        if (!enterRes.ok) return tryOpenUrlFallback();
+
         await sleepAbortable(700, isAborted);
         return true;
       }
 
       case "close": {
-        const label = step.app ?? "current app";
-        this.sendSay(`Closing ${label}.`);
         this.lastOpenedApp = null;
-
         if (this.mode === "dry-run") {
           await this.dispatchCommand("close_app", isAborted);
           return true;
         }
 
-        // On Samsung One UI / Android Recents, the previous app (VoidChat) may be
-        // centered while the target app sits to the right. Never blind-swipe center.
         const targetApp = step.app?.trim();
         if (!targetApp || /voidchat/i.test(targetApp)) {
           const closeRes = await this.dispatchCommand("close_app", isAborted);
@@ -1105,7 +1589,6 @@ export class SkydiveBrainSession {
         const h = this.latestFrameH > 0 ? this.latestFrameH : this.displayHeight;
         const card = findRecentsCardElement(this.latestElements, targetApp, w, h);
         if (!card) {
-          this.sendSay(`Could not locate ${targetApp} card in Recents; returning home safely.`);
           const closeRes = await this.dispatchCommand("close_app", isAborted);
           await sleepAbortable(350, isAborted);
           return closeRes.ok;
@@ -1115,7 +1598,10 @@ export class SkydiveBrainSession {
         const startY =
           card.h >= Math.round(h * 0.2)
             ? Math.round(card.y + card.h / 2)
-            : Math.min(Math.round(h * 0.62), Math.max(Math.round(card.y + card.h + h * 0.18), Math.round(h * 0.45)));
+            : Math.min(
+                Math.round(h * 0.62),
+                Math.max(Math.round(card.y + card.h + h * 0.18), Math.round(h * 0.45)),
+              );
         const endY = Math.round(h * 0.12);
         await this.dispatchCommand(`drag ${cx} ${startY} ${cx} ${endY}`, isAborted);
         await sleepAbortable(450, isAborted);
@@ -1124,27 +1610,13 @@ export class SkydiveBrainSession {
         return true;
       }
 
-      case "assist": {
-        this.sendSay(
-          `Step "${step.raw}" needs GEMINI_API_KEY / OPENAI_API_KEY on the server or Direct Model (BYOK) in Settings.`,
-        );
-        return true;
-      }
-
       case "tap": {
         const target = step.target ?? "";
         if (!target) return false;
-        if (this.mode === "dry-run") {
-          this.sendSay(`Would tap "${target}".`);
-          return true;
-        }
+        if (this.mode === "dry-run") return true;
         await this.requestAxRefresh(isAborted, 1200);
         const match = findElementByTarget(this.latestElements, target);
-        if (!match) {
-          this.sendSay(`Could not find "${target}" on screen.`);
-          return false;
-        }
-        this.sendSay(`Tapping "${target}".`);
+        if (!match) return false;
         const res = await this.dispatchCommand(`click #${match.n}`, isAborted, {
           element: this.elementRef(match),
           target: this.elementCenter(match),
@@ -1156,7 +1628,6 @@ export class SkydiveBrainSession {
       case "type": {
         const text = step.text ?? "";
         if (!text) return false;
-        this.sendSay(`Typing "${text}".`);
         if (this.mode !== "dry-run") {
           await this.requestAxRefresh(isAborted, 800);
         }
@@ -1175,15 +1646,13 @@ export class SkydiveBrainSession {
       }
 
       case "press": {
-        const key = step.key ?? "enter";
-        const res = await this.dispatchCommand(`press ${key}`, isAborted);
+        const res = await this.dispatchCommand(`press ${step.key ?? "enter"}`, isAborted);
         if (res.ok) await sleepAbortable(350, isAborted);
         return res.ok;
       }
 
       case "scroll": {
-        const dir = step.direction ?? "down";
-        const res = await this.dispatchCommand(`scroll ${dir}`, isAborted);
+        const res = await this.dispatchCommand(`scroll ${step.direction ?? "down"}`, isAborted);
         if (res.ok) await sleepAbortable(350, isAborted);
         return res.ok;
       }
@@ -1192,180 +1661,16 @@ export class SkydiveBrainSession {
         await sleepAbortable(step.durationMs ?? 1000, isAborted);
         return true;
       }
+
+      case "assist":
+        return true;
     }
   }
 
-  private async runLlmLoop(
-    taskId: string,
-    goal: string,
+  private async requestAxRefresh(
     isAborted: () => boolean,
+    timeoutMs = AX_REFRESH_TIMEOUT_MS,
   ): Promise<void> {
-    const history: string[] = [];
-    for (let step = 1; step <= LLM_MAX_STEPS; step++) {
-      if (isAborted()) return;
-      this.sendLabel("Thinking", `Step ${step}/${LLM_MAX_STEPS}`);
-
-      let decision: LlmPlanDecision | null;
-      try {
-        decision = await this.askLlm(goal, history);
-      } catch (err) {
-        if (step === 1 && !isAborted()) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.sendSay(`LLM unavailable (${msg}); falling back to built-in planner.`);
-          await this.runDeterministicPlan(taskId, goal, isAborted);
-          return;
-        }
-        throw err;
-      }
-
-      if (isAborted()) return;
-      if (!decision) {
-        this.sendSay("LLM returned an unreadable plan.");
-        this.sendTaskUpdate(taskId, "stopped", goal, history);
-        this.sendLabel("Ready");
-        this.activeTaskId = null;
-        return;
-      }
-
-      if (decision.say) this.sendSay(decision.say);
-
-      if (decision.commands.length === 0 || decision.done) {
-        if (decision.commands.length > 0) {
-          this.sendLabel("Working", `Step ${step}`);
-          for (const line of decision.commands) {
-            if (isAborted()) return;
-            const res = await this.dispatchCommand(line, isAborted);
-            history.push(`${line} -> ${res.ok ? "ok" : res.error ?? "failed"}`);
-          }
-        }
-        this.sendTaskUpdate(taskId, "done", goal, history);
-        this.sendLabel("Ready", "Done");
-        this.activeTaskId = null;
-        return;
-      }
-
-      this.sendLabel("Working", `Step ${step}`);
-      for (const line of decision.commands) {
-        if (isAborted()) return;
-        const res = await this.dispatchCommand(line, isAborted);
-        history.push(`${line} -> ${res.ok ? "ok" : res.error ?? "failed"}`);
-      }
-
-      await sleepAbortable(600, isAborted);
-      await this.requestAxRefresh(isAborted, 1200);
-    }
-
-    this.sendSay(`Reached ${LLM_MAX_STEPS}-step safety cap.`);
-    this.sendTaskUpdate(taskId, "stopped", goal, history);
-    this.sendLabel("Ready", "Step cap reached");
-    this.activeTaskId = null;
-  }
-
-  private async askLlm(goal: string, history: string[]): Promise<LlmPlanDecision | null> {
-    const systemPrompt = [
-      "You are VoidChat's Android phone automation planner speaking Open Skydive v1.",
-      "Reply with STRICT JSON only: {\"commands\": string[], \"say\": string, \"done\": boolean}.",
-      "Allowed commands:",
-      "- open \"AppName\" (e.g. open \"Chrome\", open \"WhatsApp\")",
-      "- click #N or click x y",
-      "- type #N \"text\" or type \"text\"",
-      "- press enter|back|home|recents|notifications|backspace",
-      "- scroll up|down|left|right",
-      "- drag x1 y1 x2 y2",
-      "To close an app: press recents, drag center up, press home.",
-      "Keep each turn minimal (1-2 commands), verify via the next AX tree & screenshot before finishing.",
-    ].join("\n");
-
-    const userText = [
-      `Goal: ${goal}`,
-      `Mode: ${this.mode}`,
-      `Screen: ${this.latestFrameW}x${this.latestFrameH}, frontmost: ${this.latestApp ?? "unknown"}`,
-      this.memory ? `Memory: ${this.memory}` : "",
-      `Recent steps:\n${history.slice(-12).join("\n") || "(none)"}`,
-      `AX elements:\n${formatAxTable(this.latestElements)}`,
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), LLM_TIMEOUT_MS);
-    timeout.unref?.();
-
-    try {
-      let rawText = "";
-      if (this.config.provider === "gemini") {
-        const parts: Array<Record<string, unknown>> = [{ text: `${systemPrompt}\n\n${userText}` }];
-        if (this.latestJpeg && this.latestJpeg.length > 0) {
-          parts.push({
-            inlineData: {
-              mimeType: "image/jpeg",
-              data: bytesToBase64(this.latestJpeg),
-            },
-          });
-        }
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.config.model)}:generateContent?key=${encodeURIComponent(this.config.apiKey)}`;
-        const res = await this.config.fetchImpl(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({
-            contents: [{ role: "user", parts }],
-            generationConfig: { responseMimeType: "application/json", temperature: 0.1 },
-          }),
-        });
-        if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
-        const json = (await res.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        };
-        rawText = json.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-      } else {
-        const content: Array<Record<string, unknown>> = [{ type: "text", text: userText }];
-        if (this.latestJpeg && this.latestJpeg.length > 0) {
-          content.push({
-            type: "image_url",
-            image_url: { url: `data:image/jpeg;base64,${bytesToBase64(this.latestJpeg)}` },
-          });
-        }
-        const res = await this.config.fetchImpl("https://api.openai.com/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${this.config.apiKey}`,
-          },
-          signal: controller.signal,
-          body: JSON.stringify({
-            model: this.config.model,
-            temperature: 0.1,
-            response_format: { type: "json_object" },
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content },
-            ],
-          }),
-        });
-        if (!res.ok) throw new Error(`OpenAI HTTP ${res.status}`);
-        const json = (await res.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
-        };
-        rawText = json.choices?.[0]?.message?.content ?? "";
-      }
-
-      const obj = extractFirstJsonObject(rawText);
-      if (!obj) return null;
-      const commands = Array.isArray(obj.commands)
-        ? obj.commands.filter((c): c is string => typeof c === "string" && c.trim().length > 0)
-        : [];
-      return {
-        commands,
-        say: typeof obj.say === "string" && obj.say.trim() ? obj.say.trim() : undefined,
-        done: obj.done === true,
-      };
-    } finally {
-      clearTimeout(timeout);
-    }
-  }
-
-  private async requestAxRefresh(isAborted: () => boolean, timeoutMs = AX_REFRESH_TIMEOUT_MS): Promise<void> {
     if (isAborted()) return;
     const waitPromise = new Promise<void>((resolve) => {
       const timer = setTimeout(() => {

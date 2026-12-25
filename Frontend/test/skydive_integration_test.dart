@@ -9,6 +9,7 @@ import 'package:voidchat/app/theme/void_theme.dart';
 import 'package:voidchat/core/crypto/e2ee_service.dart';
 import 'package:voidchat/core/db/app_database.dart';
 import 'package:voidchat/core/network/ws_client.dart';
+import 'package:voidchat/core/skydive/skydive_controller.dart';
 import 'package:voidchat/core/skydive/skydive_protocol.dart';
 import 'package:voidchat/core/skydive/skydive_safety.dart';
 import 'package:voidchat/features/chats/chat_repository.dart';
@@ -168,7 +169,6 @@ void main() {
         ).kind,
         equals(SkydiveSafetyVerdictKind.allow),
       );
-      // 3rd identical repeat trips stuck-loop breaker!
       expect(
         gate.evaluate(
           command: cmd,
@@ -182,7 +182,7 @@ void main() {
     });
   });
 
-  group('Bot Orb & Skydive Studio Widget Tests', () {
+  group('Bot Orb & Void Agent Chat UI Tests', () {
     testWidgets('ChatsListScreen displays the homescreen VoidBotOrb', (tester) async {
       final vault = InMemoryKeyVault();
 
@@ -218,54 +218,97 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 200));
 
-      expect(find.byKey(const ValueKey<String>('void_homescreen_bot_orb')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey<String>('void_homescreen_bot_orb')),
+        findsOneWidget,
+      );
       expect(find.byType(VoidBotOrb), findsOneWidget);
     });
 
-    testWidgets('SkydiveScreen runs Dry-Run + interactive Safety Gate Confirm flow', (tester) async {
-      final vault = InMemoryKeyVault();
-      await vault.write(
-        'voidchat.skydive.settings.v1',
-        jsonEncode(<String, dynamic>{
-          'engine': SkydiveEngineKind.demoDryRun.id,
-          'mode': 'dry-run',
-        }),
-      );
+    testWidgets(
+      'SkydiveScreen uses clean normal-chat layout with collapsible steps and inline safety confirmation',
+      (tester) async {
+        final vault = InMemoryKeyVault();
+        await vault.write(
+          'voidchat.skydive.settings.v1',
+          jsonEncode(<String, dynamic>{
+            'schemaVersion': SkydiveSettings.currentSchemaVersion,
+            'engine': SkydiveEngineKind.demoDryRun.id,
+            'mode': 'dry-run',
+          }),
+        );
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            keyVaultProvider.overrideWithValue(vault),
-          ],
-          child: MaterialApp(
-            theme: VoidTheme.dark,
-            home: const SkydiveScreen(),
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              keyVaultProvider.overrideWithValue(vault),
+            ],
+            child: MaterialApp(
+              theme: VoidTheme.dark,
+              home: const SkydiveScreen(),
+            ),
           ),
-        ),
-      );
-      await tester.pump(const Duration(milliseconds: 300));
+        );
+        await tester.pump(const Duration(milliseconds: 300));
 
-      // Should show the 3-mode switcher and empty-state prompt chips.
-      expect(find.text('Dry-Run'), findsOneWidget);
-      expect(find.text('Guide'), findsOneWidget);
-      expect(find.text('Drive'), findsOneWidget);
+        // Clean AppBar: Void Agent title + single Settings icon (no cluttered icons).
+        expect(find.text('Void Agent'), findsOneWidget);
+        expect(find.byTooltip('Settings'), findsOneWidget);
+        expect(find.byTooltip('History'), findsNothing);
+        expect(find.byTooltip('Trace'), findsNothing);
+        expect(find.byTooltip('Pin overlay bar'), findsNothing);
+        expect(find.byTooltip('Capture screen'), findsNothing);
 
-      // Tap the risky safety-gate demo prompt chip.
-      await tester.tap(find.text('Send a test message (safety gate)'));
-      await tester.pump(const Duration(milliseconds: 450));
+        // No mode segmented bar or pinned ANSWER box on main screen.
+        expect(find.text('Dry-Run'), findsNothing);
+        expect(find.text('Guide'), findsNothing);
+        expect(find.text('Drive'), findsNothing);
+        expect(find.text('ANSWER'), findsNothing);
 
-      // Safety Confirmation card should appear with Approve / Deny buttons.
-      expect(find.text('SAFETY CONFIRMATION'), findsOneWidget);
-      expect(find.text('Approve'), findsOneWidget);
-      expect(find.text('Deny'), findsOneWidget);
+        // Minimal empty state + composer.
+        expect(find.text('What should I do on your phone?'), findsOneWidget);
+        expect(find.text('Ask Void Agent...'), findsOneWidget);
+        expect(find.text('Open Chrome'), findsOneWidget);
+        expect(find.text('Open Settings'), findsOneWidget);
+        expect(find.text('Send a test message'), findsOneWidget);
 
-      // Approve it and verify completion + Answer card.
-      await tester.tap(find.text('Approve'));
-      await tester.pump(const Duration(milliseconds: 450));
+        // Tap risky demo prompt -> inline safety confirmation card inside chat stream.
+        await tester.tap(find.text('Send a test message'));
+        await tester.pump(const Duration(milliseconds: 450));
 
-      expect(find.text('SAFETY CONFIRMATION'), findsNothing);
-      expect(find.text('ANSWER'), findsOneWidget);
-      expect(find.text('Share to chat'), findsOneWidget);
-    });
+        expect(find.text('Confirm action'), findsOneWidget);
+        expect(find.text('Approve'), findsOneWidget);
+        expect(find.text('Deny'), findsOneWidget);
+
+        // Approve -> confirmation clears, clean reply bubble appears with collapsible steps pill (no pinned ANSWER box).
+        await tester.tap(find.text('Approve'));
+        await tester.pump(const Duration(milliseconds: 450));
+
+        expect(find.text('Confirm action'), findsNothing);
+        expect(find.text('ANSWER'), findsNothing);
+        expect(find.textContaining('step'), findsOneWidget);
+
+        // Expand the collapsible steps pill cleanly.
+        await tester.tap(find.textContaining('step'));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.textContaining('click'), findsWidgets);
+
+        // Open clean 3-section Settings sheet and verify AI Brain / Control Mode / Session.
+        await tester.tap(find.byTooltip('Settings'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('AI BRAIN'), findsOneWidget);
+        expect(find.text('Auto Server Brain'), findsOneWidget);
+        expect(find.text('Direct API Key'), findsOneWidget);
+        expect(find.text('CONTROL MODE'), findsOneWidget);
+        await tester.scrollUntilVisible(
+          find.text('Clear conversation'),
+          200,
+          scrollable: find.byType(Scrollable).last,
+        );
+        expect(find.text('SESSION'), findsOneWidget);
+        expect(find.text('Clear conversation'), findsOneWidget);
+      },
+    );
   });
 }

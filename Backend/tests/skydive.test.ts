@@ -1,6 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 
 process.env.NODE_ENV = "test";
+delete process.env.SKYDIVE_LLM_API_KEY;
+delete process.env.SKYDIVE_LLM_PROVIDER;
+delete process.env.SKYDIVE_LLM_MODEL;
+delete process.env.SKYDIVE_LLM_BASE_URL;
+delete process.env.GEMINI_API_KEY;
+delete process.env.ANTHROPIC_API_KEY;
+delete process.env.OPENAI_API_KEY;
+delete process.env.OPENROUTER_API_KEY;
 process.env.JWT_SECRET =
   process.env.JWT_SECRET || "skydive-test-jwt-secret-key-32-bytes-minimum";
 process.env.JWT_REFRESH_SECRET =
@@ -9,7 +17,12 @@ process.env.JWT_REFRESH_SECRET =
 const { signAccessToken, verifyAccessToken } = await import("../src/middleware/auth");
 const { SkydiveRelayManager } = await import("../src/modules/skydive/relay");
 const { createSkydiveRoutes } = await import("../src/modules/skydive/routes");
-const { findRecentsCardElement, findSearchInputElement, parseIntentSteps } = await import("../src/modules/skydive/brain");
+const {
+  buildProviderRequest,
+  findRecentsCardElement,
+  findSearchInputElement,
+  parseIntentSteps,
+} = await import("../src/modules/skydive/brain");
 const { Hono } = await import("hono");
 import type { WsData } from "../src/ws/hub";
 
@@ -834,5 +847,313 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
     expect(discordSteps.map((s) => s.kind)).toEqual(["open", "assist"]);
     expect(discordSteps[0]?.app).toBe("Discord");
     expect(discordSteps[1]?.raw).toBe("send someone dm hi");
+
+    const implicitDiscord = parseIntentSteps("Open discord send dm to someone");
+    expect(implicitDiscord.map((s) => s.kind)).toEqual(["open", "assist"]);
+    expect(implicitDiscord[0]?.app).toBe("Discord");
+    expect(implicitDiscord[1]?.raw).toBe("send dm to someone");
   });
+
+  test("buildProviderRequest formats Gemini, Anthropic, OpenAI, and OpenRouter vision payloads", () => {
+    const gemini = buildProviderRequest({
+      provider: "gemini",
+      apiKey: "AIzaTest",
+      model: "gemini-2.5-flash",
+      systemPrompt: "sys",
+      userText: "goal",
+      jpegBase64: "AAAA",
+    });
+    expect(gemini.url).toContain("generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=AIzaTest");
+    expect(gemini.extractText({ candidates: [{ content: { parts: [{ text: '{"done":true}' }] } }] })).toBe('{"done":true}');
+    const geminiParts = ((gemini.body.contents as Array<{ parts: Array<Record<string, unknown>> }>)[0]?.parts) ?? [];
+    expect(geminiParts.some((p) => "inlineData" in p)).toBe(true);
+
+    const anthropic = buildProviderRequest({
+      provider: "anthropic",
+      apiKey: "sk-ant-test",
+      model: "claude-sonnet-4-20250514",
+      systemPrompt: "sys",
+      userText: "goal",
+      jpegBase64: "BBBB",
+    });
+    expect(anthropic.url).toBe("https://api.anthropic.com/v1/messages");
+    expect(anthropic.headers["x-api-key"]).toBe("sk-ant-test");
+    expect(anthropic.headers["anthropic-version"]).toBe("2023-06-01");
+    expect(anthropic.extractText({ content: [{ type: "text", text: '{"done":false}' }] })).toBe('{"done":false}');
+    const anthropicContent = ((anthropic.body.messages as Array<{ content: Array<Record<string, unknown>> }>)[0]?.content) ?? [];
+    expect(anthropicContent[0]?.type).toBe("image");
+
+    const openai = buildProviderRequest({
+      provider: "openai",
+      apiKey: "sk-test",
+      model: "gpt-4o",
+      systemPrompt: "sys",
+      userText: "goal",
+      jpegBase64: "CCCC",
+    });
+    expect(openai.url).toBe("https://api.openai.com/v1/chat/completions");
+    expect(openai.headers.Authorization).toBe("Bearer sk-test");
+    expect(openai.extractText({ choices: [{ message: { content: '{"ok":true}' } }] })).toBe('{"ok":true}');
+
+    const openrouter = buildProviderRequest({
+      provider: "openrouter",
+      apiKey: "sk-or-test",
+      model: "google/gemini-2.5-flash",
+      systemPrompt: "sys",
+      userText: "goal",
+      jpegBase64: "DDDD",
+    });
+    expect(openrouter.url).toBe("https://openrouter.ai/api/v1/chat/completions");
+    expect(openrouter.headers.Authorization).toBe("Bearer sk-or-test");
+    expect(openrouter.headers["X-Title"]).toBe("VoidChat Skydive");
+    expect(openrouter.extractText({ choices: [{ message: { content: [{ text: '{"ok":1}' }] } }] })).toBe('{"ok":1}');
+  });
+
+  test(
+    "autonomous ReAct loop runs per-session BYOK, sends JPEG vision, self-corrects on failure, detects stagnation, and sends one finalReply",
+    async () => {
+      const capturedBodies: Array<Record<string, unknown>> = [];
+      let turn = 0;
+
+      const mockFetch = (async (_url: string, init?: RequestInit) => {
+        turn += 1;
+        capturedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        const reply =
+          turn === 1
+            ? {
+                thought: "Open Discord first",
+                status: "Opening Discord",
+                commands: ['open "Discord"', "wait 200"],
+                done: false,
+                finalReply: "",
+                askUser: null,
+              }
+            : turn === 2
+              ? {
+                  thought: "Open Sam DM via #4",
+                  status: "Opening chat",
+                  commands: ["click #4"],
+                  done: false,
+                  finalReply: "",
+                  askUser: null,
+                }
+              : turn === 3
+                ? {
+                    thought: "Previous click failed, retrying #4 to verify stagnation warning fires on turn 4",
+                    status: "Checking chat",
+                    commands: ["click #4"],
+                    done: false,
+                    finalReply: "",
+                    askUser: null,
+                  }
+                : turn === 4
+                  ? {
+                      thought: "Stagnated on #4; adapt by tapping #5",
+                      status: "Opening Sam DM",
+                      commands: ["click #5"],
+                      done: false,
+                      finalReply: "",
+                      askUser: null,
+                    }
+                  : turn === 5
+                    ? {
+                        thought: "Type hi and submit",
+                        status: "Sending message",
+                        commands: ['type #9 "hi" submit'],
+                        done: false,
+                        finalReply: "",
+                        askUser: null,
+                      }
+                    : {
+                        thought: "Message sent and visible",
+                        status: "Done",
+                        commands: [],
+                        done: true,
+                        finalReply: "Sent hi to Sam on Discord.",
+                        askUser: null,
+                      };
+
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify(reply) } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      const reactManager = new SkydiveRelayManager({
+        brain: { fetchImpl: mockFetch },
+      });
+      const reactServer = Bun.serve<WsData>({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req, srv) {
+          const url = new URL(req.url);
+          if (url.pathname === "/ws/skydive") {
+            const auth = verifyAccessToken(url.searchParams.get("token")?.trim() ?? "");
+            if (!auth) return new Response("unauthorized", { status: 401 });
+            if (
+              srv.upgrade(req, {
+                data: {
+                  channel: "skydive",
+                  userId: auth.userId,
+                  deviceId: auth.deviceId,
+                  mode: "foreground",
+                  connectedAt: Date.now(),
+                  lastPongAt: Date.now(),
+                  subscriptions: new Set<string>(),
+                },
+              })
+            ) {
+              return undefined;
+            }
+          }
+          return new Response("not found", { status: 404 });
+        },
+        websocket: {
+          open(ws) {
+            reactManager.open(ws);
+          },
+          message(ws, raw) {
+            reactManager.message(ws, raw);
+          },
+          close(ws) {
+            reactManager.close(ws);
+          },
+        },
+      });
+
+      try {
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${reactServer.port}/ws/skydive?token=${encodeURIComponent(aliceToken)}`,
+        );
+        const executed: string[] = [];
+        const says: string[] = [];
+        let stage: "home" | "discord_list" | "discord_dm" = "home";
+        let doneResolve: (() => void) | null = null;
+        const done = new Promise<void>((resolve, reject) => {
+          const t = setTimeout(
+            () => reject(new Error(`react timeout turn=${turn} executed=${executed.join(" | ")}`)),
+            15_000,
+          );
+          doneResolve = () => {
+            clearTimeout(t);
+            resolve();
+          };
+        });
+
+        await new Promise<void>((resolve) => {
+          ws.onopen = () => resolve();
+        });
+
+        ws.addEventListener("message", (ev) => {
+          const env = JSON.parse(String(ev.data)) as {
+            type: string;
+            data: Record<string, unknown>;
+          };
+          if (env.type === "session.created") {
+            expect(env.data.provider).toBe("openrouter");
+            expect(env.data.decider).toBe("builtin-llm");
+            // Upload a synthetic JPEG frame (kind=1, 13-byte header + JPEG bytes).
+            const frame = new Uint8Array(17);
+            frame[0] = 1;
+            frame[13] = 0xff;
+            frame[14] = 0xd8;
+            frame[15] = 0xff;
+            frame[16] = 0xd9;
+            ws.send(frame);
+            ws.send(
+              JSON.stringify({
+                type: "input.text.append",
+                data: { text: "open discord and send someone dm hi" },
+              }),
+            );
+          } else if (env.type === "ax.query") {
+            const elements =
+              stage === "home"
+                ? [{ n: 1, role: "button", enabled: true, x: 50, y: 100, w: 120, h: 120, title: "Discord" }]
+                : stage === "discord_list"
+                  ? [
+                      { n: 4, role: "button", enabled: true, x: 40, y: 300, w: 800, h: 120, title: "Old Channel" },
+                      { n: 5, role: "button", enabled: true, x: 40, y: 450, w: 800, h: 120, title: "Sam DM" },
+                    ]
+                  : [
+                      { n: 9, role: "field", enabled: true, x: 40, y: 2100, w: 860, h: 110, placeholder: "Message @Sam" },
+                    ];
+            ws.send(
+              JSON.stringify({
+                type: "ax.result",
+                data: {
+                  query_id: env.data.query_id,
+                  app: stage === "home" ? "Launcher" : "Discord",
+                  frame: [1080, 2400],
+                  elements,
+                },
+              }),
+            );
+          } else if (env.type === "computer.commands") {
+            const list = (env.data.cmds as Array<{ cmd_id: string; line: string }>) ?? [];
+            const results = list.map((c) => {
+              executed.push(c.line);
+              if (c.line === 'open "Discord"') {
+                stage = "discord_list";
+                return { cmd_id: c.cmd_id, ok: true };
+              }
+              if (c.line === "click #4") {
+                return { cmd_id: c.cmd_id, ok: false, error: "stale_target" };
+              }
+              if (c.line === "click #5") {
+                stage = "discord_dm";
+                return { cmd_id: c.cmd_id, ok: true };
+              }
+              return { cmd_id: c.cmd_id, ok: true };
+            });
+            ws.send(JSON.stringify({ type: "computer.command.results", data: { results } }));
+          } else if (env.type === "say") {
+            says.push(String(env.data.text ?? ""));
+          } else if (env.type === "task.updated" && env.data.state === "done") {
+            doneResolve?.();
+          }
+        });
+
+        ws.send(
+          JSON.stringify({
+            type: "session.create",
+            data: {
+              mode: "drive",
+              llm_provider: "openrouter",
+              llm_model: "google/gemini-2.5-flash",
+              llm_api_key: "sk-or-session-test",
+            },
+          }),
+        );
+
+        await done;
+        ws.close(1000, "done");
+
+        // `wait 200` is handled server-side and never sent to Android.
+        expect(executed).toEqual([
+          'open "Discord"',
+          "click #4",
+          "click #4",
+          "click #5",
+          'type #9 "hi" submit',
+        ]);
+        expect(says).toEqual(["Sent hi to Sam on Discord."]);
+        expect(turn).toBe(6);
+
+        // Verify live JPEG was attached to LLM vision request.
+        const turn1Json = JSON.stringify(capturedBodies[0]);
+        expect(turn1Json).toContain("data:image/jpeg;base64,");
+        // Verify failed command error + stagnation warning fed back to LLM on turn 4.
+        const turn4Json = JSON.stringify(capturedBodies[3]);
+        expect(turn4Json).toContain("FAILED: stale_target");
+        expect(turn4Json).toContain("STAGNATION WARNING");
+      } finally {
+        reactManager.stop();
+        void reactServer.stop(true);
+      }
+    },
+    15_000,
+  );
 });

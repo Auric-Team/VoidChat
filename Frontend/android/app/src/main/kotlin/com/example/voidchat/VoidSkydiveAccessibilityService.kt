@@ -64,7 +64,8 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
         @Volatile
         var eventSinkCallback: ((Map<String, Any?>) -> Unit)? = null
 
-        private const val MIN_SCREENSHOT_INTERVAL_MS = 1050L
+        private const val MIN_SCREENSHOT_INTERVAL_MS_LEGACY = 1050L
+        private const val MIN_SCREENSHOT_INTERVAL_MS_MODERN = 700L
         private const val MAX_AX_ELEMENTS = 120
     }
 
@@ -514,8 +515,13 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
                 return@post
             }
 
+            val minIntervalMs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                MIN_SCREENSHOT_INTERVAL_MS_MODERN
+            } else {
+                MIN_SCREENSHOT_INTERVAL_MS_LEGACY
+            }
             val now = SystemClock.elapsedRealtime()
-            val waitMs = MIN_SCREENSHOT_INTERVAL_MS - (now - lastScreenshotAtMs)
+            val waitMs = minIntervalMs - (now - lastScreenshotAtMs)
             val runCapture = {
                 captureAfterTwoVsyncs(
                     physW = physW,
@@ -721,6 +727,8 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
                                         "error" to detail,
                                         "physWidth" to physW,
                                         "physHeight" to physH,
+                                        "frameWidth" to lastFrameW,
+                                        "frameHeight" to lastFrameH,
                                         "frontmostPackage" to pkg,
                                         "frontmostApp" to appLabel,
                                         "elements" to serializeElements(
@@ -1009,21 +1017,20 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
                     }
                 }
 
-                "long_press" -> {
+                "long_press", "long_click" -> {
                     val elemN = (args["element"] as? Number)?.toInt()
-                    val target = if (elemN != null) {
-                        val el = lastElements.firstOrNull { it.n == elemN }
-                        el?.let { Pair(it.bounds.exactCenterX(), it.bounds.exactCenterY()) }
-                    } else {
-                        val x = (args["x"] as? Number)?.toFloat()
-                        val y = (args["y"] as? Number)?.toFloat()
-                        if (x != null && y != null) mapPoint(x, y) else null
-                    }
-                    if (target == null) {
-                        callback(mapOf("ok" to false, "error" to "stale_target"))
+                    if (elemN != null) {
+                        longClickElement(elemN, callback)
                         return@post
                     }
-                    dispatchTap(target.first, target.second, 650L) { ok ->
+                    val x = (args["x"] as? Number)?.toFloat()
+                    val y = (args["y"] as? Number)?.toFloat()
+                    if (x == null || y == null) {
+                        callback(mapOf("ok" to false, "error" to "bad_command", "detail" to "Missing long_click coordinates"))
+                        return@post
+                    }
+                    val (px, py) = mapPoint(x, y)
+                    dispatchTap(px, py, 650L) { ok ->
                         callback(mapOf("ok" to ok, "via" to "hid-events"))
                     }
                 }
@@ -1177,6 +1184,44 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
         }
 
         dispatchTap(cx, cy, 50L) { ok ->
+            callback(mapOf("ok" to ok, "via" to "hid-events"))
+        }
+    }
+
+    private fun longClickElement(elemN: Int, callback: (Map<String, Any?>) -> Unit) {
+        val el = lastElements.firstOrNull { it.n == elemN }
+        if (el == null) {
+            callback(mapOf("ok" to false, "error" to "stale_target"))
+            return
+        }
+        val cx = el.bounds.exactCenterX()
+        val cy = el.bounds.exactCenterY()
+
+        val isNativeAndroidWidget = (el.className.startsWith("android.widget.") ||
+            el.className.startsWith("androidx.")) &&
+            !el.className.contains("WebView", ignoreCase = true)
+
+        if (isNativeAndroidWidget && el.node != null) {
+            val refreshed = try {
+                el.node.refresh()
+            } catch (_: Exception) {
+                false
+            }
+            if (refreshed) {
+                val ok = try {
+                    el.node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+                } catch (_: Exception) {
+                    false
+                }
+                if (ok) {
+                    drawCanvasView?.showTapRipple(cx, cy)
+                    callback(mapOf("ok" to true, "via" to "ax-press"))
+                    return
+                }
+            }
+        }
+
+        dispatchTap(cx, cy, 650L) { ok ->
             callback(mapOf("ok" to ok, "via" to "hid-events"))
         }
     }

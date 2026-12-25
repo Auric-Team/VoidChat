@@ -42,6 +42,14 @@ export interface EnvConfig {
   TENOR_API_KEY: string;
   SKYDIVE_BRAIN_URL: string;
   SKYDIVE_ALLOWED_USER_IDS: string[];
+  SKYDIVE_LLM_PROVIDER: string;
+  SKYDIVE_LLM_MODEL: string;
+  SKYDIVE_LLM_API_KEY: string;
+  SKYDIVE_LLM_BASE_URL: string;
+  GEMINI_API_KEY: string;
+  ANTHROPIC_API_KEY: string;
+  OPENAI_API_KEY: string;
+  OPENROUTER_API_KEY: string;
 }
 
 export const env: EnvConfig = {
@@ -76,4 +84,12 @@ export const env: EnvConfig = {
     .split(",")
     .map((id) => id.trim())
     .filter(Boolean),
+  SKYDIVE_LLM_PROVIDER: process.env.SKYDIVE_LLM_PROVIDER?.trim().toLowerCase() || "",
+  SKYDIVE_LLM_MODEL: process.env.SKYDIVE_LLM_MODEL?.trim() || "",
+  SKYDIVE_LLM_API_KEY: process.env.SKYDIVE_LLM_API_KEY?.trim() || "",
+  SKYDIVE_LLM_BASE_URL: process.env.SKYDIVE_LLM_BASE_URL?.trim() || "",
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY?.trim() || "",
+  ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY?.trim() || "",
+  OPENAI_API_KEY: process.env.OPENAI_API_KEY?.trim() || "",
+  OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY?.trim() || "",
 };

@@ -22,7 +22,8 @@ class VoidBotOrb extends StatefulWidget {
     this.isActive = false,
     this.isListening = false,
     this.needsAttention = false,
-    this.tooltip = 'Skydive',
+    this.tooltip = 'Void Agent',
+    this.showStatusDot = true,
   });
 
   final VoidCallback onTap;
@@ -33,6 +34,7 @@ class VoidBotOrb extends StatefulWidget {
   final bool isListening;
   final bool needsAttention;
   final String tooltip;
+  final bool showStatusDot;
 
   @override
   State<VoidBotOrb> createState() => _VoidBotOrbState();
@@ -147,7 +149,7 @@ class _VoidBotOrbState extends State<VoidBotOrb>
                       );
                     },
                   ),
-                  if (dotColor != null && widget.size >= 30)
+                  if (widget.showStatusDot && dotColor != null && widget.size >= 30)
                     Positioned(
                       right: widget.size * 0.14,
                       top: widget.size * 0.14,
