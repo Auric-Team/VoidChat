@@ -514,6 +514,17 @@ class SkydiveNativeBridge {
     } catch (_) {}
   }
 
+  Future<void> flushAudio() => flushVoiceOut();
+
+  Future<void> setVoiceSessionActive(bool active) async {
+    if (!_isAndroid) return;
+    try {
+      await _audioChannel.invokeMethod<void>('setVoiceSessionActive', {
+        'active': active,
+      });
+    } catch (_) {}
+  }
+
   Future<void> stopVoiceOut() async {
     if (!_isAndroid) return;
     try {

@@ -83,6 +83,7 @@ abstract class SkydiveSessionTransport {
     required bool approved,
   });
   Future<void> sendMemory(String memoryText);
+  Future<void> sendMemoryClear();
   Future<void> sendAxResult({
     required String queryId,
     required List<SkydiveAxElement> elements,
@@ -403,6 +404,11 @@ class WsProtocolV1Transport implements SkydiveSessionTransport {
   }
 
   @override
+  Future<void> sendMemoryClear() async {
+    _sendJson('memory.clear', const <String, dynamic>{});
+  }
+
+  @override
   Future<void> sendAxResult({
     required String queryId,
     required List<SkydiveAxElement> elements,
@@ -521,6 +527,12 @@ class StandaloneByokTransport implements SkydiveSessionTransport {
   @override
   Future<void> sendMemory(String memoryText) async {
     _memory = memoryText;
+  }
+
+  @override
+  Future<void> sendMemoryClear() async {
+    _memory = '';
+    _turnHistory.clear();
   }
 
   @override
@@ -1476,6 +1488,9 @@ class DryRunDemoTransport implements SkydiveSessionTransport {
 
   @override
   Future<void> sendMemory(String memoryText) async {}
+
+  @override
+  Future<void> sendMemoryClear() async {}
 
   @override
   Future<void> sendAxResult({

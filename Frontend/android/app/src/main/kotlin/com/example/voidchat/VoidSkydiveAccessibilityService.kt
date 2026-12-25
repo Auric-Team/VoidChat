@@ -1419,96 +1419,268 @@ class VoidSkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun findSearchSubmitOrSuggestion(root: AccessibilityNodeInfo?, query: String, inputBottomY: Int): AccessibilityNodeInfo? {
+        if (root == null) return null
+        val qLower = query.trim().lowercase()
+        var bestBtn: AccessibilityNodeInfo? = null
+        var bestBtnScore = 0
+        var bestSuggestion: AccessibilityNodeInfo? = null
+        var bestSuggestionScore = 0
+
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 28 || node.isPassword) return
+            if (node.isVisibleToUser && !node.isEditable && node.isClickable) {
+                val bounds = Rect()
+                node.getBoundsInScreen(bounds)
+                if (!bounds.isEmpty) {
+                    val text = node.text?.toString()?.trim()?.lowercase().orEmpty()
+                    val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+                    val resId = node.viewIdResourceName?.substringAfterLast('/')?.trim()?.lowercase().orEmpty()
+
+                    val isActionBtn = resId.contains("search_btn") ||
+                        resId.contains("search_go") ||
+                        resId.contains("btn_search") ||
+                        resId.contains("submit") ||
+                        resId.contains("send_btn") ||
+                        resId.contains("action_search") ||
+                        desc == "search" ||
+                        desc == "go" ||
+                        desc == "submit" ||
+                        desc == "send" ||
+                        text == "search" ||
+                        text == "go"
+                    if (isActionBtn) {
+                        val score = if (resId.contains("go") || resId.contains("submit") || desc == "search") 10 else 6
+                        if (score > bestBtnScore) {
+                            bestBtn?.recycle()
+                            bestBtn = AccessibilityNodeInfo.obtain(node)
+                            bestBtnScore = score
+                        }
+                    } else if (qLower.isNotEmpty() && bounds.top >= inputBottomY - 12 &&
+                        (text.contains(qLower) || desc.contains(qLower))
+                    ) {
+                        val score = if (text == qLower || desc == qLower) 10 else 6
+                        if (score > bestSuggestionScore) {
+                            bestSuggestion?.recycle()
+                            bestSuggestion = AccessibilityNodeInfo.obtain(node)
+                            bestSuggestionScore = score
+                        }
+                    }
+                }
+            }
+            val count = node.childCount
+            for (i in 0 until count) {
+                val child = node.getChild(i) ?: continue
+                try {
+                    walk(child, depth + 1)
+                } finally {
+                    child.recycle()
+                }
+            }
+        }
+
+        walk(root, 0)
+        return if (bestBtn != null) {
+            bestSuggestion?.recycle()
+            bestBtn
+        } else {
+            bestSuggestion
+        }
+    }
+
+    private fun submitInputWithFallback(
+        query: String,
+        targetNode: AccessibilityNodeInfo?,
+        done: () -> Unit,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            done()
+            return
+        }
+        mainHandler.postDelayed({
+            var inputBottomY = 0
+            withActiveRoot { root ->
+                val activeInput = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                val submitTarget = activeInput ?: targetNode
+                if (submitTarget != null) {
+                    val rect = Rect()
+                    submitTarget.getBoundsInScreen(rect)
+                    inputBottomY = rect.bottom
+                    performImeEnter(submitTarget)
+                }
+                activeInput?.recycle()
+            }
+
+            // Wait 260ms and check if the app ignored ACTION_IME_ENTER (e.g. Flipkart / YouTube).
+            mainHandler.postDelayed({
+                val fallbackBounds = withActiveRoot { root ->
+                    val active = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    val stillUnchanged = try {
+                        active != null &&
+                            active.text?.toString()?.trim().equals(query.trim(), ignoreCase = true)
+                    } finally {
+                        active?.recycle()
+                    }
+                    if (!stillUnchanged) return@withActiveRoot null
+                    val btn = findSearchSubmitOrSuggestion(root, query, inputBottomY)
+                    if (btn != null) {
+                        try {
+                            val rect = Rect()
+                            btn.getBoundsInScreen(rect)
+                            val cls = btn.className?.toString().orEmpty()
+                            val isNative = (cls.startsWith("android.widget.") || cls.startsWith("androidx.")) &&
+                                !cls.contains("WebView", ignoreCase = true)
+                            if (isNative && btn.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                return@withActiveRoot Pair(rect, true)
+                            }
+                            if (!rect.isEmpty) Pair(rect, false) else null
+                        } finally {
+                            btn.recycle()
+                        }
+                    } else {
+                        null
+                    }
+                }
+                if (fallbackBounds == null) {
+                    done()
+                    return@postDelayed
+                }
+                if (fallbackBounds.second) {
+                    drawCanvasView?.showTapRipple(
+                        fallbackBounds.first.exactCenterX(),
+                        fallbackBounds.first.exactCenterY(),
+                    )
+                    done()
+                } else {
+                    dispatchTap(
+                        fallbackBounds.first.exactCenterX(),
+                        fallbackBounds.first.exactCenterY(),
+                        50L,
+                    ) { done() }
+                }
+            }, 260L)
+        }, 150L)
+    }
+
     private fun typeText(
         text: String,
         elemN: Int?,
         submit: Boolean,
         callback: (Map<String, Any?>) -> Unit,
     ) {
+        fun finishType(ok: Boolean, target: AccessibilityNodeInfo?) {
+            if (ok && submit) {
+                submitInputWithFallback(text, target) {
+                    callback(mapOf("ok" to true, "via" to "ax-insert"))
+                }
+            } else {
+                callback(mapOf("ok" to ok, "via" to "ax-insert"))
+            }
+        }
+
         fun applySetText(target: AccessibilityNodeInfo?): Boolean {
             if (target == null || target.isPassword) return false
             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val bundle = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
-            val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle) ||
+            return target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, bundle) ||
                 applyPasteFallback(target, text)
-            if (ok && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                mainHandler.postDelayed({
-                    withActiveRoot { root ->
-                        val activeInput = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                        if (activeInput != null) {
-                            try {
-                                performImeEnter(activeInput)
-                            } finally {
-                                activeInput.recycle()
-                            }
-                        } else {
-                            performImeEnter(target)
-                        }
-                    }
-                }, 120L)
+        }
+
+        fun injectIntoActiveOrEditable(fallbackNode: AccessibilityNodeInfo? = null) {
+            val resultNodePair = withActiveRoot { root ->
+                val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                if (focused != null && !focused.isPassword && focused.isEditable) {
+                    val ok = applySetText(focused)
+                    return@withActiveRoot Pair(ok, focused)
+                }
+                focused?.recycle()
+                if (fallbackNode != null && try { fallbackNode.refresh() } catch (_: Exception) { false } && fallbackNode.isEditable) {
+                    return@withActiveRoot Pair(applySetText(fallbackNode), null)
+                }
+                val firstEd = findFirstEditableNode(root)
+                if (firstEd != null) {
+                    val ok = applySetText(firstEd)
+                    return@withActiveRoot Pair(ok, firstEd)
+                }
+                Pair(false, null)
             }
-            return ok
+            val ok = resultNodePair.first
+            val heldNode = resultNodePair.second
+            if (ok && submit) {
+                submitInputWithFallback(text, heldNode) {
+                    heldNode?.recycle()
+                    callback(mapOf("ok" to true, "via" to "ax-insert"))
+                }
+            } else {
+                heldNode?.recycle()
+                callback(mapOf("ok" to ok, "via" to "ax-insert"))
+            }
         }
 
         if (elemN != null) {
             val el = lastElements.firstOrNull { it.n == elemN }
             if (el != null) {
                 val node = el.node
-                if (node != null && try { node.refresh() } catch (_: Exception) { false }) {
+                val directlyEditable = el.editable &&
+                    node != null &&
+                    try { node.refresh() && node.isEditable } catch (_: Exception) { false }
+                if (directlyEditable && node != null) {
                     if (applySetText(node)) {
-                        callback(mapOf("ok" to true, "via" to "ax-insert"))
+                        finishType(true, node)
                         return
                     }
                 }
-                // Tap the field first to focus, then set text on focused input (or refreshed node).
-                dispatchTap(el.bounds.exactCenterX(), el.bounds.exactCenterY(), 50L) {
-                    mainHandler.postDelayed({
-                        val ok = withActiveRoot { root ->
-                            val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                            if (focused != null) {
-                                try {
-                                    applySetText(focused)
-                                } finally {
-                                    focused.recycle()
-                                }
-                            } else if (node != null && try { node.refresh() } catch (_: Exception) { false }) {
-                                applySetText(node)
-                            } else {
-                                val fallbackEditable = findFirstEditableNode(root)
-                                if (fallbackEditable != null) {
-                                    try {
-                                        applySetText(fallbackEditable)
-                                    } finally {
-                                        fallbackEditable.recycle()
-                                    }
-                                } else {
-                                    false
-                                }
-                            }
-                        }
-                        callback(mapOf("ok" to ok, "via" to "ax-insert"))
-                    }, 220L)
+
+                // Fake search bar / non-editable container (Flipkart, YouTube, Chrome NTP):
+                // tap first, wait 350ms for the real EditText to appear, then inject text + submit.
+                val clickedNative = if (node != null && el.clickable &&
+                    (el.className.startsWith("android.widget.") || el.className.startsWith("androidx.")) &&
+                    !el.className.contains("WebView", ignoreCase = true)
+                ) {
+                    try {
+                        node.refresh() && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    } catch (_: Exception) {
+                        false
+                    }
+                } else {
+                    false
+                }
+
+                if (clickedNative) {
+                    drawCanvasView?.showTapRipple(el.bounds.exactCenterX(), el.bounds.exactCenterY())
+                    mainHandler.postDelayed({ injectIntoActiveOrEditable(node) }, 350L)
+                } else {
+                    dispatchTap(el.bounds.exactCenterX(), el.bounds.exactCenterY(), 50L) {
+                        mainHandler.postDelayed({ injectIntoActiveOrEditable(node) }, 350L)
+                    }
                 }
                 return
             }
         }
 
-        val focusedOk = withActiveRoot { root ->
+        val focusedHandled = withActiveRoot { root ->
             val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            if (focused != null) {
-                try {
-                    applySetText(focused)
-                } finally {
-                    focused.recycle()
-                }
+            if (focused != null && focused.isEditable) {
+                Pair(applySetText(focused), focused)
             } else {
+                focused?.recycle()
                 null
             }
         }
-        if (focusedOk != null) {
-            callback(mapOf("ok" to focusedOk, "via" to "ax-insert"))
+        if (focusedHandled != null) {
+            val ok = focusedHandled.first
+            val heldNode = focusedHandled.second
+            if (ok && submit) {
+                submitInputWithFallback(text, heldNode) {
+                    heldNode?.recycle()
+                    callback(mapOf("ok" to true, "via" to "ax-insert"))
+                }
+            } else {
+                heldNode?.recycle()
+                callback(mapOf("ok" to ok, "via" to "ax-insert"))
+            }
             return
         }
 

@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/theme/void_colors.dart';
 import '../../app/theme/void_components.dart';
 import '../../app/theme/void_typography.dart';
+import '../../core/permissions/permission_service.dart';
 import '../../core/skydive/skydive_controller.dart';
 import 'skydive_sheets.dart';
 import 'widgets/void_bot_orb.dart';
@@ -64,7 +65,7 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
         await ctrl.connect();
       }
       if (widget.autoVoice && mounted) {
-        await ctrl.startVoiceInput();
+        await _toggleLiveVoice(ctrl, ref.read(skydiveControllerProvider));
       }
     });
   }
@@ -195,7 +196,32 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
     });
   }
 
+  Future<void> _toggleLiveVoice(
+    SkydiveController ctrl,
+    SkydiveState state,
+  ) async {
+    _dismissKeyboard();
+    HapticFeedback.mediumImpact();
+    if (!state.isLiveVoiceActive) {
+      final ok = await VoidPermissionService.ensureMicrophone(context);
+      if (!ok || !mounted) return;
+    }
+    await ctrl.toggleLiveVoice();
+  }
+
+  String _voicePhaseLabel(SkydiveState state) {
+    if (state.isVoiceMuted || state.voicePhase == SkydiveVoicePhase.muted) {
+      return 'Muted';
+    }
+    if (state.isVoicePlaying ||
+        state.voicePhase == SkydiveVoicePhase.speaking) {
+      return 'Speaking...';
+    }
+    return 'Listening...';
+  }
+
   String _subtitleFor(SkydiveState state) {
+    if (state.isLiveVoiceActive) return _voicePhaseLabel(state);
     if (state.isRecordingVoice) return 'Listening...';
     if (state.pendingConfirm != null) return 'Waiting for approval';
     if (state.isTaskActive) {
@@ -469,6 +495,103 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
     SkydiveState state,
     SkydiveController ctrl,
   ) {
+    if (state.isLiveVoiceActive) {
+      final isMuted =
+          state.isVoiceMuted || state.voicePhase == SkydiveVoicePhase.muted;
+      final isSpeaking =
+          state.isVoicePlaying || state.voicePhase == SkydiveVoicePhase.speaking;
+      final barColor = isMuted
+          ? c.inkMuted
+          : (isSpeaking ? c.online : c.inkPrimary);
+      return Container(
+        decoration: BoxDecoration(
+          color: c.canvas,
+          border: Border(top: BorderSide(color: c.border)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(
+              VoidSpacing.md,
+              VoidSpacing.xs + 2,
+              VoidSpacing.md,
+              VoidSpacing.sm,
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Container(
+                    height: 44,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: VoidSpacing.lg,
+                    ),
+                    decoration: BoxDecoration(
+                      color: c.surface2,
+                      borderRadius: VoidRadii.pillAll,
+                      border: Border.all(
+                        color: isSpeaking ? c.borderStrong : c.border,
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        _KineticBars(color: barColor, active: !isMuted),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            _voicePhaseLabel(state),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: VoidTypography.body.copyWith(
+                              color: isMuted ? c.inkSecondary : c.inkPrimary,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                              fontFeatures: const <FontFeature>[
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: VoidSpacing.xs + 2),
+                VoidIconButton(
+                  icon: isMuted
+                      ? Icons.mic_off_outlined
+                      : Icons.mic_none_rounded,
+                  tooltip: isMuted ? 'Unmute mic' : 'Mute mic',
+                  size: 40,
+                  iconSize: 19,
+                  color: isMuted ? c.inkMuted : c.inkPrimary,
+                  backgroundColor: isMuted ? c.surface3 : c.surface2,
+                  bordered: true,
+                  onPressed: () {
+                    HapticFeedback.selectionClick();
+                    ctrl.toggleVoiceMute();
+                  },
+                ),
+                const SizedBox(width: VoidSpacing.xs + 2),
+                VoidIconButton(
+                  icon: Icons.close_rounded,
+                  tooltip: 'End voice',
+                  size: 40,
+                  iconSize: 19,
+                  color: c.destructive,
+                  backgroundColor: c.destructiveSurface,
+                  bordered: true,
+                  onPressed: () {
+                    HapticFeedback.mediumImpact();
+                    unawaited(ctrl.toggleLiveVoice());
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     final Widget trailingAction;
     if (state.isTaskActive) {
       trailingAction = VoidIconButton(
@@ -511,16 +634,13 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
     } else {
       trailingAction = VoidIconButton(
         icon: Icons.mic_none_rounded,
-        tooltip: 'Voice input',
+        tooltip: 'Live voice',
         size: 40,
         iconSize: 19,
         color: c.inkPrimary,
         backgroundColor: c.surface2,
         bordered: true,
-        onPressed: () {
-          HapticFeedback.mediumImpact();
-          unawaited(ctrl.startVoiceInput());
-        },
+        onPressed: () => unawaited(_toggleLiveVoice(ctrl, state)),
       );
     }
 
@@ -1029,8 +1149,13 @@ class _StepsPill extends StatelessWidget {
 }
 
 class _KineticBars extends StatefulWidget {
-  const _KineticBars({required this.color});
+  const _KineticBars({
+    required this.color,
+    this.active = true,
+  });
+
   final Color color;
+  final bool active;
 
   @override
   State<_KineticBars> createState() => _KineticBarsState();
@@ -1046,7 +1171,19 @@ class _KineticBarsState extends State<_KineticBars>
     _ctrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 900),
-    )..repeat();
+    );
+    if (widget.active) _ctrl.repeat();
+  }
+
+  @override
+  void didUpdateWidget(covariant _KineticBars oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !_ctrl.isAnimating) {
+      _ctrl.repeat();
+    } else if (!widget.active && _ctrl.isAnimating) {
+      _ctrl.stop();
+      _ctrl.value = 0;
+    }
   }
 
   @override
@@ -1065,7 +1202,9 @@ class _KineticBarsState extends State<_KineticBars>
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.center,
           children: List<Widget>.generate(3, (i) {
-            final h = 4.0 + 6.5 * math.sin(t + i * 1.1).abs();
+            final h = widget.active
+                ? 4.0 + 6.5 * math.sin(t + i * 1.1).abs()
+                : (i == 1 ? 8.0 : 5.0);
             return Padding(
               padding: EdgeInsets.only(right: i == 2 ? 0 : 2),
               child: Container(

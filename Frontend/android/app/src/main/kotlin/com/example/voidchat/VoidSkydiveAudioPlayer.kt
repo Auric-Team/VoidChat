@@ -1,14 +1,21 @@
 package com.example.voidchat
 
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.Build
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Low-latency streaming 24 kHz mono PCM16 LE player for Open Skydive
- * `voice_out` (`kind = 3`) binary chunks, with instant barge-in `flush()`.
+ * Low-latency streaming 24 kHz mono PCM16 LE player for Open Skydive /
+ * Gemini Live `voice_out` (`kind = 3`) binary chunks, with:
+ * - Hardware AEC routing (`USAGE_VOICE_COMMUNICATION` + `MODE_IN_COMMUNICATION`
+ *   + speakerphone) during active live voice sessions
+ * - Instant barge-in `flush()` (<20ms pause/flush/play)
  */
 class VoidSkydiveAudioPlayer {
     companion object {
@@ -17,8 +24,54 @@ class VoidSkydiveAudioPlayer {
 
     private val queue = LinkedBlockingQueue<ByteArray>(256)
     private val running = AtomicBoolean(false)
+    private var appContext: Context? = null
     private var track: AudioTrack? = null
     private var worker: Thread? = null
+    private var voiceModeActive = false
+    private var previousAudioMode: Int = AudioManager.MODE_NORMAL
+    private var previousSpeakerphone: Boolean = false
+
+    @Synchronized
+    fun attachContext(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    @Synchronized
+    fun setVoiceSessionActive(active: Boolean) {
+        if (voiceModeActive == active) return
+        val mgr = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        try {
+            if (active) {
+                previousAudioMode = mgr.mode
+                @Suppress("DEPRECATION")
+                previousSpeakerphone = mgr.isSpeakerphoneOn
+                mgr.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val speaker = mgr.availableCommunicationDevices
+                        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    if (speaker != null) {
+                        mgr.setCommunicationDevice(speaker)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        mgr.isSpeakerphoneOn = true
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    mgr.isSpeakerphoneOn = true
+                }
+                voiceModeActive = true
+            } else {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    mgr.clearCommunicationDevice()
+                }
+                @Suppress("DEPRECATION")
+                mgr.isSpeakerphoneOn = previousSpeakerphone
+                mgr.mode = previousAudioMode
+                voiceModeActive = false
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     @Synchronized
     fun enqueuePcm16(pcmBytes: ByteArray) {
@@ -65,6 +118,7 @@ class VoidSkydiveAudioPlayer {
             currentTrack?.release()
         } catch (_: Exception) {
         }
+        setVoiceSessionActive(false)
     }
 
     private fun ensureStarted() {
@@ -78,7 +132,7 @@ class VoidSkydiveAudioPlayer {
         val audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build(),
             )

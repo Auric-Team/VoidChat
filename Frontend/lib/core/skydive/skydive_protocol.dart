@@ -292,6 +292,7 @@ sealed class SkydiveInboundEvent {
             active: data['active'] as bool? ?? false,
             interrupted: data['interrupted'] as bool? ?? false,
           ),
+        'live.interrupted' => const SkydiveLiveInterruptedEvent(),
         'ax.query' => SkydiveAxQueryEvent(
             queryId: (data['query_id'] as String?) ?? '',
             app: data['app'] as String?,
@@ -517,6 +518,10 @@ class SkydiveLiveActivityEvent extends SkydiveInboundEvent {
   final String who;
   final bool active;
   final bool interrupted;
+}
+
+class SkydiveLiveInterruptedEvent extends SkydiveInboundEvent {
+  const SkydiveLiveInterruptedEvent();
 }
 
 class SkydiveAxQueryEvent extends SkydiveInboundEvent {

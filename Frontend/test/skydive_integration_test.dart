@@ -29,6 +29,40 @@ class _DummyWs extends WsClient {
   _DummyWs() : super(tokenProvider: () async => 'test-token');
 }
 
+class _LiveVoiceTestController extends SkydiveController {
+  @override
+  SkydiveState build() => const SkydiveState(
+        connectionStatus: SkydiveConnectionStatus.connected,
+        isLiveVoiceActive: true,
+        voicePhase: SkydiveVoicePhase.listening,
+      );
+
+  @override
+  Future<void> refreshNativeStatus() async {}
+
+  @override
+  Future<void> connect() async {}
+
+  @override
+  void toggleVoiceMute() {
+    final nextMuted = !state.isVoiceMuted;
+    state = state.copyWith(
+      isVoiceMuted: nextMuted,
+      voicePhase:
+          nextMuted ? SkydiveVoicePhase.muted : SkydiveVoicePhase.listening,
+    );
+  }
+
+  @override
+  Future<void> toggleLiveVoice() async {
+    state = state.copyWith(
+      isLiveVoiceActive: false,
+      isVoiceMuted: false,
+      voicePhase: SkydiveVoicePhase.idle,
+    );
+  }
+}
+
 void main() {
   group('Open Skydive Protocol v1 Codec', () {
     test('encodes and decodes 13-byte big-endian >BdI binary frames with float64 seconds', () {
@@ -299,6 +333,7 @@ void main() {
         // Minimal empty state + composer.
         expect(find.text('What should I do on your phone?'), findsOneWidget);
         expect(find.text('Ask Void Agent...'), findsOneWidget);
+        expect(find.byTooltip('Live voice'), findsOneWidget);
         expect(find.text('Open Chrome'), findsOneWidget);
         expect(find.text('Open Settings'), findsOneWidget);
         expect(find.text('Send a test message'), findsOneWidget);
@@ -339,6 +374,41 @@ void main() {
         );
         expect(find.text('SESSION'), findsOneWidget);
         expect(find.text('Clear conversation'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'SkydiveScreen renders monochrome Live Voice Dock with mute and end controls',
+      (tester) async {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              skydiveControllerProvider.overrideWith(
+                _LiveVoiceTestController.new,
+              ),
+            ],
+            child: MaterialApp(
+              theme: VoidTheme.dark,
+              home: const SkydiveScreen(),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(find.text('Listening...'), findsWidgets);
+        expect(find.text('Ask Void Agent...'), findsNothing);
+        expect(find.byTooltip('Mute mic'), findsOneWidget);
+        expect(find.byTooltip('End voice'), findsOneWidget);
+
+        await tester.tap(find.byTooltip('Mute mic'));
+        await tester.pump(const Duration(milliseconds: 150));
+        expect(find.text('Muted'), findsWidgets);
+        expect(find.byTooltip('Unmute mic'), findsOneWidget);
+
+        await tester.tap(find.byTooltip('End voice'));
+        await tester.pump(const Duration(milliseconds: 150));
+        expect(find.text('Ask Void Agent...'), findsOneWidget);
+        expect(find.byTooltip('Live voice'), findsOneWidget);
       },
     );
   });

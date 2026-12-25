@@ -54,6 +54,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        skydiveAudioPlayer.attachContext(applicationContext)
         configureEdgeToEdge()
         handleCallLaunchIntent(intent, notifyChannel = false)
         val filter = IntentFilter(VoidCallService.ACTION_END_ACTIVE_CALL_UI)
@@ -355,6 +356,12 @@ class MainActivity : FlutterActivity() {
 
                 "flush" -> {
                     skydiveAudioPlayer.flush()
+                    result.success(true)
+                }
+
+                "setVoiceSessionActive" -> {
+                    val active = call.argument<Boolean>("active") ?: false
+                    skydiveAudioPlayer.setVoiceSessionActive(active)
                     result.success(true)
                 }
 

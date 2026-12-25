@@ -16,6 +16,8 @@ import 'skydive_transport.dart';
 
 enum SkydiveConnectionStatus { disconnected, connecting, connected, error }
 
+enum SkydiveVoicePhase { idle, listening, speaking, muted }
+
 @immutable
 class SkydiveRelayInfo {
   const SkydiveRelayInfo({
@@ -383,6 +385,9 @@ class SkydiveState {
     this.lastError,
     this.isRecordingVoice = false,
     this.isVoicePlaying = false,
+    this.isLiveVoiceActive = false,
+    this.isVoiceMuted = false,
+    this.voicePhase = SkydiveVoicePhase.idle,
     this.hudPinned = false,
     this.pendingConfirm,
     this.timeline = const <SkydiveTimelineEntry>[],
@@ -406,6 +411,9 @@ class SkydiveState {
   final String? lastError;
   final bool isRecordingVoice;
   final bool isVoicePlaying;
+  final bool isLiveVoiceActive;
+  final bool isVoiceMuted;
+  final SkydiveVoicePhase voicePhase;
   final bool hudPinned;
   final SkydivePendingConfirm? pendingConfirm;
   final List<SkydiveTimelineEntry> timeline;
@@ -440,6 +448,9 @@ class SkydiveState {
     bool clearConfirm = false,
     bool? isRecordingVoice,
     bool? isVoicePlaying,
+    bool? isLiveVoiceActive,
+    bool? isVoiceMuted,
+    SkydiveVoicePhase? voicePhase,
     bool? hudPinned,
     SkydivePendingConfirm? pendingConfirm,
     List<SkydiveTimelineEntry>? timeline,
@@ -463,6 +474,9 @@ class SkydiveState {
       lastError: clearError ? null : (lastError ?? this.lastError),
       isRecordingVoice: isRecordingVoice ?? this.isRecordingVoice,
       isVoicePlaying: isVoicePlaying ?? this.isVoicePlaying,
+      isLiveVoiceActive: isLiveVoiceActive ?? this.isLiveVoiceActive,
+      isVoiceMuted: isVoiceMuted ?? this.isVoiceMuted,
+      voicePhase: voicePhase ?? this.voicePhase,
       hudPinned: hudPinned ?? this.hudPinned,
       pendingConfirm:
           clearConfirm ? null : (pendingConfirm ?? this.pendingConfirm),
@@ -525,6 +539,8 @@ class SkydiveController extends Notifier<SkydiveState> {
   String? _lastFrontmostApp;
   String? _lastFrontmostPackage;
   String? _activeAssistantEntryId;
+  String? _liveUserEntryId;
+  String? _liveAssistantEntryId;
   DateTime? _lastFrameSentAt;
   final Set<String> _approvedTaskSignatures = <String>{};
   bool _studioForeground = false;
@@ -798,6 +814,7 @@ class SkydiveController extends Notifier<SkydiveState> {
 
     final bridge = ref.read(skydiveNativeBridgeProvider);
     await bridge.setDrivingMode(false);
+    await bridge.setVoiceSessionActive(false);
     await bridge.hideConfirmOverlay();
     await bridge.stopForegroundKeepAlive();
     await bridge.stopVoiceOut();
@@ -806,9 +823,15 @@ class SkydiveController extends Notifier<SkydiveState> {
     }
 
     if (!silent && ref.mounted) {
+      _liveUserEntryId = null;
+      _liveAssistantEntryId = null;
       state = state.copyWith(
         connectionStatus: SkydiveConnectionStatus.disconnected,
         brainLabel: 'Idle',
+        isLiveVoiceActive: false,
+        isVoiceMuted: false,
+        isVoicePlaying: false,
+        voicePhase: SkydiveVoicePhase.idle,
         clearConfirm: true,
         inAppMarks: const <SkydiveInAppMark>[],
       );
@@ -934,6 +957,89 @@ class SkydiveController extends Notifier<SkydiveState> {
     return false;
   }
 
+  Future<void> toggleLiveVoice() async {
+    if (state.isLiveVoiceActive) {
+      await stopVoiceInput(sendEnd: false);
+      await _transport?.sendLiveToggle(false);
+      final bridge = ref.read(skydiveNativeBridgeProvider);
+      await bridge.setVoiceSessionActive(false);
+      await bridge.flushVoiceOut();
+      if (!state.isTaskActive) {
+        await bridge.stopForegroundKeepAlive();
+      }
+      _liveUserEntryId = null;
+      _liveAssistantEntryId = null;
+      if (ref.mounted) {
+        state = state.copyWith(
+          isLiveVoiceActive: false,
+          isVoiceMuted: false,
+          isVoicePlaying: false,
+          voicePhase: SkydiveVoicePhase.idle,
+          brainLabel: state.isConnected ? 'Ready' : 'Idle',
+        );
+      }
+      return;
+    }
+
+    final inCall = ref.read(callControllerProvider).isActive ||
+        ref.read(groupCallControllerProvider).isActive;
+    if (inCall) {
+      state = state.copyWith(
+        lastError: 'Live voice is unavailable while on a VoidChat call.',
+      );
+      return;
+    }
+
+    if (!state.isConnected) {
+      await connect();
+      if (!state.isConnected) return;
+    }
+
+    final bridge = ref.read(skydiveNativeBridgeProvider);
+    await bridge.setVoiceSessionActive(true);
+    await _transport?.sendLiveToggle(true);
+    if (ref.mounted) {
+      state = state.copyWith(
+        isLiveVoiceActive: true,
+        isVoiceMuted: false,
+        voicePhase: SkydiveVoicePhase.listening,
+      );
+    }
+    await startVoiceInput();
+    if (ref.mounted && !state.isRecordingVoice) {
+      await _transport?.sendLiveToggle(false);
+      await bridge.setVoiceSessionActive(false);
+      state = state.copyWith(
+        isLiveVoiceActive: false,
+        isVoiceMuted: false,
+        voicePhase: SkydiveVoicePhase.idle,
+      );
+      return;
+    }
+    if (state.nativeStatus.accessibilityConnected) {
+      unawaited(
+        bridge.startForegroundKeepAlive(
+          status: 'Live Voice',
+          task: 'Listening...',
+          voiceActive: true,
+        ),
+      );
+    }
+  }
+
+  void toggleVoiceMute() {
+    if (!state.isLiveVoiceActive) return;
+    final nextMuted = !state.isVoiceMuted;
+    state = state.copyWith(
+      isVoiceMuted: nextMuted,
+      voicePhase: nextMuted
+          ? SkydiveVoicePhase.muted
+          : (state.isVoicePlaying
+              ? SkydiveVoicePhase.speaking
+              : SkydiveVoicePhase.listening),
+    );
+  }
+
   Future<void> startVoiceInput() async {
     if (state.isRecordingVoice) return;
 
@@ -974,19 +1080,26 @@ class SkydiveController extends Notifier<SkydiveState> {
           encoder: AudioEncoder.pcm16bits,
           sampleRate: SkydiveProtocol.audioSampleRateHz,
           numChannels: 1,
+          echoCancel: true,
+          noiseSuppress: true,
+          autoGain: true,
         ),
       );
 
       state = state.copyWith(
         isRecordingVoice: true,
+        isVoiceMuted: false,
+        voicePhase: SkydiveVoicePhase.listening,
         brainLabel: 'Listening',
         clearError: true,
       );
 
       _audioStreamSub = stream.listen(
         (Uint8List chunk) {
-          // Half-duplex acoustic feedback gate: drop mic frames while voice_out plays.
-          if (state.isVoicePlaying || !state.isRecordingVoice) return;
+          if (!state.isRecordingVoice || state.isVoiceMuted) return;
+          // In live duplex voice mode, hardware AEC runs so stream continuously
+          // for natural barge-in; non-live voice stays half-duplex.
+          if (!state.isLiveVoiceActive && state.isVoicePlaying) return;
           unawaited(_transport?.sendAudioChunk(chunk, ++_audioSeq));
         },
         onError: (_) {
@@ -996,6 +1109,7 @@ class SkydiveController extends Notifier<SkydiveState> {
     } catch (err) {
       state = state.copyWith(
         isRecordingVoice: false,
+        voicePhase: SkydiveVoicePhase.idle,
         lastError: 'Could not start microphone: $err',
       );
     }
@@ -1009,7 +1123,12 @@ class SkydiveController extends Notifier<SkydiveState> {
       await _audioRecorder?.stop();
     } catch (_) {}
     if (ref.mounted) {
-      state = state.copyWith(isRecordingVoice: false);
+      state = state.copyWith(
+        isRecordingVoice: false,
+        voicePhase: state.isVoicePlaying
+            ? SkydiveVoicePhase.speaking
+            : SkydiveVoicePhase.idle,
+      );
     }
     if (sendEnd && state.isConnected) {
       await _transport?.sendAudioEnd();
@@ -1021,12 +1140,18 @@ class SkydiveController extends Notifier<SkydiveState> {
     _localConfirmCompleter?.complete(false);
     _localConfirmCompleter = null;
     _approvedTaskSignatures.clear();
+    _liveUserEntryId = null;
+    _liveAssistantEntryId = null;
 
     await stopVoiceInput(sendEnd: false);
+    if (state.isLiveVoiceActive) {
+      await _transport?.sendLiveToggle(false);
+    }
     await _transport?.sendInputNack(scope: 'escape');
 
     final bridge = ref.read(skydiveNativeBridgeProvider);
     await bridge.setDrivingMode(false);
+    await bridge.setVoiceSessionActive(false);
     await bridge.clearDrawings();
     await bridge.hideConfirmOverlay();
     await bridge.stopForegroundKeepAlive();
@@ -1041,6 +1166,10 @@ class SkydiveController extends Notifier<SkydiveState> {
     state = state.copyWith(
       brainLabel: 'Paused',
       activeTaskState: 'stopped',
+      isLiveVoiceActive: false,
+      isVoiceMuted: false,
+      isVoicePlaying: false,
+      voicePhase: SkydiveVoicePhase.idle,
       clearConfirm: true,
       inAppMarks: const <SkydiveInAppMark>[],
     );
@@ -1090,6 +1219,11 @@ class SkydiveController extends Notifier<SkydiveState> {
 
   void clearTimeline() {
     _activeAssistantEntryId = null;
+    _liveUserEntryId = null;
+    _liveAssistantEntryId = null;
+    if (state.isConnected) {
+      unawaited(_transport?.sendMemoryClear());
+    }
     state = state.copyWith(
       timeline: const <SkydiveTimelineEntry>[],
       clearAnswer: true,
@@ -1216,10 +1350,23 @@ class SkydiveController extends Notifier<SkydiveState> {
 
       case SkydiveVoiceOutEvent():
         if (state.settings.voiceOutEnabled) {
-          state = state.copyWith(isVoicePlaying: true);
+          state = state.copyWith(
+            isVoicePlaying: true,
+            voicePhase: state.isVoiceMuted
+                ? SkydiveVoicePhase.muted
+                : SkydiveVoicePhase.speaking,
+          );
           _voiceOutQuietTimer?.cancel();
           _voiceOutQuietTimer = Timer(const Duration(milliseconds: 600), () {
-            if (ref.mounted) state = state.copyWith(isVoicePlaying: false);
+            if (!ref.mounted) return;
+            state = state.copyWith(
+              isVoicePlaying: false,
+              voicePhase: state.isVoiceMuted
+                  ? SkydiveVoicePhase.muted
+                  : (state.isLiveVoiceActive
+                      ? SkydiveVoicePhase.listening
+                      : SkydiveVoicePhase.idle),
+            );
           });
           unawaited(
             ref
@@ -1229,15 +1376,12 @@ class SkydiveController extends Notifier<SkydiveState> {
         }
 
       case SkydiveLiveTranscriptEvent():
-        if (event.isFinal && event.text.trim().isNotEmpty) {
-          _appendTimeline(
-            SkydiveTimelineEntry(
-              id: 'tr_${++_entrySeq}',
-              kind: event.role == 'user' ? 'user' : 'say',
-              title: event.text.trim(),
-              detail: 'Voice transcript',
-              timestampMs: DateTime.now().millisecondsSinceEpoch,
-            ),
+        final txt = event.text.trim();
+        if (txt.isNotEmpty) {
+          _upsertLiveTranscript(
+            role: event.role,
+            text: txt,
+            isFinal: event.isFinal,
           );
         }
 
@@ -1247,8 +1391,78 @@ class SkydiveController extends Notifier<SkydiveState> {
         }
 
       case SkydiveLiveActivityEvent():
-        break;
+        if (event.interrupted) {
+          _handleLiveInterrupted();
+        }
+
+      case SkydiveLiveInterruptedEvent():
+        _handleLiveInterrupted();
     }
+  }
+
+  void _handleLiveInterrupted() {
+    _voiceOutQuietTimer?.cancel();
+    unawaited(ref.read(skydiveNativeBridgeProvider).flushAudio());
+    _liveAssistantEntryId = null;
+    if (ref.mounted) {
+      state = state.copyWith(
+        isVoicePlaying: false,
+        voicePhase: state.isVoiceMuted
+            ? SkydiveVoicePhase.muted
+            : (state.isLiveVoiceActive
+                ? SkydiveVoicePhase.listening
+                : SkydiveVoicePhase.idle),
+      );
+    }
+  }
+
+  void _upsertLiveTranscript({
+    required String role,
+    required String text,
+    required bool isFinal,
+  }) {
+    final isUser = role == 'user';
+    final existingId = isUser ? _liveUserEntryId : _liveAssistantEntryId;
+    if (existingId != null) {
+      final idx = state.timeline.indexWhere((e) => e.id == existingId);
+      if (idx >= 0) {
+        final next = List<SkydiveTimelineEntry>.of(state.timeline);
+        next[idx] = state.timeline[idx].copyWith(title: text);
+        state = state.copyWith(
+          timeline: next,
+          latestAnswer: isUser ? null : text,
+        );
+        if (isFinal) {
+          if (isUser) {
+            _liveUserEntryId = null;
+          } else {
+            _liveAssistantEntryId = null;
+          }
+        }
+        return;
+      }
+    }
+
+    final id = 'tr_${++_entrySeq}';
+    if (!isFinal) {
+      if (isUser) {
+        _liveUserEntryId = id;
+      } else {
+        _liveAssistantEntryId = id;
+      }
+    }
+    if (!isUser) {
+      state = state.copyWith(latestAnswer: text);
+    }
+    _appendTimeline(
+      SkydiveTimelineEntry(
+        id: id,
+        kind: isUser ? 'user' : 'say',
+        title: text,
+        detail: 'Live voice',
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
   }
 
   Future<void> _finishTaskCleanup(SkydiveTaskUpdatedEvent ev) async {
