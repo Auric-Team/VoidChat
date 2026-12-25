@@ -2,17 +2,21 @@ package com.example.voidchat
 
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.File
@@ -22,10 +26,15 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val UPDATER_CHANNEL = "voidchat/updater"
         private const val CALLS_CHANNEL = "voidchat/calls"
+        private const val SKYDIVE_CHANNEL = "voidchat/skydive"
+        private const val SKYDIVE_EVENTS_CHANNEL = "voidchat/skydive_events"
+        private const val SKYDIVE_AUDIO_CHANNEL = "voidchat/skydive_audio"
     }
 
     private var callsChannel: MethodChannel? = null
     private var endCallReceiverRegistered = false
+    private val skydiveAudioPlayer = VoidSkydiveAudioPlayer()
+    private var skydiveEventSink: EventChannel.EventSink? = null
 
     private val endCallReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -56,6 +65,9 @@ class MainActivity : FlutterActivity() {
             }
             endCallReceiverRegistered = false
         }
+        VoidSkydiveAccessibilityService.eventSinkCallback = null
+        skydiveEventSink = null
+        skydiveAudioPlayer.stop()
         super.onDestroy()
     }
 
@@ -234,6 +246,208 @@ class MainActivity : FlutterActivity() {
 
                     else -> result.notImplemented()
                 }
+            }
+        }
+
+        // --- VoidChat Skydive Native Accessibility + Overlay + Audio Channels ---
+        EventChannel(messenger, SKYDIVE_EVENTS_CHANNEL).setStreamHandler(
+            object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    skydiveEventSink = events
+                    VoidSkydiveAccessibilityService.eventSinkCallback = { payload ->
+                        runOnUiThread {
+                            try {
+                                skydiveEventSink?.success(payload)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    VoidSkydiveAccessibilityService.eventSinkCallback = null
+                    skydiveEventSink = null
+                }
+            },
+        )
+
+        MethodChannel(messenger, SKYDIVE_AUDIO_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "enqueuePcm16" -> {
+                    val bytes = call.argument<ByteArray>("bytes")
+                    if (bytes != null) {
+                        skydiveAudioPlayer.enqueuePcm16(bytes)
+                    }
+                    result.success(true)
+                }
+
+                "flush" -> {
+                    skydiveAudioPlayer.flush()
+                    result.success(true)
+                }
+
+                "stop" -> {
+                    skydiveAudioPlayer.stop()
+                    result.success(true)
+                }
+
+                else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(messenger, SKYDIVE_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getStatus" -> {
+                    val component = ComponentName(
+                        packageName,
+                        VoidSkydiveAccessibilityService::class.java.name,
+                    ).flattenToString()
+                    result.success(
+                        mapOf(
+                            "platform" to "android",
+                            "sdkInt" to Build.VERSION.SDK_INT,
+                            "accessibilityConnected" to (VoidSkydiveAccessibilityService.instance != null),
+                            "componentName" to component,
+                            "packageName" to packageName,
+                            "supportsScreenshot" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R),
+                        ),
+                    )
+                }
+
+                "openAccessibilitySettings" -> {
+                    try {
+                        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("SETTINGS_ERROR", e.message, null)
+                    }
+                }
+
+                "openAppDetailsSettings" -> {
+                    try {
+                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", packageName, null)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("SETTINGS_ERROR", e.message, null)
+                    }
+                }
+
+                "captureScreen" -> {
+                    val svc = VoidSkydiveAccessibilityService.instance
+                    if (svc == null) {
+                        result.success(mapOf("ok" to false, "error" to "accessibility_not_connected"))
+                        return@setMethodCallHandler
+                    }
+                    val includeSom = call.argument<Boolean>("includeSomBadges") ?: false
+                    val maxLongEdge = call.argument<Int>("maxLongEdge") ?: 1080
+                    val jpegQuality = call.argument<Int>("jpegQuality") ?: 72
+                    svc.captureScreen(includeSom, maxLongEdge, jpegQuality) { payload ->
+                        result.success(payload)
+                    }
+                }
+
+                "getAxSnapshot" -> {
+                    val svc = VoidSkydiveAccessibilityService.instance
+                    if (svc == null) {
+                        result.success(mapOf("ok" to false, "error" to "accessibility_not_connected"))
+                        return@setMethodCallHandler
+                    }
+                    result.success(svc.getAxSnapshot())
+                }
+
+                "executeAction" -> {
+                    val svc = VoidSkydiveAccessibilityService.instance
+                    if (svc == null) {
+                        result.success(mapOf("ok" to false, "error" to "accessibility_not_connected"))
+                        return@setMethodCallHandler
+                    }
+                    @Suppress("UNCHECKED_CAST")
+                    val argsMap = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                    svc.executeAction(argsMap) { payload ->
+                        result.success(payload)
+                    }
+                }
+
+                "setDrivingMode" -> {
+                    val driving = call.argument<Boolean>("driving") ?: false
+                    VoidSkydiveAccessibilityService.instance?.setDrivingMode(driving)
+                    result.success(true)
+                }
+
+                "showHud" -> {
+                    val status = call.argument<String>("status") ?: "Skydive"
+                    val detail = call.argument<String>("detail") ?: "Ready"
+                    val active = call.argument<Boolean>("active") ?: true
+                    VoidSkydiveAccessibilityService.instance?.showHud(status, detail, active)
+                    result.success(true)
+                }
+
+                "hideHud" -> {
+                    VoidSkydiveAccessibilityService.instance?.hideHud()
+                    result.success(true)
+                }
+
+                "showConfirmOverlay" -> {
+                    val confirmId = call.argument<String>("confirmId").orEmpty()
+                    val summary = call.argument<String>("summary").orEmpty()
+                    VoidSkydiveAccessibilityService.instance?.showConfirmOverlay(confirmId, summary)
+                    result.success(true)
+                }
+
+                "hideConfirmOverlay" -> {
+                    VoidSkydiveAccessibilityService.instance?.hideConfirmOverlay()
+                    result.success(true)
+                }
+
+                "drawOverlayMark" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val argsMap = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                    VoidSkydiveAccessibilityService.instance?.drawOverlayMark(argsMap)
+                    result.success(true)
+                }
+
+                "clearDrawings" -> {
+                    VoidSkydiveAccessibilityService.instance?.clearDrawings()
+                    result.success(true)
+                }
+
+                "startForegroundKeepAlive" -> {
+                    val status = call.argument<String>("status") ?: "Active"
+                    val task = call.argument<String>("task") ?: ""
+                    val voiceActive = call.argument<Boolean>("voiceActive") ?: false
+                    val intent = Intent(this, VoidSkydiveForegroundService::class.java).apply {
+                        action = VoidSkydiveForegroundService.ACTION_START
+                        putExtra(VoidSkydiveForegroundService.EXTRA_STATUS, status)
+                        putExtra(VoidSkydiveForegroundService.EXTRA_TASK, task)
+                        putExtra(VoidSkydiveForegroundService.EXTRA_VOICE_ACTIVE, voiceActive)
+                    }
+                    try {
+                        ContextCompat.startForegroundService(this, intent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.success(false)
+                    }
+                }
+
+                "stopForegroundKeepAlive" -> {
+                    val intent = Intent(this, VoidSkydiveForegroundService::class.java).apply {
+                        action = VoidSkydiveForegroundService.ACTION_STOP
+                    }
+                    try {
+                        startService(intent)
+                    } catch (_: Exception) {
+                    }
+                    result.success(true)
+                }
+
+                else -> result.notImplemented()
             }
         }
     }

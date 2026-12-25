@@ -11,11 +11,13 @@ import 'core/calls/group_call_service.dart';
 import 'core/calls/webrtc_call_service.dart';
 import 'core/network/api_config.dart';
 import 'core/permissions/permission_service.dart';
+import 'core/skydive/skydive_controller.dart';
 import 'features/auth/auth_notifier.dart';
 import 'features/auth/permissions_onboarding_sheet.dart';
 import 'features/calls/call_screen.dart';
 import 'features/calls/group_call_screen.dart';
 import 'features/chats/chat_repository.dart';
+import 'features/skydive/widgets/void_bot_orb.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -160,7 +162,9 @@ class _VoidChatAppState extends ConsumerState<VoidChatApp>
         unawaited(updater.pause());
         final inCall = ref.read(callControllerProvider).isActive ||
             ref.read(groupCallControllerProvider).isActive;
-        if (!inCall) {
+        final skydiveActive =
+            ref.read(skydiveControllerProvider).isSessionKeepingAlive;
+        if (!inCall && !skydiveActive) {
           unawaited(ref.read(wsClientProvider).disconnect());
         }
       case AppLifecycleState.resumed:
@@ -232,6 +236,8 @@ class _VoidChatAppState extends ConsumerState<VoidChatApp>
     final router = ref.watch(routerProvider);
     final callState = ref.watch(callControllerProvider);
     final groupCallState = ref.watch(groupCallControllerProvider);
+    final skydiveState = ref.watch(skydiveControllerProvider);
+    final captureBoundaryKey = ref.watch(skydiveCaptureBoundaryKeyProvider);
     final showCallOverlay = callState.phase != CallPhase.idle;
     final showGroupOverlay =
         !showCallOverlay && groupCallState.phase != GroupCallPhase.idle;
@@ -247,7 +253,13 @@ class _VoidChatAppState extends ConsumerState<VoidChatApp>
         return Stack(
           fit: StackFit.expand,
           children: [
-            ?child,
+            if (child != null)
+              RepaintBoundary(
+                key: captureBoundaryKey,
+                child: child,
+              ),
+            if (skydiveState.inAppMarks.isNotEmpty)
+              SkydiveInAppOverlay(marks: skydiveState.inAppMarks),
             if (showCallOverlay || showGroupOverlay)
               Navigator(
                 onGenerateRoute: (_) => PageRouteBuilder<void>(

@@ -8,6 +8,8 @@ import '../../app/theme/void_components.dart';
 import '../../app/theme/void_typography.dart';
 import '../../core/db/app_database.dart';
 import '../../core/network/ws_client.dart';
+import '../../core/skydive/skydive_controller.dart';
+import '../skydive/widgets/void_bot_orb.dart';
 import 'chat_models.dart';
 import 'chat_repository.dart';
 import 'widgets/void_active_badge.dart';
@@ -45,8 +47,20 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
     final typingMap = ref.watch(typingUsersProvider);
     final selfId = ref.watch(authStateProvider).session?.userId;
     final authHeaders = ref.watch(authHeadersProvider).asData?.value;
+    final skydive = ref.watch(skydiveControllerProvider);
 
     return Scaffold(
+      floatingActionButton: VoidBotOrb(
+        key: const ValueKey<String>('void_homescreen_bot_orb'),
+        size: 56,
+        isConnected: skydive.isConnected,
+        isActive: skydive.isTaskActive,
+        isListening: skydive.isRecordingVoice,
+        needsAttention: skydive.pendingConfirm != null,
+        tooltip: 'Void Skydive Agent (hold for voice)',
+        onTap: () => context.push('/skydive'),
+        onLongPress: () => context.push('/skydive?voice=1'),
+      ),
       appBar: AppBar(
         title: Row(
           children: [
@@ -253,6 +267,7 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
                   onRefresh: _refresh,
                   child: ListView.separated(
                     physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.only(bottom: 88),
                     itemCount: filtered.length,
                     separatorBuilder: (_, _) => const VoidDivider(indent: 72),
                     itemBuilder: (context, index) {

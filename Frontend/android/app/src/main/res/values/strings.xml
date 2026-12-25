@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="skydive_accessibility_label">VoidChat Skydive Agent</string>
+    <string name="skydive_accessibility_description">Lets VoidChat Skydive see your screen, draw live guides, and perform taps, scrolls, typing, and app launches when you activate the Bot Orb. Password fields are automatically masked.</string>
+</resources>

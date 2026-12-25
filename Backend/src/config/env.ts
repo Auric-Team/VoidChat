@@ -40,6 +40,8 @@ export interface EnvConfig {
   KLIPY_API_KEY: string;
   GIPHY_API_KEY: string;
   TENOR_API_KEY: string;
+  SKYDIVE_BRAIN_URL: string;
+  SKYDIVE_ALLOWED_USER_IDS: string[];
 }
 
 export const env: EnvConfig = {
@@ -69,4 +71,9 @@ export const env: EnvConfig = {
   KLIPY_API_KEY: process.env.KLIPY_API_KEY?.trim() || "",
   GIPHY_API_KEY: process.env.GIPHY_API_KEY?.trim() || "",
   TENOR_API_KEY: process.env.TENOR_API_KEY?.trim() || "",
+  SKYDIVE_BRAIN_URL: process.env.SKYDIVE_BRAIN_URL?.trim() || "",
+  SKYDIVE_ALLOWED_USER_IDS: (process.env.SKYDIVE_ALLOWED_USER_IDS ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean),
 };

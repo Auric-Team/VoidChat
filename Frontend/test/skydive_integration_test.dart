@@ -1,0 +1,264 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:voidchat/app/providers.dart';
+import 'package:voidchat/app/theme/void_theme.dart';
+import 'package:voidchat/core/crypto/e2ee_service.dart';
+import 'package:voidchat/core/db/app_database.dart';
+import 'package:voidchat/core/network/ws_client.dart';
+import 'package:voidchat/core/skydive/skydive_protocol.dart';
+import 'package:voidchat/core/skydive/skydive_safety.dart';
+import 'package:voidchat/features/chats/chat_repository.dart';
+import 'package:voidchat/features/chats/chats_list_screen.dart';
+import 'package:voidchat/features/skydive/skydive_screen.dart';
+import 'package:voidchat/features/skydive/widgets/void_bot_orb.dart';
+
+class _TestAuthNotifier extends AuthStateNotifier {
+  _TestAuthNotifier(this._initial);
+  final AuthSessionState _initial;
+
+  @override
+  AuthSessionState build() => _initial;
+}
+
+class _DummyWs extends WsClient {
+  _DummyWs() : super(tokenProvider: () async => 'test-token');
+}
+
+void main() {
+  group('Open Skydive Protocol v1 Codec', () {
+    test('encodes and decodes 13-byte big-endian >BdI binary frames with float64 seconds', () {
+      final payload = Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]);
+      final tsSec = 1735103323.425;
+      final encoded = SkydiveProtocol.encodeMediaFrame(
+        kind: SkydiveProtocol.mediaKindScreenFrame,
+        tsSeconds: tsSec,
+        seq: 42,
+        payload: payload,
+      );
+
+      expect(encoded.length, equals(13 + payload.length));
+      final decoded = SkydiveProtocol.decodeMediaFrame(encoded);
+      expect(decoded, isNotNull);
+      expect(decoded!.kind, equals(1));
+      expect(decoded.seq, equals(42));
+      expect(decoded.tsSeconds, closeTo(tsSec, 1e-6));
+      expect(decoded.payload, equals(payload));
+    });
+
+    test('encodeEnvelope strips null optional keys for additionalProperties: false', () {
+      final raw = SkydiveProtocol.encodeEnvelope(
+        type: 'session.create',
+        data: <String, dynamic>{
+          'mode': 'dry-run',
+          'modes': <String>['dry-run'],
+          'target_app': null,
+        },
+        id: null,
+        session: null,
+        tsSeconds: 100.5,
+      );
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      expect(map.containsKey('id'), isFalse);
+      expect(map.containsKey('session'), isFalse);
+      expect((map['data'] as Map<String, dynamic>).containsKey('target_app'), isFalse);
+      expect((map['data'] as Map<String, dynamic>)['mode'], equals('dry-run'));
+    });
+
+    test('wrapPcm16AsWav produces valid 44-byte RIFF/WAVE header', () {
+      final pcm = Uint8List(480);
+      final wav = SkydiveProtocol.wrapPcm16AsWav(pcm);
+      expect(wav.length, equals(44 + 480));
+      expect(ascii.decode(wav.sublist(0, 4)), equals('RIFF'));
+      expect(ascii.decode(wav.sublist(8, 12)), equals('WAVE'));
+    });
+
+    test('parses Open Skydive command lines accurately', () {
+      final clickEl = ParsedSkydiveCommand.parse('click #7');
+      expect(clickEl.verb, equals('click'));
+      expect(clickEl.elementN, equals(7));
+
+      final typeCmd = ParsedSkydiveCommand.parse('type #3 "hello world"');
+      expect(typeCmd.verb, equals('type'));
+      expect(typeCmd.elementN, equals(3));
+      expect(typeCmd.text, equals('hello world'));
+
+      final openCmd = ParsedSkydiveCommand.parse('open "Settings"');
+      expect(openCmd.verb, equals('open'));
+      expect(openCmd.app, equals('Settings'));
+
+      final scrollDown = ParsedSkydiveCommand.parse('scroll down');
+      expect(scrollDown.verb, equals('scroll'));
+      expect(scrollDown.dy, greaterThan(0));
+
+      final boxDraw = ParsedSkydiveCommand.parse('box #2 "Tap here" color=green keep');
+      expect(boxDraw.isDrawVerb, isTrue);
+      expect(boxDraw.elementN, equals(2));
+      expect(boxDraw.text, equals('Tap here'));
+      expect(boxDraw.color, equals('green'));
+      expect(boxDraw.keep, isTrue);
+    });
+  });
+
+  group('Deterministic Client-Side Safety Gate', () {
+    test('blocks protected auth/recovery screens, Guide mutating inputs, and dangerous targets', () {
+      final gate = SkydiveClientSafetyGate();
+
+      final authBlock = gate.evaluate(
+        command: ParsedSkydiveCommand.parse('click #1'),
+        mode: SkydiveMode.drive,
+        confirmationsEnabled: true,
+        confirmEveryAction: false,
+        currentVoidChatRoute: '/auth/recovery',
+      );
+      expect(authBlock.kind, equals(SkydiveSafetyVerdictKind.block));
+
+      final guideBlock = gate.evaluate(
+        command: ParsedSkydiveCommand.parse('click #2'),
+        mode: SkydiveMode.guide,
+        confirmationsEnabled: false,
+        confirmEveryAction: false,
+      );
+      expect(guideBlock.kind, equals(SkydiveSafetyVerdictKind.block));
+
+      final installBlock = gate.evaluate(
+        command: ParsedSkydiveCommand.parse('click #4'),
+        mode: SkydiveMode.drive,
+        confirmationsEnabled: false,
+        confirmEveryAction: false,
+        frontmostPackage: 'com.android.packageinstaller',
+      );
+      expect(installBlock.kind, equals(SkydiveSafetyVerdictKind.block));
+    });
+
+    test('requires confirmation for Send/Delete/Pay and breaks 3-repeat stuck loops', () {
+      final gate = SkydiveClientSafetyGate();
+
+      final sendVerdict = gate.evaluate(
+        command: ParsedSkydiveCommand.parse('click #5'),
+        mode: SkydiveMode.drive,
+        confirmationsEnabled: true,
+        confirmEveryAction: false,
+        targetElementLabel: 'Send message',
+      );
+      expect(sendVerdict.kind, equals(SkydiveSafetyVerdictKind.confirm));
+
+      gate.resetTask();
+      final cmd = ParsedSkydiveCommand.parse('click #9');
+      expect(
+        gate.evaluate(
+          command: cmd,
+          mode: SkydiveMode.drive,
+          confirmationsEnabled: true,
+          confirmEveryAction: false,
+          targetElementLabel: 'Search',
+        ).kind,
+        equals(SkydiveSafetyVerdictKind.allow),
+      );
+      expect(
+        gate.evaluate(
+          command: cmd,
+          mode: SkydiveMode.drive,
+          confirmationsEnabled: true,
+          confirmEveryAction: false,
+          targetElementLabel: 'Search',
+        ).kind,
+        equals(SkydiveSafetyVerdictKind.allow),
+      );
+      // 3rd identical repeat trips stuck-loop breaker!
+      expect(
+        gate.evaluate(
+          command: cmd,
+          mode: SkydiveMode.drive,
+          confirmationsEnabled: true,
+          confirmEveryAction: false,
+          targetElementLabel: 'Search',
+        ).kind,
+        equals(SkydiveSafetyVerdictKind.block),
+      );
+    });
+  });
+
+  group('Bot Orb & Skydive Studio Widget Tests', () {
+    testWidgets('ChatsListScreen displays the homescreen VoidBotOrb', (tester) async {
+      final vault = InMemoryKeyVault();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            keyVaultProvider.overrideWithValue(vault),
+            wsClientProvider.overrideWithValue(_DummyWs()),
+            conversationsStreamProvider.overrideWith(
+              (ref) => Stream<List<LocalConversation>>.value(
+                const <LocalConversation>[],
+              ),
+            ),
+            authStateProvider.overrideWith(
+              () => _TestAuthNotifier(
+                const AuthSessionState.authenticated(
+                  AuthUserSession(
+                    userId: 'u_1',
+                    deviceId: 'd_1',
+                    username: 'auric',
+                    displayName: 'Auric',
+                    identityPubKey: 'pub_1',
+                  ),
+                ),
+              ),
+            ),
+          ],
+          child: MaterialApp(
+            theme: VoidTheme.dark,
+            home: const ChatsListScreen(),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.byKey(const ValueKey<String>('void_homescreen_bot_orb')), findsOneWidget);
+      expect(find.byType(VoidBotOrb), findsOneWidget);
+    });
+
+    testWidgets('SkydiveScreen runs Dry-Run + interactive Safety Gate Confirm flow', (tester) async {
+      final vault = InMemoryKeyVault();
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            keyVaultProvider.overrideWithValue(vault),
+          ],
+          child: MaterialApp(
+            theme: VoidTheme.dark,
+            home: const SkydiveScreen(),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // Should show the 3-mode switcher and empty-state prompt chips.
+      expect(find.text('Dry-Run'), findsOneWidget);
+      expect(find.text('Guide'), findsOneWidget);
+      expect(find.text('Drive'), findsOneWidget);
+
+      // Tap the risky safety-gate demo prompt chip.
+      await tester.tap(find.text('Send a test message (safety gate)'));
+      await tester.pump(const Duration(milliseconds: 450));
+
+      // Safety Confirmation card should appear with Approve / Deny buttons.
+      expect(find.text('SAFETY CONFIRMATION'), findsOneWidget);
+      expect(find.text('Approve'), findsOneWidget);
+      expect(find.text('Deny'), findsOneWidget);
+
+      // Approve it and verify completion + Answer card.
+      await tester.tap(find.text('Approve'));
+      await tester.pump(const Duration(milliseconds: 450));
+
+      expect(find.text('SAFETY CONFIRMATION'), findsNothing);
+      expect(find.text('ANSWER'), findsOneWidget);
+      expect(find.text('Share to chat'), findsOneWidget);
+    });
+  });
+}

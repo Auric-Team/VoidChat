@@ -1,8 +1,10 @@
 import type { ServerWebSocket } from "bun";
 
 export type WsConnectionMode = "foreground" | "background";
+export type WsChannel = "chat" | "skydive";
 
 export interface WsData {
+  channel?: WsChannel;
   userId: string;
   deviceId: string;
   mode: WsConnectionMode;

@@ -15,6 +15,7 @@ import '../features/chats/group_info_screen.dart';
 import '../features/chats/new_chat_screen.dart';
 import '../features/profile/profile_screen.dart';
 import '../features/profile/user_profile_screen.dart';
+import '../features/skydive/skydive_screen.dart';
 import '../features/stories_feed/stories_feed_screen.dart';
 import 'providers.dart';
 import 'theme/void_colors.dart';
@@ -131,6 +132,12 @@ final routerProvider = Provider<GoRouter>((ref) {
             ],
           ),
         ],
+      ),
+      GoRoute(
+        path: '/skydive',
+        builder: (_, state) => SkydiveScreen(
+          autoVoice: state.uri.queryParameters['voice'] == '1',
+        ),
       ),
       GoRoute(
         path: '/calls/history',
