@@ -34,9 +34,15 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
     super.dispose();
   }
 
-  void _dismissKeyboard() {
+  void _dismissKeyboard({bool onlyIfSearchFocused = false}) {
+    if (onlyIfSearchFocused) {
+      if (!mounted || !_searchFocusNode.hasFocus) return;
+      if (ModalRoute.of(context)?.isCurrent == false) return;
+    }
     _searchFocusNode.unfocus();
-    FocusManager.instance.primaryFocus?.unfocus();
+    if (!onlyIfSearchFocused) {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
     SystemChannels.textInput.invokeMethod<void>('TextInput.hide').catchError(
       (_) {},
     );
@@ -196,7 +202,7 @@ class _ChatsListScreenState extends ConsumerState<ChatsListScreen> {
               VoidSpacing.sm,
             ),
             child: TapRegion(
-              onTapOutside: (_) => _dismissKeyboard(),
+              onTapOutside: (_) => _dismissKeyboard(onlyIfSearchFocused: true),
               child: VoidTextField(
                 controller: _searchController,
                 focusNode: _searchFocusNode,

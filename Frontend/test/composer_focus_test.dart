@@ -13,6 +13,7 @@ import 'package:voidchat/core/network/ws_client.dart';
 import 'package:voidchat/core/skydive/skydive_controller.dart';
 import 'package:voidchat/features/chats/chat_repository.dart';
 import 'package:voidchat/features/chats/chat_thread_screen.dart';
+import 'package:voidchat/features/chats/chats_list_screen.dart';
 import 'package:voidchat/features/skydive/skydive_screen.dart';
 
 class _TestAuthNotifier extends AuthStateNotifier {
@@ -391,6 +392,130 @@ void main() {
       await tester.tap(find.text('Void Agent'));
       await tester.pump();
       expect(editable.widget.focusNode.hasFocus, isFalse);
+    },
+  );
+
+  testWidgets(
+    'Offstage ChatsListScreen TapRegion does not hide keyboard when sending in pushed ChatThreadScreen',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      final vault = InMemoryKeyVault();
+      final ws = _NoopWsClient();
+      final e2ee = E2eeService(vault: vault);
+      final api = ApiClient(tokenStore: TokenStore(vault));
+      final repo = _FakeChatRepository(db: db, ws: ws, e2ee: e2ee, api: api);
+      final skydiveCtrl = _RecordingSkydiveController();
+      final now = DateTime.now().millisecondsSinceEpoch;
+
+      await db.upsertConversations([
+        LocalConversationsCompanion(
+          id: const Value('c_focus'),
+          type: const Value('dm'),
+          peerUserId: const Value('u_peer'),
+          peerUsername: const Value('pratik'),
+          peerDisplayName: const Value('Pratik'),
+          peerIdentityPubKey: const Value('pub_peer'),
+          lastMessageAt: Value(now),
+          updatedAt: Value(now),
+        ),
+      ]);
+
+      final navKey = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            keyVaultProvider.overrideWithValue(vault),
+            databaseProvider.overrideWithValue(db),
+            wsClientProvider.overrideWithValue(ws),
+            apiClientProvider.overrideWithValue(api),
+            e2eeServiceProvider.overrideWithValue(e2ee),
+            chatRepositoryProvider.overrideWithValue(repo),
+            skydiveControllerProvider.overrideWith(() => skydiveCtrl),
+            authHeadersProvider.overrideWith(
+              (_) async => const <String, String>{},
+            ),
+            authStateProvider.overrideWith(
+              () => _TestAuthNotifier(
+                const AuthSessionState.authenticated(
+                  AuthUserSession(
+                    userId: 'u_self',
+                    deviceId: 'd_self',
+                    username: 'self',
+                    displayName: 'Self',
+                    identityPubKey: 'pub_self',
+                  ),
+                ),
+              ),
+            ),
+          ],
+          child: MaterialApp(
+            navigatorKey: navKey,
+            theme: VoidTheme.dark,
+            home: const ChatsListScreen(),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Push ChatThreadScreen on top of ChatsListScreen (keeping ChatsListScreen mounted offstage).
+      navKey.currentState!.push(
+        MaterialPageRoute<void>(
+          builder: (_) => const ChatThreadScreen(conversationId: 'c_focus'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final fieldFinder = find.byKey(
+        const ValueKey<String>('chat_composer_text_field'),
+      );
+      expect(fieldFinder, findsOneWidget);
+
+      await tester.tap(fieldFinder);
+      await tester.pump();
+
+      final editable = tester.state<EditableTextState>(
+        find.descendant(of: fieldFinder, matching: find.byType(EditableText)),
+      );
+      expect(editable.widget.focusNode.hasFocus, isTrue);
+
+      tester.testTextInput.log.clear();
+
+      // Send 2 consecutive messages while ChatsListScreen remains mounted underneath.
+      await tester.enterText(fieldFinder, 'Stacked1');
+      await tester.pump();
+      await tester.tap(find.byTooltip('Send'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(repo.sentMessages.length, equals(1));
+      expect(editable.widget.focusNode.hasFocus, isTrue);
+      expect(
+        tester.testTextInput.log.where((c) => c.method == 'TextInput.hide'),
+        isEmpty,
+      );
+
+      await tester.enterText(fieldFinder, 'Stacked2');
+      await tester.pump();
+      await tester.tap(find.byTooltip('Send'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(repo.sentMessages.length, equals(2));
+      expect(editable.widget.focusNode.hasFocus, isTrue);
+      expect(
+        tester.testTextInput.log.where((c) => c.method == 'TextInput.hide'),
+        isEmpty,
+      );
+
+      // Tapping outside composer (on message list) still dismisses focus.
+      await tester.tap(find.text('Stacked1'));
+      await tester.pump();
+      expect(editable.widget.focusNode.hasFocus, isFalse);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 10));
+      await tester.runAsync(db.close);
     },
   );
 }

@@ -543,9 +543,15 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
     }
   }
 
-  void _dismissComposerKeyboard() {
+  void _dismissComposerKeyboard({bool onlyIfFocused = false}) {
+    if (onlyIfFocused) {
+      if (!mounted || !_composerFocusNode.hasFocus) return;
+      if (ModalRoute.of(context)?.isCurrent == false) return;
+    }
     _composerFocusNode.unfocus();
-    FocusManager.instance.primaryFocus?.unfocus();
+    if (!onlyIfFocused) {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
   }
 
   Future<void> _submitComposer() async {
@@ -2050,7 +2056,8 @@ class _ChatThreadScreenState extends ConsumerState<ChatThreadScreen> {
                               maxLines: 5,
                               textCapitalization: TextCapitalization.sentences,
                               onChanged: _onComposerChanged,
-                              onTapOutside: (_) => _dismissComposerKeyboard(),
+                              onTapOutside: (_) =>
+                                  _dismissComposerKeyboard(onlyIfFocused: true),
                               cursorColor: c.inkPrimary,
                               style: VoidTypography.body
                                   .copyWith(color: c.inkPrimary),

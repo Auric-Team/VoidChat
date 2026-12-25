@@ -39,9 +39,15 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
   bool _hasText = false;
   bool _nativeStatusChecked = false;
 
-  void _dismissKeyboard() {
+  void _dismissKeyboard({bool onlyIfFocused = false}) {
+    if (onlyIfFocused) {
+      if (!mounted || !_focusNode.hasFocus) return;
+      if (ModalRoute.of(context)?.isCurrent == false) return;
+    }
     _focusNode.unfocus();
-    FocusManager.instance.primaryFocus?.unfocus();
+    if (!onlyIfFocused) {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
     SystemChannels.textInput.invokeMethod<void>('TextInput.hide').catchError(
       (_) {},
     );
@@ -678,7 +684,7 @@ class _SkydiveScreenState extends ConsumerState<SkydiveScreen>
                     textInputAction: TextInputAction.send,
                     textCapitalization: TextCapitalization.sentences,
                     onSubmitted: (_) => unawaited(_submitPrompt()),
-                    onTapOutside: (_) => _dismissKeyboard(),
+                    onTapOutside: (_) => _dismissKeyboard(onlyIfFocused: true),
                     cursorColor: c.inkPrimary,
                     style: VoidTypography.body.copyWith(color: c.inkPrimary),
                     decoration: InputDecoration(
