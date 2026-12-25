@@ -509,56 +509,32 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
     15_000,
   );
 
-  test("builtin-llm mode executes Gemini JSON plan and supports emergency stop via computer.input.nack", async () => {
+  test("builtin-llm mode executes JSON plan (OpenAI REST) and supports emergency stop via computer.input.nack", async () => {
     let llmCalls = 0;
     const mockFetch = (async () => {
       llmCalls += 1;
-      const body =
+      const text =
         llmCalls === 1
-          ? {
-              candidates: [
-                {
-                  content: {
-                    parts: [
-                      {
-                        text: JSON.stringify({
-                          commands: ['open "Chrome"'],
-                          say: "Opening Chrome via LLM",
-                          done: false,
-                        }),
-                      },
-                    ],
-                  },
-                },
-              ],
-            }
-          : {
-              candidates: [
-                {
-                  content: {
-                    parts: [
-                      {
-                        text: JSON.stringify({
-                          commands: [],
-                          say: "Chrome is open",
-                          done: true,
-                        }),
-                      },
-                    ],
-                  },
-                },
-              ],
-            };
-      return new Response(JSON.stringify(body), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
+          ? JSON.stringify({
+              commands: ['open "Chrome"'],
+              say: "Opening Chrome via LLM",
+              done: false,
+            })
+          : JSON.stringify({
+              commands: [],
+              say: "Chrome is open",
+              done: true,
+            });
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: text } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
     }) as unknown as typeof fetch;
 
     const llmManager = new SkydiveRelayManager({
       brain: {
-        llmApiKey: "AIza-fake-test-key",
-        llmProvider: "gemini",
+        llmApiKey: "sk-fake-test-key",
+        llmProvider: "openai",
         fetchImpl: mockFetch,
       },
     });
@@ -610,7 +586,7 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
       const info = (await infoRes.json()) as Record<string, unknown>;
       expect(info.relayEnabled).toBe(true);
       expect(info.mode).toBe("builtin-llm");
-      expect(info.provider).toBe("gemini");
+      expect(info.provider).toBe("openai");
 
       const ws = new WebSocket(
         `ws://127.0.0.1:${llmServer.port}/ws/skydive?token=${encodeURIComponent(aliceToken)}`,
@@ -1214,7 +1190,7 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
               askUser: null,
             });
       return new Response(
-        JSON.stringify({ candidates: [{ content: { parts: [{ text: replyText }] } }] }),
+        JSON.stringify({ choices: [{ message: { content: replyText } }] }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
     }) as unknown as typeof fetch;
@@ -1242,7 +1218,7 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
           }
         },
       },
-      { llmApiKey: "fake-gemini-key", llmProvider: "gemini", fetchImpl: mockFetch },
+      { llmApiKey: "sk-fake-openai-key", llmProvider: "openai", fetchImpl: mockFetch },
     );
 
     session.handleMessage(JSON.stringify({ type: "session.create", data: { mode: "drive" } }));
@@ -1390,19 +1366,19 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
     }
   });
 
-  test("Gemini 429 cooldown fails over instantly to fallback model #2 and skips cooled primary on next turn", async () => {
+  test("429 cooldown fails over instantly to fallback model #2 and skips cooled primary on next turn", async () => {
     resetModelCooldowns();
     expect(parseRetryDelayMs("15", "", 60_000)).toBe(15_000);
     expect(parseRetryDelayMs(null, '{"error":{"details":[{"retryDelay":"30s"}]}}', 60_000)).toBe(30_000);
     expect(parseRetryDelayMs(null, "Please retry in 12.5s", 60_000)).toBe(12_500);
 
     const calledModels: string[] = [];
-    const mockFetch = (async (url: string) => {
-      const m = url.match(/\/models\/([^:]+):generateContent/);
-      const model = decodeURIComponent(m?.[1] ?? "unknown");
+    const mockFetch = (async (_url: string, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      const model = parsed.model ?? "unknown";
       calledModels.push(model);
 
-      if (model === "gemini-primary-test") {
+      if (model === "primary-model-test") {
         return new Response(
           JSON.stringify({
             error: {
@@ -1417,21 +1393,17 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
 
       return new Response(
         JSON.stringify({
-          candidates: [
+          choices: [
             {
-              content: {
-                parts: [
-                  {
-                    text: JSON.stringify({
-                      thought: "Handled by fallback",
-                      status: "Ready",
-                      commands: [],
-                      done: true,
-                      finalReply: `OK from ${model}`,
-                      askUser: null,
-                    }),
-                  },
-                ],
+              message: {
+                content: JSON.stringify({
+                  thought: "Handled by fallback",
+                  status: "Ready",
+                  commands: [],
+                  done: true,
+                  finalReply: `OK from ${model}`,
+                  askUser: null,
+                }),
               },
             },
           ],
@@ -1467,10 +1439,10 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
         },
       },
       {
-        llmApiKey: "fake-gemini-key",
-        llmProvider: "gemini",
-        llmModel: "gemini-primary-test",
-        llmFallbackModels: ["gemini-primary-test", "gemini-fallback-test"],
+        llmApiKey: "sk-fake-openai-key",
+        llmProvider: "openai",
+        llmModel: "primary-model-test",
+        llmFallbackModels: ["primary-model-test", "fallback-model-test"],
         fetchImpl: mockFetch,
       },
     );
@@ -1481,12 +1453,12 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
       await allDone;
 
       expect(calledModels).toEqual([
-        "gemini-primary-test",
-        "gemini-fallback-test",
-        "gemini-fallback-test",
+        "primary-model-test",
+        "fallback-model-test",
+        "fallback-model-test",
       ]);
-      expect(getModelCooldownUntil("gemini-primary-test")).toBeGreaterThan(Date.now());
-      expect(says).toEqual(["OK from gemini-fallback-test", "OK from gemini-fallback-test"]);
+      expect(getModelCooldownUntil("primary-model-test")).toBeGreaterThan(Date.now());
+      expect(says).toEqual(["OK from fallback-model-test", "OK from fallback-model-test"]);
     } finally {
       session.close();
       resetModelCooldowns();
@@ -1545,10 +1517,10 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
         },
       },
       {
-        llmApiKey: "fake-gemini-key",
-        llmProvider: "gemini",
-        llmModel: "gemini-all429-a",
-        llmFallbackModels: ["gemini-all429-a", "gemini-all429-b"],
+        llmApiKey: "sk-fake-openai-key",
+        llmProvider: "openai",
+        llmModel: "all429-a",
+        llmFallbackModels: ["all429-a", "all429-b"],
         fetchImpl: mockFetch,
       },
     );
@@ -1564,6 +1536,232 @@ describe("Skydive Built-in Brain (Intent + AX-Tree Planner & LLM Mode)", () => {
       expect(cmds).toEqual(['open "Settings"']);
     } finally {
       session.close();
+      resetModelCooldowns();
+    }
+  });
+
+  test("Gemini Live ONLY handles silent text chat, multi-step toolCall->toolResponse w/ JPEG, ask_user, and model failover", async () => {
+    resetModelCooldowns();
+    const setupModels: string[] = [];
+    const seenToolResponses: Array<Record<string, unknown>> = [];
+    const seenImageChunks: number[] = [];
+
+    const liveServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req, { data: undefined })) return undefined;
+        return new Response("upgrade required", { status: 400 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          if ("setup" in msg) {
+            const setup = msg.setup as { model?: string };
+            const model = setup.model ?? "unknown";
+            setupModels.push(model);
+            if (model === "models/live-fail-model") {
+              ws.close(1011, "quota exceeded 429");
+              return;
+            }
+            ws.send(JSON.stringify({ setupComplete: {} }));
+            return;
+          }
+          if ("realtimeInput" in msg) {
+            const ri = msg.realtimeInput as { mediaChunks?: Array<{ mimeType?: string }> };
+            for (const c of ri.mediaChunks ?? []) {
+              if (c.mimeType === "image/jpeg") seenImageChunks.push(1);
+            }
+            return;
+          }
+          if ("clientContent" in msg) {
+            const cc = msg.clientContent as { turns?: Array<{ parts?: Array<{ text?: string }> }> };
+            const prompt = cc.turns?.[0]?.parts?.[0]?.text ?? "";
+            if (prompt === "Hey") {
+              ws.send(
+                JSON.stringify({
+                  serverContent: {
+                    outputTranscription: { text: "Hey! How can I help?" },
+                    modelTurn: {
+                      parts: [
+                        {
+                          inlineData: {
+                            mimeType: "audio/pcm;rate=24000",
+                            data: Buffer.from([1, 2, 3, 4]).toString("base64"),
+                          },
+                        },
+                      ],
+                    },
+                    turnComplete: true,
+                  },
+                }),
+              );
+            } else if (prompt.includes("open flipcart")) {
+              ws.send(
+                JSON.stringify({
+                  toolCall: {
+                    functionCalls: [
+                      {
+                        id: "tc_1",
+                        name: "run_android_commands",
+                        args: { commands: ['open "Flipkart"'], status: "Opening Flipkart" },
+                      },
+                    ],
+                  },
+                }),
+              );
+            } else if (prompt.includes("send someone dm hi")) {
+              ws.send(
+                JSON.stringify({
+                  toolCall: {
+                    functionCalls: [
+                      {
+                        id: "tc_ask",
+                        name: "ask_user",
+                        args: { question: "Who should I message?" },
+                      },
+                    ],
+                  },
+                }),
+              );
+            }
+            return;
+          }
+          if ("toolResponse" in msg) {
+            const tr = msg.toolResponse as { functionResponses?: Array<Record<string, unknown>> };
+            seenToolResponses.push(...(tr.functionResponses ?? []));
+            const name = tr.functionResponses?.[0]?.name;
+            if (name === "run_android_commands") {
+              ws.send(
+                JSON.stringify({
+                  serverContent: {
+                    outputTranscription: { text: "Opened Flipkart." },
+                    turnComplete: true,
+                  },
+                }),
+              );
+            }
+          }
+        },
+      },
+    });
+
+    const mgr = new SkydiveRelayManager({
+      brain: {
+        llmApiKey: "fake-gemini-key",
+        llmProvider: "gemini",
+        liveModel: "models/live-fail-model",
+        liveFallbackModels: ["models/live-fail-model", "models/live-ok-model"],
+        liveWsFactory: () => new WebSocket(`ws://127.0.0.1:${liveServer.port}/live`),
+        fetchImpl: (() => {
+          throw new Error("REST fetch must NEVER be called in Gemini Live ONLY mode!");
+        }) as unknown as typeof fetch,
+      },
+    });
+
+    const info = mgr.getInfo("user-1");
+    expect(info.mode).toBe("gemini-live");
+    expect(info.provider).toBe("gemini-live");
+    expect(info.model).toBe("models/live-fail-model");
+
+    const textOut: Array<{ type: string; data: Record<string, unknown> }> = [];
+    const binOut: Uint8Array[] = [];
+    const cmdsExecuted: string[] = [];
+    let turnCount = 0;
+    let resolveTurn: (() => void) | null = null;
+    const nextTurn = () =>
+      new Promise<void>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(`live only turn ${turnCount} timeout`)), 6000);
+        resolveTurn = () => {
+          clearTimeout(t);
+          resolve();
+        };
+      });
+
+    const session = new SkydiveBrainSession(
+      {
+        sendText(payload) {
+          const env = JSON.parse(payload) as { type: string; data: Record<string, unknown> };
+          textOut.push(env);
+          if (env.type === "ax.query") {
+            session.handleMessage(
+              JSON.stringify({
+                type: "ax.result",
+                data: {
+                  query_id: env.data.query_id,
+                  app: "Flipkart",
+                  frame: [1080, 2340],
+                  elements: [{ n: 1, role: "field", enabled: true, x: 40, y: 120, w: 900, h: 90, title: "Search" }],
+                },
+              }),
+            );
+          } else if (env.type === "computer.commands") {
+            const list = (env.data.cmds as Array<{ cmd_id: string; line: string }>) ?? [];
+            cmdsExecuted.push(...list.map((c) => c.line));
+            session.handleMessage(
+              JSON.stringify({
+                type: "computer.command.results",
+                data: { results: list.map((c) => ({ cmd_id: c.cmd_id, ok: true })) },
+              }),
+            );
+          } else if (env.type === "task.updated" && (env.data.state === "done" || env.data.state === "stopped")) {
+            turnCount += 1;
+            resolveTurn?.();
+          }
+        },
+        sendBinary(bytes) {
+          binOut.push(bytes);
+        },
+      },
+      {
+        llmApiKey: "fake-gemini-key",
+        llmProvider: "gemini",
+        liveModel: "models/live-fail-model",
+        liveFallbackModels: ["models/live-fail-model", "models/live-ok-model"],
+        liveWsFactory: () => new WebSocket(`ws://127.0.0.1:${liveServer.port}/live`),
+        fetchImpl: (() => {
+          throw new Error("REST fetch must NEVER be called in Gemini Live ONLY mode!");
+        }) as unknown as typeof fetch,
+      },
+    );
+
+    try {
+      session.handleMessage(JSON.stringify({ type: "session.create", data: { mode: "drive" } }));
+
+      // Turn 1: silent text chat -> fails over live-fail-model -> live-ok-model, skips ax.query, suppresses audio!
+      const t1 = nextTurn();
+      session.handleMessage(JSON.stringify({ type: "input.text.append", data: { text: "Hey" } }));
+      await t1;
+
+      expect(setupModels).toEqual(["models/live-fail-model", "models/live-ok-model"]);
+      expect(getModelCooldownUntil("models/live-fail-model")).toBeGreaterThan(Date.now());
+      expect(binOut.length).toBe(0);
+      expect(textOut.some((e) => e.type === "ax.query")).toBe(false);
+
+      // Attach a JPEG frame and run Turn 2: toolCall -> execute -> ax.query -> realtimeInput JPEG -> toolResponse -> reply!
+      const jpegFrame = new Uint8Array(17);
+      jpegFrame[0] = 1;
+      jpegFrame[13] = 0xff;
+      jpegFrame[14] = 0xd8;
+      session.handleMessage(jpegFrame);
+      const t2 = nextTurn();
+      session.handleMessage(JSON.stringify({ type: "input.text.append", data: { text: "open flipcart" } }));
+      await t2;
+
+      expect(cmdsExecuted).toEqual(['open "Flipkart"']);
+      expect(seenImageChunks.length).toBeGreaterThanOrEqual(2);
+      expect(seenToolResponses.some((r) => r.name === "run_android_commands")).toBe(true);
+
+      // Turn 3: ask_user tool call.
+      const t3 = nextTurn();
+      session.handleMessage(JSON.stringify({ type: "input.text.append", data: { text: "send someone dm hi" } }));
+      await t3;
+
+      const says = textOut.filter((e) => e.type === "say").map((e) => e.data.text);
+      expect(says).toEqual(["Hey! How can I help?", "Opened Flipkart.", "Who should I message?"]);
+    } finally {
+      session.close();
+      void liveServer.stop(true);
       resetModelCooldowns();
     }
   });

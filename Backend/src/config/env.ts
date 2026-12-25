@@ -48,6 +48,7 @@ export interface EnvConfig {
   SKYDIVE_LLM_BASE_URL: string;
   SKYDIVE_LLM_FALLBACK_MODELS: string[];
   SKYDIVE_LIVE_MODEL: string;
+  SKYDIVE_LIVE_FALLBACK_MODELS: string[];
   GEMINI_API_KEY: string;
   ANTHROPIC_API_KEY: string;
   OPENAI_API_KEY: string;
@@ -95,7 +96,11 @@ export const env: EnvConfig = {
     .map((m) => m.trim())
     .filter(Boolean),
   SKYDIVE_LIVE_MODEL:
-    process.env.SKYDIVE_LIVE_MODEL?.trim() || "models/gemini-2.5-flash-native-audio-latest",
+    process.env.SKYDIVE_LIVE_MODEL?.trim() || "models/gemini-3.1-flash-live-preview",
+  SKYDIVE_LIVE_FALLBACK_MODELS: (process.env.SKYDIVE_LIVE_FALLBACK_MODELS ?? "")
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean),
   GEMINI_API_KEY: process.env.GEMINI_API_KEY?.trim() || "",
   ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY?.trim() || "",
   OPENAI_API_KEY: process.env.OPENAI_API_KEY?.trim() || "",

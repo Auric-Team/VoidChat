@@ -88,7 +88,7 @@ export class SkydiveRelayManager {
     return true;
   }
 
-  getMode(): "external-relay" | "builtin-llm" | "builtin-planner" {
+  getMode(): "external-relay" | "gemini-live" | "builtin-llm" | "builtin-planner" {
     if (this.hasExternalBrain()) return "external-relay";
     return resolveBrainConfig(this.brainConfig).mode;
   }
@@ -96,6 +96,12 @@ export class SkydiveRelayManager {
   getProvider(): string {
     if (this.hasExternalBrain()) return "external";
     return resolveBrainConfig(this.brainConfig).provider;
+  }
+
+  getModel(): string {
+    if (this.hasExternalBrain()) return "external";
+    const cfg = resolveBrainConfig(this.brainConfig);
+    return cfg.mode === "gemini-live" ? cfg.liveModel : cfg.model;
   }
 
   isUserAllowed(userId: string): boolean {
@@ -119,6 +125,7 @@ export class SkydiveRelayManager {
       wsPath: "/ws/skydive",
       mode: this.getMode(),
       provider: this.getProvider(),
+      model: this.getModel(),
     };
   }
 
